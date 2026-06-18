@@ -9,11 +9,8 @@ import (
 )
 
 func main() {
-	var url string
+	var url string = os.Args[1:][0]
 	var filename string
-
-	fmt.Println("URL for download: ")
-	fmt.Scanln(&url)
 
 	fmt.Println("Filename to save as: ")
 	fmt.Scanln(&filename)

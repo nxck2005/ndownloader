@@ -4,21 +4,24 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 )
 
 func main() {
-	var url string = os.Args[1:][0]
-	var filename string
-
-	fmt.Println("Filename to save as: ")
-	fmt.Scanln(&filename)
+	var urlarg string
+	if len(os.Args) < 2 {
+		fmt.Println("Usage: ndownloader <url>")
+		os.Exit(1)
+	}
+	urlarg = os.Args[1]
 
 	fmt.Println()
 
 	// get response struct
-	res, err := http.Get(url)
+	// any non 200 code will generate an error
+	res, err := http.Get(urlarg)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -29,6 +32,20 @@ func main() {
 	// print headers (debug)
 	fmt.Println("HEADERS:")
 	res.Header.Write(os.Stdout)
+
+	// get filename
+	var filename string
+	contentDisposition := res.Header.Get("Content-Disposition")
+	if contentDisposition != "" {
+		disposition, params, err := mime.ParseMediaType(contentDisposition)
+		fmt.Println("DISP: ", disposition)
+		if err != nil {
+			log.Fatal(err)
+		}
+		filename = params["filename"] // set to "foo.png"
+	} else {
+		filename = "download"
+	}
 
 	// 200 codes are fine
 	// for > 299

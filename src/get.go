@@ -18,19 +18,35 @@ func main() {
 	fmt.Println("Filename to save as: ")
 	fmt.Scanln(&filename)
 
+	fmt.Println()
+
 	res, err := http.Get(url)
 	if err != nil {
 		log.Fatal(err)
 	}
-	body, err := io.ReadAll(res.Body)
 	defer res.Body.Close()
+
+	fmt.Println("HEADERS:")
+	res.Header.Write(os.Stdout)
+
 	if res.StatusCode > 299 {
-		log.Fatalf("GET failed with status code -- %d -- and \n body -- %s\n", res.StatusCode, res.Body)
+		body, _ := io.ReadAll(res.Body)
+		log.Fatalf("GET failed with status code -- %d -- and \n body -- %s\n",
+			res.StatusCode, body)
 	}
-	errf := os.WriteFile(filename, body, 0644)
-	if errf != nil {
-		log.Fatal(errf)
+
+	f, err := os.Create(filename)
+	if err != nil {
+		log.Fatal(err)
 	}
-	fmt.Println("download job finished")
-	fmt.Printf("response type: %s", res.Header.Get("Content-Type"))
+	defer f.Close()
+
+	written, err := io.Copy(f, res.Body)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Println("\n\ndownload job finished")
+	fmt.Printf("response type: %s\n", res.Header.Get("Content-Type"))
+	fmt.Printf("wrote %d bytes!\n", written)
 }

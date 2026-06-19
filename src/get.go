@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"time"
 )
 
 func GetFilename(res *http.Response) string {
@@ -20,9 +21,17 @@ func GetFilename(res *http.Response) string {
 		}
 		filename = params["filename"]
 	} else {
-		filename = "download"
+		t := time.Now()
+		formatted_time := t.Format("2006-01-02")
+		filename = "download" + "-" + formatted_time
 	}
 	return filename
+}
+
+func printHeaders(res *http.Response) {
+	// print headers (debug)
+	fmt.Println("HEADERS:")
+	res.Header.Write(os.Stdout)
 }
 
 func main() {
@@ -45,13 +54,11 @@ func main() {
 	// defer closing of the body field
 	defer res.Body.Close()
 
-	// print headers (debug)
-	fmt.Println("HEADERS:")
-	res.Header.Write(os.Stdout)
-
 	// get filename
 	filename := GetFilename(res)
 	fmt.Println("Starting download of file: ", filename)
+
+	printHeaders(res)
 
 	// 200 codes are fine
 	// for > 299

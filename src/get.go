@@ -9,6 +9,22 @@ import (
 	"os"
 )
 
+func GetFilename(res *http.Response) string {
+	var filename string
+	contentDisposition := res.Header.Get("Content-Disposition")
+	if contentDisposition != "" {
+		disposition, params, err := mime.ParseMediaType(contentDisposition)
+		fmt.Println("DISP: ", disposition)
+		if err != nil {
+			log.Fatal(err)
+		}
+		filename = params["filename"]
+	} else {
+		filename = "download"
+	}
+	return filename
+}
+
 func main() {
 	var urlarg string
 	if len(os.Args) < 2 {
@@ -34,18 +50,8 @@ func main() {
 	res.Header.Write(os.Stdout)
 
 	// get filename
-	var filename string
-	contentDisposition := res.Header.Get("Content-Disposition")
-	if contentDisposition != "" {
-		disposition, params, err := mime.ParseMediaType(contentDisposition)
-		fmt.Println("DISP: ", disposition)
-		if err != nil {
-			log.Fatal(err)
-		}
-		filename = params["filename"] // set to "foo.png"
-	} else {
-		filename = "download"
-	}
+	filename := GetFilename(res)
+	fmt.Println("Starting download of file: ", filename)
 
 	// 200 codes are fine
 	// for > 299

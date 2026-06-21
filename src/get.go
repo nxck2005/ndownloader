@@ -44,9 +44,11 @@ func main() {
 
 	fmt.Println()
 
-	// get response struct
-	// any non 200 code will generate an error
-	res, err := http.Get(urlarg)
+	client := &http.Client{
+		Transport:     &http.Transport{},
+		CheckRedirect: nil,
+	}
+	res, err := client.Get(urlarg)
 	if err != nil {
 		log.Fatal(err)
 	}

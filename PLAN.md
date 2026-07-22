@@ -7,6 +7,50 @@ way they are.
 Status as of 2026-07-22: **Milestone 1 complete** — parallel ranged engine plus a
 line-based CLI. Verified against real servers, byte-identical to `curl`.
 
+## Very next steps
+
+Ordered. Steps 1, 2, and 5 all get materially harder once a UI sits on top of the
+engine, so resist jumping to step 6 first. Details for each are under
+[Known gaps](#known-gaps) and [Open questions](#open-questions); this is the
+sequencing.
+
+**1. Fix the limiter.** `download.go:45` builds `NewLimiter(o.Threads)` per
+`Download`, so the cap equals that download's own worker count and never blocks —
+and there is no per-host cap despite what the comment on `client.go:68` claims.
+Hoist one shared `Limiter` into whatever owns multiple downloads, add a second
+token pool keyed on `URL.Host`, and correct that comment. Must land before
+multi-download, or the TUI's first real feature opens eighty sockets and earns a
+rate-limit.
+
+**2. Move `watchStall` from `runWorkers` into `Run`.** It is started at
+`download.go:217`, inside the parallel path only, so a single-stream download
+that goes quiet hangs forever — `ResponseHeaderTimeout` covers headers, not a
+stalled body, and there is deliberately no `Client.Timeout`. Roughly a five-line
+change and the more user-visible of the two bugs.
+
+Steps 1 and 2 together are about an hour.
+
+**3. Benchmark HTTP/1.1 against h2.** The `-http2` flag already exists, so this is
+just timing the same large CDN file both ways a few times. Settle it before a UI
+exposes it as a toggle.
+
+**4. Add a `Manager` type.** Owns a queue of `Download`s, the shared limiter from
+step 1, and a global concurrency cap. Engine-side, still stdlib, still testable
+without a UI. Nothing currently owns more than one download.
+
+**5. Make pause a first-class state, distinct from cancel.** Everything today is a
+context cancel surfacing as `context.Canceled`. Pause must stop workers, flush
+state, hold the file open, and not look like a failure. Design it into `Manager`
+from the start — retrofitting means touching every error path.
+
+**6. Bubble Tea TUI.** By this point it is genuinely just a view: ticker →
+`Snapshot()` → render, plus key handling that calls `Manager` methods.
+
+Small independent wins, whenever: expand `README.md` (still the original two
+lines), and add checksum verification — a `-sha256 <hex>` flag is cheap given
+every byte is already streamed through one place, and nothing currently reads
+`Content-MD5` or digest headers.
+
 ## Goal
 
 A TUI download manager in the spirit of IDM. One goroutine per download, fanning

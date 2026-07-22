@@ -1,0 +1,53 @@
+# AGENTS.md
+
+Instructions for coding agents working in this repository. This is the canonical
+file; `CLAUDE.md` imports it so Claude Code reads the same content.
+
+Roadmap, design rationale, known gaps, and open questions live in `PLAN.md` —
+read it before starting new work, but it is not needed for routine changes.
+
+## Project
+
+ndownloader is a download manager in the spirit of IDM: one goroutine per download, fanning out to N workers that pull byte ranges in parallel. Milestone 1 (engine + line-based CLI progress) is complete. Milestone 2 is a Bubble Tea TUI.
+
+**The engine is pure standard library and must stay that way.** Dependencies are permitted only in `internal/ui`, and only for the TUI.
+
+## Commands
+
+```sh
+go build ./...
+go test -race ./...          # -race is mandatory: shared file handle + atomics
+go test -race -run TestResumeAfterFailure ./internal/download
+go vet ./... && gofmt -l .
+go run ./cmd/ndownloader -n 8 -chunk 4M <url>
+```
+
+## Architecture
+
+`internal/download` is the engine and knows nothing about any UI. `internal/ui` polls it. That direction is load-bearing — do not let the engine import the UI or push events to it.
+
+Flow: `Probe` (`probe.go`) issues a one-byte ranged GET to learn size, filename, validator, and the final post-redirect URL → `Download.Run` (`download.go`) opens and preallocates the file → `parallel` fills a chunk queue → workers (`worker.go`) fetch ranges and `WriteAt` into the shared handle.
+
+Progress is **sampled, not pushed**: workers bump `atomic.Int64` counters (`progress.go`) and the renderer polls `Snapshot()` on a ticker. A channel send per chunk write would flood the render loop and add contention to the hot path.
+
+The chunk queue is a pre-filled, closed channel. Workers self-balance by pulling from it, which is why there is no static N-way range split and no work-stealing logic.
+
+## Invariants that are easy to break
+
+These each correspond to a regression test; if you touch the relevant code, run it.
+
+- **Every request must send `Accept-Encoding: identity`,** and the Transport sets `DisableCompression`. Byte ranges apply to the *encoded* entity, so Go's transparent gzip would desynchronise chunk offsets from written bytes and produce a valid-looking, wrong file. (`TestNoTransparentGzip`)
+- **Forcing HTTP/1.1 requires narrowing the TLS ALPN list too,** not just `Transport.Protocols`. Otherwise the server selects h2 and the HTTP/1 path reads h2 frames as a malformed response — this broke against real servers. (`TestForceHTTP1AgainstHTTP2Server`)
+- **The resume sidecar must be written before `Truncate` preallocates.** Truncate gives the file its final size instantly, so an interrupt with no sidecar leaves something indistinguishable from a completed download, and the next run skips it as a name collision. (`TestInterruptBeforeAnyChunkCompletes`)
+- **Workers use `Target.URL`, the resolved post-redirect URL.** Redirects commonly land on expiring signed URLs (GitHub releases do); per-worker redirect chains could hand workers bytes from different files.
+- **`If-Range` on every chunk.** A `200` where `206` was expected means the file changed and is a fatal, non-retryable error — never splice two versions.
+- **The output file must not be opened `O_APPEND`;** `WriteAt` errors on append-mode files.
+- **Never `http.Client.Timeout`.** It caps total transfer time and kills long downloads. Cancellation is `context.Context` plus the stall watchdog in `watchStall`.
+- **Never `log.Fatal` off the main path** — errors propagate through the error channel so resume state still flushes.
+- **`Content-Disposition` filenames are attacker-controlled.** `sanitize` in `filename.go` strips the directory portion *before* removing separators; doing it the other way turns `../../x` into `...x`.
+
+## Testing approach
+
+`net/http/httptest` with a configurable `fakeServer` (`download_test.go`) covering range support or its absence, opportunistic gzip, ETag rotation mid-download, injected 500s, and HTTP/2. The server never delays request 1 so tests reach the download phase without stalling the probe.
+
+For real-world checks, compare against `curl -o` with `sha256sum`; interrupt with `timeout -s INT <n>` and rerun to exercise resume.

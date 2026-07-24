@@ -65,8 +65,12 @@ func (d *Download) fetchChunk(ctx context.Context, worker int, t *Target, c Chun
 }
 
 func (d *Download) tryChunk(ctx context.Context, worker int, t *Target, c Chunk) (int64, error) {
-	d.opts.Limiter.acquire()
-	defer d.opts.Limiter.release()
+	// Keyed on the resolved post-redirect host, which is often a CDN rather than
+	// the host the user typed.
+	if err := d.opts.Limiter.acquire(ctx, d.targetHost()); err != nil {
+		return 0, err
+	}
+	defer d.opts.Limiter.release(d.targetHost())
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.URL, nil)
 	if err != nil {

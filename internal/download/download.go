@@ -2,11 +2,13 @@ package download
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,10 +44,16 @@ func (o *Options) applyDefaults() {
 	if o.Client == nil {
 		o.Client = NewClient(DefaultClientOptions())
 	}
-	if o.Limiter == nil {
-		o.Limiter = NewLimiter(o.Threads)
-	}
+	// No Limiter default: a per-Download limiter would cap at that download's own
+	// worker count and never bind. Threads already bounds one download; a shared
+	// Limiter is the caller's to build and hand to every Download.
 }
+
+// ErrStalled reports that no bytes arrived for StallTimeout. It is deliberately
+// distinct from context.Canceled: a dead connection and a user pressing Ctrl-C
+// are the same cancellation underneath, but they are not the same event to
+// whoever is watching. Either way the resume state has been flushed.
+var ErrStalled = errors.New("stalled: no bytes received")
 
 // Download is one file transfer. It knows nothing about any UI: progress is
 // exposed as a pollable Snapshot rather than pushed as events.
@@ -54,9 +62,12 @@ type Download struct {
 	prog *Progress
 	file *os.File
 
+	stalled atomic.Bool
+
 	mu     sync.RWMutex
 	target Target
 	path   string
+	host   string // resolved post-redirect host, for the limiter
 }
 
 func New(opts Options) *Download {
@@ -75,14 +86,22 @@ func (d *Download) Info() (Target, string) {
 }
 
 func (d *Download) Run(ctx context.Context) error {
+	// The probe is one request like any other, so it goes through the limiter
+	// too — keyed on the host we were given, since the redirect target is
+	// exactly what we are about to learn.
+	probeHost := hostOf(d.opts.URL)
+	if err := d.opts.Limiter.acquire(ctx, probeHost); err != nil {
+		return err
+	}
 	t, err := Probe(ctx, d.opts.Client, d.opts.URL)
+	d.opts.Limiter.release(probeHost)
 	if err != nil {
 		return err
 	}
 
 	path := UniquePath(d.opts.Dir, t.Filename)
 	d.mu.Lock()
-	d.target, d.path = *t, path
+	d.target, d.path, d.host = *t, path, hostOf(t.URL)
 	d.mu.Unlock()
 	d.prog.setTotal(t.Size)
 
@@ -94,15 +113,41 @@ func (d *Download) Run(ctx context.Context) error {
 	d.file = f
 	defer f.Close()
 
+	// The watchdog belongs here, not in runWorkers: a single-stream download can
+	// go quiet just as easily, and there is no Client.Timeout to save it. Started
+	// after the probe, which ResponseHeaderTimeout already covers.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	defer close(done)
+	go d.watchStall(cancel, done)
+
 	if !t.Resumable || t.Size < 0 {
-		return d.single(ctx, t)
+		return d.asStall(d.single(ctx, t))
 	}
-	return d.parallel(ctx, t)
+	return d.asStall(d.parallel(ctx, t))
+}
+
+// asStall relabels the cancellation the watchdog caused. The error surfacing
+// from a transport mid-transfer is a *url.Error wrapping context.Canceled, so
+// errors.Is is the only reliable test.
+func (d *Download) asStall(err error) error {
+	if err == nil || !d.stalled.Load() || !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return fmt.Errorf("%w for %s", ErrStalled, d.opts.StallTimeout)
 }
 
 // single is the fallback for servers that do not honour ranges or do not tell
 // us the size. It is a normal path, not an edge case.
 func (d *Download) single(ctx context.Context, t *Target) error {
+	// One token held for the whole transfer: this is one in-flight request, and
+	// counting it that way is the point of the limiter.
+	if err := d.opts.Limiter.acquire(ctx, d.targetHost()); err != nil {
+		return err
+	}
+	defer d.opts.Limiter.release(d.targetHost())
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.URL, nil)
 	if err != nil {
 		return err
@@ -214,7 +259,6 @@ func (d *Download) runWorkers(ctx context.Context, t *Target, st *state, pending
 
 	done := make(chan struct{})
 	go d.saveLoop(st, done)
-	go d.watchStall(cancel, done)
 
 	wg.Wait()
 	close(done)
@@ -247,7 +291,8 @@ func (d *Download) saveLoop(st *state, done <-chan struct{}) {
 
 // watchStall cancels the download when no bytes have arrived for StallTimeout.
 // This is what replaces http.Client.Timeout, which would have capped the total
-// transfer time instead of detecting a dead connection.
+// transfer time instead of detecting a dead connection. It guards both the
+// parallel and the single-stream path; see Run.
 func (d *Download) watchStall(cancel context.CancelFunc, done <-chan struct{}) {
 	interval := d.opts.StallTimeout / 4
 	if interval < time.Second {
@@ -269,6 +314,9 @@ func (d *Download) watchStall(cancel context.CancelFunc, done <-chan struct{}) {
 				continue
 			}
 			if time.Since(lastChange) >= d.opts.StallTimeout {
+				// Set before cancelling: Run reads this to tell a stall apart
+				// from a user interrupt, and the cancellation is what wakes it.
+				d.stalled.Store(true)
 				cancel()
 				return
 			}
@@ -280,4 +328,10 @@ func (d *Download) pathLocked() string {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.path
+}
+
+func (d *Download) targetHost() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.host
 }

@@ -43,6 +43,8 @@ These each correspond to a regression test; if you touch the relevant code, run 
 - **`If-Range` on every chunk.** A `200` where `206` was expected means the file changed and is a fatal, non-retryable error — never splice two versions.
 - **The output file must not be opened `O_APPEND`;** `WriteAt` errors on append-mode files.
 - **Never `http.Client.Timeout`.** It caps total transfer time and kills long downloads. Cancellation is `context.Context` plus the stall watchdog in `watchStall`.
+- **`watchStall` is started in `Run`, not in `runWorkers`.** It has to cover the single-stream path too: that path has no `Client.Timeout` to save it, and `ResponseHeaderTimeout` guards headers, not a body that goes quiet mid-transfer. A stall is relabelled `ErrStalled` so it does not read as a user interrupt. (`TestStallTimeoutSingleStream`, `TestUserCancelIsNotReportedAsStall`)
+- **Every request goes through the shared `Limiter` — probe, single-stream, and each chunk.** It is only meaningful when one instance is shared across downloads; a per-`Download` limiter caps at that download's own worker count and never binds, which is what the old `applyDefaults` did. Acquisition is always **host token first, then global**: the other order lets one busy host hold the whole global budget while its workers queue on the host cap, starving every other host. (`TestLimiterPerHostCap`, `TestLimiterGlobalCapAcrossHosts`)
 - **Never `log.Fatal` off the main path** — errors propagate through the error channel so resume state still flushes.
 - **`Content-Disposition` filenames are attacker-controlled.** `sanitize` in `filename.go` strips the directory portion *before* removing separators; doing it the other way turns `../../x` into `...x`.
 

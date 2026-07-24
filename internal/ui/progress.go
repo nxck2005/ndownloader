@@ -65,6 +65,14 @@ func Final(w io.Writer, d *download.Download, err error) {
 	s := d.Snapshot()
 
 	if err != nil {
+		// Checked before context.Canceled: a stall is a cancellation underneath,
+		// but reporting it as an interrupt would blame the user for a dead
+		// connection.
+		if errors.Is(err, download.ErrStalled) {
+			fmt.Fprintf(w, "%v after %s (%s written); rerun the same command to resume\n",
+				err, round(s.Elapsed), humanBytes(s.Done))
+			return
+		}
 		if errors.Is(err, context.Canceled) {
 			fmt.Fprintf(w, "interrupted after %s (%s written); rerun the same command to resume\n",
 				round(s.Elapsed), humanBytes(s.Done))

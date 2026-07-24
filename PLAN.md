@@ -4,46 +4,35 @@ Roadmap, design rationale, and known gaps. `AGENTS.md` holds the invariants that
 must not be broken; this file holds what is not built yet and why things are the
 way they are.
 
-Status as of 2026-07-22: **Milestone 1 complete** — parallel ranged engine plus a
-line-based CLI. Verified against real servers, byte-identical to `curl`.
+Status as of 2026-07-24: **Milestone 1 complete** — parallel ranged engine plus a
+line-based CLI. Verified against real servers, byte-identical to `curl`. The
+limiter and stall-watchdog gaps are fixed; the engine is ready for a `Manager`.
 
 ## Very next steps
 
-Ordered. Steps 1, 2, and 5 all get materially harder once a UI sits on top of the
-engine, so resist jumping to step 6 first. Details for each are under
+Ordered. Step 3 gets materially harder once a UI sits on top of the engine, so
+resist jumping to step 4 first. Details for each are under
 [Known gaps](#known-gaps) and [Open questions](#open-questions); this is the
 sequencing.
 
-**1. Fix the limiter.** `download.go:45` builds `NewLimiter(o.Threads)` per
-`Download`, so the cap equals that download's own worker count and never blocks —
-and there is no per-host cap despite what the comment on `client.go:68` claims.
-Hoist one shared `Limiter` into whatever owns multiple downloads, add a second
-token pool keyed on `URL.Host`, and correct that comment. Must land before
-multi-download, or the TUI's first real feature opens eighty sockets and earns a
-rate-limit.
-
-**2. Move `watchStall` from `runWorkers` into `Run`.** It is started at
-`download.go:217`, inside the parallel path only, so a single-stream download
-that goes quiet hangs forever — `ResponseHeaderTimeout` covers headers, not a
-stalled body, and there is deliberately no `Client.Timeout`. Roughly a five-line
-change and the more user-visible of the two bugs.
-
-Steps 1 and 2 together are about an hour.
-
-**3. Benchmark HTTP/1.1 against h2.** The `-http2` flag already exists, so this is
+**1. Benchmark HTTP/1.1 against h2.** The `-http2` flag already exists, so this is
 just timing the same large CDN file both ways a few times. Settle it before a UI
 exposes it as a toggle.
 
-**4. Add a `Manager` type.** Owns a queue of `Download`s, the shared limiter from
-step 1, and a global concurrency cap. Engine-side, still stdlib, still testable
-without a UI. Nothing currently owns more than one download.
+**2. Add a `Manager` type.** Owns a queue of `Download`s, one shared `Limiter`,
+and a global concurrency cap. The limiter is already built for this: `NewLimiter`
+takes a global and a per-host budget, a nil `Options.Limiter` means no cap, and
+the CLI already constructs a single instance the way a `Manager` will. Engine-
+side, still stdlib, still testable without a UI. Nothing currently owns more than
+one download.
 
-**5. Make pause a first-class state, distinct from cancel.** Everything today is a
-context cancel surfacing as `context.Canceled`. Pause must stop workers, flush
-state, hold the file open, and not look like a failure. Design it into `Manager`
-from the start — retrofitting means touching every error path.
+**3. Make pause a first-class state, distinct from cancel.** Everything today is a
+context cancel surfacing as `context.Canceled` — except a stall, which is now
+`ErrStalled`. Pause must stop workers, flush state, hold the file open, and not
+look like a failure. Design it into `Manager` from the start — retrofitting means
+touching every error path.
 
-**6. Bubble Tea TUI.** By this point it is genuinely just a view: ticker →
+**4. Bubble Tea TUI.** By this point it is genuinely just a view: ticker →
 `Snapshot()` → render, plus key handling that calls `Manager` methods.
 
 Small independent wins, whenever: expand `README.md` (still the original two
@@ -95,41 +84,30 @@ pause/resume/cancel wired to per-download contexts.
 Prerequisites in the engine, which is currently single-download:
 
 - **A real `Manager`/queue type.** `Download` handles one file; nothing owns a set
-  of them, schedules them, or bounds how many run at once.
-- **Fix the limiter first** (see gaps). Multi-download is exactly the situation it
-  exists for, and it does not currently work.
+  of them, schedules them, or bounds how many run at once. It must build one
+  `Limiter` and pass that same instance to every `Download` — that is the only
+  arrangement in which the caps bind.
 - **Pause needs to be distinct from cancel.** Today cancellation is a context
   cancel that surfaces as `context.Canceled`. Pause should stop workers, flush
   state, and hold the file open — it must not look like a failure to the UI.
+  `ErrStalled` is the precedent: same cancellation underneath, different event.
 
 ## Known gaps
 
 Ordered by how much they'd hurt. None are hypothetical; all were found by reading
 the code back after Milestone 1.
 
-1. **The limiter is effectively a no-op, and its doc comment is wrong.**
-   `client.go` claims it caps in-flight requests "globally and per host". It does
-   neither. `Options.applyDefaults` builds `NewLimiter(o.Threads)` *per Download*,
-   so the cap equals that download's own worker count and never binds. There is no
-   cross-download budget and no per-host cap at all. Ten concurrent downloads at
-   eight threads would open eighty sockets and plausibly earn a CDN ban. Fix
-   before multi-download: hoist one shared `Limiter` into the manager and add a
-   per-host token pool keyed by `URL.Host`.
-2. **The stall watchdog only guards the parallel path.** `watchStall` is started in
-   `runWorkers`, so a single-stream download that goes quiet hangs forever — there
-   is no `Client.Timeout` to save it (deliberately). Move it into `Run` so it
-   covers both paths.
-3. **Resume granularity is one chunk.** An interrupt discards partial progress on
+1. **Resume granularity is one chunk.** An interrupt discards partial progress on
    every in-flight chunk. With the 4 MiB default and 8 workers that is up to 32 MiB
    of refetch. Smaller `-chunk` trades request count for finer resume. A partial
    chunk offset could be persisted, but only if the bytes are known to be on disk.
-4. **Single-stream downloads cannot resume.** Correct — without ranges there is
+2. **Single-stream downloads cannot resume.** Correct — without ranges there is
    nothing to resume with — but the UI does not say so, and a user interrupting a
    large chunked download will assume otherwise.
-5. **No content verification beyond length.** Completion checks bytes written
+3. **No content verification beyond length.** Completion checks bytes written
    against `Content-Length`. Nothing looks at `Content-MD5`/digest headers, and
    there is no way to pass an expected checksum.
-6. **`README.md` is still the original two lines.**
+4. **`README.md` is still the original two lines.**
 
 ## Open questions
 
@@ -159,6 +137,9 @@ go run ./cmd/ndownloader -v https://github.com/cli/cli/releases/download/v2.63.2
 
 # single-stream fallback (dynamic, no usable length)
 go run ./cmd/ndownloader -v https://www.google.com/
+
+# per-host cap: the transfer must still be byte-exact with only 2 sockets open
+go run ./cmd/ndownloader -d /tmp/x -per-host 2 -v https://proof.ovh.net/files/10Mb.dat
 
 # interrupt and resume: must reuse the same file, not "name (1).ext"
 timeout -s INT 12 go run ./cmd/ndownloader -d /tmp/y -chunk 1M <url>

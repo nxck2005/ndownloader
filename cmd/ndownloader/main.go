@@ -26,6 +26,8 @@ func main() {
 func run() error {
 	var (
 		threads   = flag.Int("n", download.DefaultThreads, "number of parallel download workers")
+		maxConns  = flag.Int("max-conns", 0, "total in-flight requests across all downloads (0 = same as -n)")
+		perHost   = flag.Int("per-host", 0, "in-flight requests per host (0 = same as -n)")
 		chunk     = flag.String("chunk", "4M", "chunk size (e.g. 512K, 4M, 1G)")
 		dir       = flag.String("d", ".", "destination directory")
 		retries   = flag.Int("retries", 3, "retries per chunk before giving up")
@@ -60,6 +62,17 @@ func run() error {
 		ResponseHeaderTimeout: 30 * time.Second,
 	})
 
+	// One Limiter, shared by every Download. With a single download the defaults
+	// match the worker count and so never bind; the caps exist for the point
+	// where a queue runs several downloads at once.
+	if *maxConns <= 0 {
+		*maxConns = *threads
+	}
+	if *perHost <= 0 {
+		*perHost = *threads
+	}
+	limiter := download.NewLimiter(*maxConns, *perHost)
+
 	d := download.New(download.Options{
 		URL:          flag.Arg(0),
 		Dir:          *dir,
@@ -68,6 +81,7 @@ func run() error {
 		MaxRetries:   *retries,
 		StallTimeout: *stall,
 		Client:       client,
+		Limiter:      limiter,
 	})
 
 	renderCtx, stopRender := context.WithCancel(context.Background())

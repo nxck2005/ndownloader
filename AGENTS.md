@@ -20,6 +20,7 @@ go test -race ./...          # -race is mandatory: shared file handle + atomics
 go test -race -run TestResumeAfterFailure ./internal/download
 go vet ./... && gofmt -l .
 go run ./cmd/ndownloader -n 8 -chunk 4M <url>
+go run ./cmd/ndownloader -per-host 2 <url>   # exercise the limiter's host cap
 ```
 
 ## Architecture
@@ -31,6 +32,8 @@ Flow: `Probe` (`probe.go`) issues a one-byte ranged GET to learn size, filename,
 Progress is **sampled, not pushed**: workers bump `atomic.Int64` counters (`progress.go`) and the renderer polls `Snapshot()` on a ticker. A channel send per chunk write would flood the render loop and add contention to the hot path.
 
 The chunk queue is a pre-filled, closed channel. Workers self-balance by pulling from it, which is why there is no static N-way range split and no work-stealing logic.
+
+`Run` also starts the stall watchdog, which is what makes it cover the single-stream path as well as the parallel one. The `Limiter` is owned by the *caller*, not by `Download` — that is the only arrangement in which its caps bind across more than one download.
 
 ## Invariants that are easy to break
 
@@ -50,6 +53,10 @@ These each correspond to a regression test; if you touch the relevant code, run 
 
 ## Testing approach
 
-`net/http/httptest` with a configurable `fakeServer` (`download_test.go`) covering range support or its absence, opportunistic gzip, ETag rotation mid-download, injected 500s, and HTTP/2. The server never delays request 1 so tests reach the download phase without stalling the probe.
+`net/http/httptest` with a configurable `fakeServer` (`download_test.go`) covering range support or its absence, opportunistic gzip, ETag rotation mid-download, injected 500s, HTTP/2, and a body that goes quiet mid-transfer (`hangAfter`). The server never delays *or* hangs on request 1, so tests reach the download phase without stalling the probe. `hangBody` blocks on the request context rather than sleeping, so a cancelled download actually reaps the handler instead of leaking it past the test.
+
+Concurrency caps are asserted, not assumed: `fakeServer.maxInflight` is a per-server high-water mark, and an optional shared `*inflight` lets two servers on different ports be watched as one global budget.
+
+Fixes to bugs of this kind pass a green suite trivially, so check that a new test *fails* against the bug — invert the fix, watch it fail, put it back.
 
 For real-world checks, compare against `curl -o` with `sha256sum`; interrupt with `timeout -s INT <n>` and rerun to exercise resume.

@@ -35,10 +35,9 @@ touching every error path.
 **4. Bubble Tea TUI.** By this point it is genuinely just a view: ticker →
 `Snapshot()` → render, plus key handling that calls `Manager` methods.
 
-Small independent wins, whenever: expand `README.md` (still the original two
-lines), and add checksum verification — a `-sha256 <hex>` flag is cheap given
-every byte is already streamed through one place, and nothing currently reads
-`Content-MD5` or digest headers.
+Small independent win, whenever: checksum verification. A `-sha256 <hex>` flag is
+cheap given every byte is already streamed through one place, and nothing
+currently reads `Content-MD5` or digest headers.
 
 ## Goal
 
@@ -101,13 +100,15 @@ the code back after Milestone 1.
    every in-flight chunk. With the 4 MiB default and 8 workers that is up to 32 MiB
    of refetch. Smaller `-chunk` trades request count for finer resume. A partial
    chunk offset could be persisted, but only if the bytes are known to be on disk.
-2. **Single-stream downloads cannot resume.** Correct — without ranges there is
-   nothing to resume with — but the UI does not say so, and a user interrupting a
-   large chunked download will assume otherwise.
+2. **Single-stream downloads cannot resume, and the UI claims otherwise.**
+   Unresumable is correct — without ranges there is nothing to resume with — but
+   `ui.Final` prints "rerun the same command to resume" on *every* interrupt and
+   stall, including this one. Rerunning actually restarts from zero into
+   `name (1).ext`. It needs to branch on `Target.Resumable`, which `Info()`
+   already exposes.
 3. **No content verification beyond length.** Completion checks bytes written
    against `Content-Length`. Nothing looks at `Content-MD5`/digest headers, and
    there is no way to pass an expected checksum.
-4. **`README.md` is still the original two lines.**
 
 ## Open questions
 

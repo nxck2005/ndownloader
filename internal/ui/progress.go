@@ -61,21 +61,37 @@ func Final(w io.Writer, d *download.Download, err error) {
 	if isTerminal(w) {
 		fmt.Fprint(w, "\r\033[K")
 	}
-	_, path := d.Info()
+	target, path := d.Info()
 	s := d.Snapshot()
 
 	if err != nil {
-		// Checked before context.Canceled: a stall is a cancellation underneath,
-		// but reporting it as an interrupt would blame the user for a dead
-		// connection.
+		// Only a ranged download leaves anything to continue from. Telling the
+		// user to rerun after a single-stream interrupt sends them into a restart
+		// from zero, writing "name (1).ext" alongside the abandoned partial.
+		hint := "; rerun the same command to resume"
+		switch {
+		case path == "":
+			hint = "" // died during the probe; nothing was written
+		case !target.Resumable:
+			hint = "; this server does not support ranges, so a rerun starts over"
+		}
+
+		// Checked before context.Canceled: a pause and a stall are both
+		// cancellations underneath, but reporting either as an interrupt would
+		// misattribute it — one to the user, the other to a dead connection.
+		if errors.Is(err, download.ErrPaused) {
+			fmt.Fprintf(w, "paused after %s (%s written); rerun the same command to resume\n",
+				round(s.Elapsed), humanBytes(s.Done))
+			return
+		}
 		if errors.Is(err, download.ErrStalled) {
-			fmt.Fprintf(w, "%v after %s (%s written); rerun the same command to resume\n",
-				err, round(s.Elapsed), humanBytes(s.Done))
+			fmt.Fprintf(w, "%v after %s (%s written)%s\n",
+				err, round(s.Elapsed), humanBytes(s.Done), hint)
 			return
 		}
 		if errors.Is(err, context.Canceled) {
-			fmt.Fprintf(w, "interrupted after %s (%s written); rerun the same command to resume\n",
-				round(s.Elapsed), humanBytes(s.Done))
+			fmt.Fprintf(w, "interrupted after %s (%s written)%s\n",
+				round(s.Elapsed), humanBytes(s.Done), hint)
 			return
 		}
 		fmt.Fprintf(w, "failed after %s (%s written): %v\n",

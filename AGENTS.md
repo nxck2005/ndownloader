@@ -48,6 +48,21 @@ These each correspond to a regression test; if you touch the relevant code, run 
 - **Never `http.Client.Timeout`.** It caps total transfer time and kills long downloads. Cancellation is `context.Context` plus the stall watchdog in `watchStall`.
 - **`watchStall` is started in `Run`, not in `runWorkers`.** It has to cover the single-stream path too: that path has no `Client.Timeout` to save it, and `ResponseHeaderTimeout` guards headers, not a body that goes quiet mid-transfer. A stall is relabelled `ErrStalled` so it does not read as a user interrupt. (`TestStallTimeoutSingleStream`, `TestUserCancelIsNotReportedAsStall`)
 - **Every request goes through the shared `Limiter` — probe, single-stream, and each chunk.** It is only meaningful when one instance is shared across downloads; a per-`Download` limiter caps at that download's own worker count and never binds, which is what the old `applyDefaults` did. Acquisition is always **host token first, then global**: the other order lets one busy host hold the whole global budget while its workers queue on the host cap, starving every other host. (`TestLimiterPerHostCap`, `TestLimiterGlobalCapAcrossHosts`)
+- **Pause unwinds the workers, it does not park them.** A parked worker still
+  holds its `Limiter` tokens, so a paused download would throttle every download
+  still running — the same starvation the acquire ordering exists to prevent.
+  Pause flushes the sidecar, closes the file, and returns `ErrPaused`; `Run` is
+  re-runnable and continues from the sidecar. (`TestPausedDownloadReleasesLimiterTokens`,
+  `TestPauseThenResumeIsByteExact`)
+- **`Run` resets per-attempt state at entry.** A resumed attempt re-adds the
+  chunks the sidecar records as complete, so without zeroing the counters those
+  bytes are counted by both attempts and `Done` overshoots `Total`.
+  (`TestResumeDoesNotDoubleCountProgress`)
+- **Pause is refused for a non-resumable target.** Single-stream downloads write
+  no sidecar, so "resuming" one restarts from zero into a forked `name (1).ext`.
+  `Pause` returns `ErrNotResumable`; cancel is the only honest option there, and
+  `ui.Final` must branch on `Target.Resumable` before offering a resume hint.
+  (`TestPauseRejectedForNonResumable`)
 - **Never `log.Fatal` off the main path** — errors propagate through the error channel so resume state still flushes.
 - **`Content-Disposition` filenames are attacker-controlled.** `sanitize` in `filename.go` strips the directory portion *before* removing separators; doing it the other way turns `../../x` into `...x`.
 

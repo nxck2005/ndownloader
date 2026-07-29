@@ -84,6 +84,10 @@ func (s *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.changeEtagAfter > 0 && n > s.changeEtagAfter {
 		etag = `"rotated"`
 	}
+	// Snapshot the behaviour knobs under the lock. Tests flip these mid-run (to
+	// heal a failing server, or to stop stalling a resumed attempt), and requests
+	// from the previous attempt may still be draining when they do.
+	delay, failFrom, hangAfter := s.delay, s.failFrom, s.hangAfter
 	s.mu.Unlock()
 
 	if s.shared != nil {
@@ -99,20 +103,22 @@ func (s *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Never delay the probe (request 1), only the chunk fetches; tests that
 	// want a slow transfer still need to reach the download phase promptly.
-	if s.delay > 0 && n > 1 {
-		time.Sleep(s.delay)
+	if delay > 0 && n > 1 {
+		time.Sleep(delay)
 	}
-	if s.failFrom > 0 && n > s.failFrom {
+	if failFrom > 0 && n > failFrom {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
 	// Like delay, hanging never applies to the probe (request 1), so tests still
 	// reach the download phase.
-	hang := s.hangAfter > 0 && n > 1
+	if n <= 1 {
+		hangAfter = 0
+	}
 
 	if !s.acceptRanges {
-		s.serveWhole(w, r, hang)
+		s.serveWhole(w, r, hangAfter)
 		return
 	}
 
@@ -121,13 +127,13 @@ func (s *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	rangeHeader := r.Header.Get("Range")
 	if rangeHeader == "" {
-		s.serveWhole(w, r, hang)
+		s.serveWhole(w, r, hangAfter)
 		return
 	}
 	// A stale If-Range means the client's view of the file is out of date;
 	// answer with the whole (new) entity, exactly as RFC 9110 requires.
 	if ir := r.Header.Get("If-Range"); ir != "" && ir != etag {
-		s.serveWhole(w, r, hang)
+		s.serveWhole(w, r, hangAfter)
 		return
 	}
 
@@ -139,8 +145,8 @@ func (s *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(s.data)))
 	w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
 	w.WriteHeader(http.StatusPartialContent)
-	if hang {
-		s.hangBody(w, r, s.data[start:end+1])
+	if hangAfter > 0 {
+		s.hangBody(w, r, s.data[start:end+1], hangAfter)
 		return
 	}
 	w.Write(s.data[start : end+1])
@@ -150,15 +156,15 @@ func (s *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // progress, then goes quiet — the shape of a connection that dies mid-transfer.
 // It blocks on the request context rather than sleeping, so cancelling the
 // download actually reaps the handler instead of leaking it past the test.
-func (s *fakeServer) hangBody(w http.ResponseWriter, r *http.Request, body []byte) {
-	w.Write(body[:min(s.hangAfter, len(body))])
+func (s *fakeServer) hangBody(w http.ResponseWriter, r *http.Request, body []byte, hangAfter int) {
+	w.Write(body[:min(hangAfter, len(body))])
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
 	<-r.Context().Done()
 }
 
-func (s *fakeServer) serveWhole(w http.ResponseWriter, r *http.Request, hang bool) {
+func (s *fakeServer) serveWhole(w http.ResponseWriter, r *http.Request, hangAfter int) {
 	if s.gzipIfOffered && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.WriteHeader(http.StatusOK)
@@ -169,8 +175,8 @@ func (s *fakeServer) serveWhole(w http.ResponseWriter, r *http.Request, hang boo
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(s.data)))
 	w.WriteHeader(http.StatusOK)
-	if hang {
-		s.hangBody(w, r, s.data)
+	if hangAfter > 0 {
+		s.hangBody(w, r, s.data, hangAfter)
 		return
 	}
 	w.Write(s.data)

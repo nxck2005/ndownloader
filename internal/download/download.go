@@ -55,6 +55,25 @@ func (o *Options) applyDefaults() {
 // whoever is watching. Either way the resume state has been flushed.
 var ErrStalled = errors.New("stalled: no bytes received")
 
+// ErrPaused reports that the transfer stopped because Pause was called. Like
+// ErrStalled it is a context cancellation underneath, and like ErrStalled it is
+// a different event to whoever is watching — this one is not a failure at all.
+// The resume state has been flushed and the file closed; calling Run again
+// continues from where it stopped.
+var ErrPaused = errors.New("paused")
+
+// ErrNotRunning reports a Pause on a download that is not transferring. A
+// download still resolving its probe counts as not running: nothing is on disk
+// yet, so there is nothing to pause and nothing to resume from.
+var ErrNotRunning = errors.New("download is not running")
+
+// ErrNotResumable reports a Pause on a transfer that could never be continued.
+// A server that does not honour ranges gives us no sidecar and no way to ask for
+// the rest of the file, so pausing one would silently mean starting over — into
+// a forked "name (1).ext", since UniquePath has no state file to recognise.
+// Cancel is the only honest option for these.
+var ErrNotResumable = errors.New("download cannot be paused: server does not support ranges")
+
 // Download is one file transfer. It knows nothing about any UI: progress is
 // exposed as a pollable Snapshot rather than pushed as events.
 type Download struct {
@@ -63,11 +82,13 @@ type Download struct {
 	file *os.File
 
 	stalled atomic.Bool
+	paused  atomic.Bool
 
 	mu     sync.RWMutex
 	target Target
 	path   string
-	host   string // resolved post-redirect host, for the limiter
+	host   string             // resolved post-redirect host, for the limiter
+	cancel context.CancelFunc // set while Run is transferring, nil otherwise
 }
 
 func New(opts Options) *Download {
@@ -94,6 +115,7 @@ func (d *Download) Info() (Target, string) {
 func (d *Download) Run(ctx context.Context) error {
 	d.prog.reset()
 	d.stalled.Store(false)
+	d.paused.Store(false)
 
 	// The probe is one request like any other, so it goes through the limiter
 	// too — keyed on the host we were given, since the redirect target is
@@ -127,24 +149,76 @@ func (d *Download) Run(ctx context.Context) error {
 	// after the probe, which ResponseHeaderTimeout already covers.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	// Publish the cancel so Pause can reach it, and withdraw it on the way out:
+	// a nil cancel is how Pause tells a transfer in progress from one that has
+	// already finished.
+	d.mu.Lock()
+	d.cancel = cancel
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.cancel = nil
+		d.mu.Unlock()
+	}()
+
 	done := make(chan struct{})
 	defer close(done)
 	go d.watchStall(cancel, done)
 
 	if !t.Resumable || t.Size < 0 {
-		return d.asStall(d.single(ctx, t))
+		return d.classify(d.single(ctx, t))
 	}
-	return d.asStall(d.parallel(ctx, t))
+	return d.classify(d.parallel(ctx, t))
 }
 
-// asStall relabels the cancellation the watchdog caused. The error surfacing
+// Pause stops the transfer without failing it: workers wind down, the resume
+// sidecar is flushed, the file is closed, and Run returns ErrPaused. Run may
+// then be called again to continue.
+//
+// It deliberately does not park the workers with the file held open. A parked
+// worker would still hold its Limiter tokens, and a paused download holding
+// tokens would throttle every download that is still running — the same
+// starvation the acquire ordering in Limiter.acquire exists to prevent. Since
+// the flush-and-reopen path has to be correct anyway (it is what survives a
+// process exit), pause reuses it rather than adding a second resume mechanism.
+func (d *Download) Pause() error {
+	d.mu.RLock()
+	cancel, target, path := d.cancel, d.target, d.path
+	d.mu.RUnlock()
+
+	if cancel == nil || path == "" {
+		return ErrNotRunning
+	}
+	if !target.Resumable || target.Size < 0 {
+		return ErrNotResumable
+	}
+
+	// Set before cancelling, exactly as watchStall does: classify reads this to
+	// tell a pause apart from an interrupt, and the cancellation is what wakes it.
+	d.paused.Store(true)
+	cancel()
+	return nil
+}
+
+// classify relabels the cancellations we caused ourselves. The error surfacing
 // from a transport mid-transfer is a *url.Error wrapping context.Canceled, so
 // errors.Is is the only reliable test.
-func (d *Download) asStall(err error) error {
-	if err == nil || !d.stalled.Load() || !errors.Is(err, context.Canceled) {
+//
+// Pause outranks a stall: if a connection had already gone quiet when the user
+// hit pause, their action is the one worth reporting. Either way the resume
+// state is flushed, so the precedence is cosmetic.
+func (d *Download) classify(err error) error {
+	if err == nil || !errors.Is(err, context.Canceled) {
 		return err
 	}
-	return fmt.Errorf("%w for %s", ErrStalled, d.opts.StallTimeout)
+	switch {
+	case d.paused.Load():
+		return ErrPaused
+	case d.stalled.Load():
+		return fmt.Errorf("%w for %s", ErrStalled, d.opts.StallTimeout)
+	}
+	return err
 }
 
 // single is the fallback for servers that do not honour ranges or do not tell

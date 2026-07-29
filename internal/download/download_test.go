@@ -451,6 +451,40 @@ func TestResumeDoesNotDoubleCountProgress(t *testing.T) {
 	}
 }
 
+// Elapsed must stop when the download does. A counter that keeps running turns
+// every derived figure stale: a completed file's average rate decays towards
+// zero for as long as the process lives, which in a queue means the first file
+// finished looks slower the longer the rest of the queue takes.
+func TestElapsedStopsWhenTheDownloadDoes(t *testing.T) {
+	data := payload(256 << 10)
+	fs := &fakeServer{data: data, etag: `"v1"`, acceptRanges: true}
+	srv := httptest.NewServer(fs)
+	defer srv.Close()
+
+	d := New(testOptions(t, srv.URL+"/quick.bin", t.TempDir()))
+	if err := d.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	first := d.Snapshot().Elapsed
+	time.Sleep(50 * time.Millisecond)
+	if second := d.Snapshot().Elapsed; second != first {
+		t.Errorf("Elapsed moved after completion: %v then %v", first, second)
+	}
+	if first <= 0 {
+		t.Errorf("Elapsed = %v, want a positive duration", first)
+	}
+
+	// A resumed attempt starts the clock again rather than inheriting the frozen
+	// one; otherwise Elapsed would be stuck at the first attempt's value forever.
+	if err := d.Run(context.Background()); err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	if again := d.Snapshot().Elapsed; again <= 0 {
+		t.Errorf("Elapsed after a second attempt = %v, want a positive duration", again)
+	}
+}
+
 func TestUniquePathAvoidsClobbering(t *testing.T) {
 	dir := t.TempDir()
 	existing := filepath.Join(dir, "file.txt")

@@ -25,25 +25,26 @@ func main() {
 
 func run() error {
 	var (
-		threads   = flag.Int("n", download.DefaultThreads, "number of parallel download workers")
-		maxConns  = flag.Int("max-conns", 0, "total in-flight requests across all downloads (0 = same as -n)")
+		threads   = flag.Int("n", download.DefaultThreads, "number of parallel download workers per file")
+		maxActive = flag.Int("max-active", download.DefaultMaxActive, "downloads running at once")
+		maxConns  = flag.Int("max-conns", 0, "total in-flight requests across all downloads (0 = -n × -max-active)")
 		perHost   = flag.Int("per-host", 0, "in-flight requests per host (0 = same as -n)")
 		chunk     = flag.String("chunk", "4M", "chunk size (e.g. 512K, 4M, 1G)")
 		dir       = flag.String("d", ".", "destination directory")
 		retries   = flag.Int("retries", 3, "retries per chunk before giving up")
 		stall     = flag.Duration("stall", 60*time.Second, "abort if no bytes arrive for this long")
 		allowH2   = flag.Bool("http2", false, "allow HTTP/2 (workers then share one TCP connection)")
-		showFlags = flag.Bool("v", false, "print the resolved target before downloading")
+		showFlags = flag.Bool("v", false, "print the resolved targets when finished")
 	)
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: ndownloader [flags] <url>\n\n")
+		fmt.Fprintf(os.Stderr, "usage: ndownloader [flags] <url>...\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 
-	if flag.NArg() != 1 {
+	if flag.NArg() == 0 {
 		flag.Usage()
-		return errors.New("exactly one URL is required")
+		return errors.New("at least one URL is required")
 	}
 
 	chunkSize, err := parseSize(*chunk)
@@ -62,41 +63,53 @@ func run() error {
 		ResponseHeaderTimeout: 30 * time.Second,
 	})
 
-	// One Limiter, shared by every Download. With a single download the defaults
-	// match the worker count and so never bind; the caps exist for the point
-	// where a queue runs several downloads at once.
+	// The whole queue shares one Limiter, which the Manager owns. Defaulting
+	// -max-conns to the full worker budget means it does not bind on its own;
+	// -per-host stays at one download's worth so several downloads pointed at the
+	// same server do not multiply the load on it.
 	if *maxConns <= 0 {
-		*maxConns = *threads
+		*maxConns = *threads * *maxActive
 	}
 	if *perHost <= 0 {
 		*perHost = *threads
 	}
-	limiter := download.NewLimiter(*maxConns, *perHost)
 
-	d := download.New(download.Options{
-		URL:          flag.Arg(0),
-		Dir:          *dir,
-		Threads:      *threads,
-		ChunkSize:    chunkSize,
-		MaxRetries:   *retries,
-		StallTimeout: *stall,
-		Client:       client,
-		Limiter:      limiter,
+	m := download.NewManager(download.ManagerOptions{
+		MaxActive: *maxActive,
+		MaxConns:  *maxConns,
+		PerHost:   *perHost,
+		Client:    client,
 	})
-
-	renderCtx, stopRender := context.WithCancel(context.Background())
-	go ui.Render(renderCtx, os.Stderr, d, 100*time.Millisecond)
-
-	runErr := d.Run(ctx)
-	stopRender()
-
-	if *showFlags {
-		target, path := d.Info()
-		fmt.Fprintf(os.Stderr, "url=%s resumable=%t size=%d path=%s\n",
-			target.URL, target.Resumable, target.Size, path)
+	for _, url := range flag.Args() {
+		// Client and Limiter are left unset on purpose: Add supplies the shared
+		// pair, and that sharing is the only arrangement in which the caps bind.
+		m.Add(download.Options{
+			URL:          url,
+			Dir:          *dir,
+			Threads:      *threads,
+			ChunkSize:    chunkSize,
+			MaxRetries:   *retries,
+			StallTimeout: *stall,
+		})
 	}
 
-	ui.Final(os.Stderr, d, runErr)
+	// The renderer runs on its own context so it survives the interrupt that
+	// stops the queue, and can paint the final state.
+	renderCtx, stopRender := context.WithCancel(context.Background())
+	go ui.Render(renderCtx, os.Stderr, m, 100*time.Millisecond)
+
+	m.Start(ctx)
+	runErr := m.Wait()
+	stopRender()
+
+	ui.Final(os.Stderr, m)
+
+	if *showFlags {
+		for _, row := range m.Snapshot() {
+			fmt.Fprintf(os.Stderr, "url=%s resumable=%t size=%d path=%s state=%s\n",
+				row.Target.URL, row.Target.Resumable, row.Target.Size, row.Path, row.State)
+		}
+	}
 	return runErr
 }
 

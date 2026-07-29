@@ -116,6 +116,7 @@ func (d *Download) Run(ctx context.Context) error {
 	d.prog.reset()
 	d.stalled.Store(false)
 	d.paused.Store(false)
+	defer d.prog.stop()
 
 	// The probe is one request like any other, so it goes through the limiter
 	// too — keyed on the host we were given, since the redirect target is

@@ -1,117 +1,133 @@
-// Package ui renders download progress. Milestone 1 is a single rewriting
-// line; a Bubble Tea front-end will replace it without the engine changing,
-// because progress is sampled here rather than pushed from there.
+// Package ui renders download progress. Milestone 1 is a set of rewriting
+// lines, one per queued download; a Bubble Tea front-end will replace it
+// without the engine changing, because progress is sampled here rather than
+// pushed from there.
 package ui
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/nxck2005/ndownloader/internal/download"
 )
 
-const barWidth = 32
+const (
+	barWidth  = 32
+	nameWidth = 28
+)
 
-// Render samples the download until ctx is cancelled. It never writes from the
-// engine's goroutines, so rendering cost cannot slow the transfer.
-func Render(ctx context.Context, w io.Writer, d *download.Download, interval time.Duration) {
+// Render samples the queue until ctx is cancelled. It never writes from the
+// engine's goroutines, so rendering cost cannot slow a transfer.
+func Render(ctx context.Context, w io.Writer, m *download.Manager, interval time.Duration) {
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 
 	interactive := isTerminal(w)
-	var lastDone int64
-	var lastAt time.Time
-	var speed float64 // bytes/sec, exponentially smoothed
+	rates := map[download.ID]*rate{}
+	painted := 0
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
-			s := d.Snapshot()
-			if !lastAt.IsZero() {
-				if dt := now.Sub(lastAt).Seconds(); dt > 0 {
-					sample := float64(s.Done-lastDone) / dt
-					if speed == 0 {
-						speed = sample
-					} else {
-						speed = 0.7*speed + 0.3*sample
-					}
+			rows := m.Snapshot()
+			lines := make([]string, 0, len(rows))
+			for _, row := range rows {
+				r, ok := rates[row.ID]
+				if !ok {
+					r = &rate{}
+					rates[row.ID] = r
 				}
+				lines = append(lines, line(row, r.sample(row.Progress.Done, now)))
 			}
-			lastDone, lastAt = s.Done, now
 
-			line := format(d, s, speed)
-			if interactive {
-				fmt.Fprintf(w, "\r\033[K%s", line)
+			if !interactive {
+				for _, l := range lines {
+					fmt.Fprintln(w, l)
+				}
+				continue
+			}
+			// Rewind over the block drawn last frame, then redraw it in place.
+			if painted > 0 {
+				fmt.Fprintf(w, "\033[%dA", painted)
+			}
+			for _, l := range lines {
+				fmt.Fprintf(w, "\r\033[K%s\n", l)
+			}
+			painted = len(lines)
+		}
+	}
+}
+
+// Final prints the closing summary, replacing whatever the renderer left on
+// screen.
+func Final(w io.Writer, m *download.Manager) {
+	rows := m.Snapshot()
+	if isTerminal(w) && len(rows) > 0 {
+		fmt.Fprintf(w, "\033[%dA", len(rows))
+		for range rows {
+			fmt.Fprint(w, "\r\033[K\n")
+		}
+		fmt.Fprintf(w, "\033[%dA", len(rows))
+	}
+	for _, row := range rows {
+		fmt.Fprintln(w, summary(row))
+	}
+}
+
+// rate is an exponentially smoothed bytes-per-second estimate over successive
+// samples of one download's Done counter.
+type rate struct {
+	lastDone int64
+	lastAt   time.Time
+	speed    float64
+}
+
+func (r *rate) sample(done int64, now time.Time) float64 {
+	if !r.lastAt.IsZero() {
+		if dt := now.Sub(r.lastAt).Seconds(); dt > 0 {
+			s := float64(done-r.lastDone) / dt
+			if r.speed == 0 {
+				r.speed = s
 			} else {
-				fmt.Fprintln(w, line)
+				r.speed = 0.7*r.speed + 0.3*s
 			}
 		}
 	}
+	r.lastDone, r.lastAt = done, now
+	return r.speed
 }
 
-// Final prints the closing summary, replacing any in-progress line.
-func Final(w io.Writer, d *download.Download, err error) {
-	if isTerminal(w) {
-		fmt.Fprint(w, "\r\033[K")
-	}
-	target, path := d.Info()
-	s := d.Snapshot()
+func line(row download.ItemSnapshot, speed float64) string {
+	name := displayName(row)
+	s := row.Progress
 
-	if err != nil {
-		// Only a ranged download leaves anything to continue from. Telling the
-		// user to rerun after a single-stream interrupt sends them into a restart
-		// from zero, writing "name (1).ext" alongside the abandoned partial.
-		hint := "; rerun the same command to resume"
-		switch {
-		case path == "":
-			hint = "" // died during the probe; nothing was written
-		case !target.Resumable:
-			hint = "; this server does not support ranges, so a rerun starts over"
-		}
-
-		// Checked before context.Canceled: a pause and a stall are both
-		// cancellations underneath, but reporting either as an interrupt would
-		// misattribute it — one to the user, the other to a dead connection.
-		if errors.Is(err, download.ErrPaused) {
-			fmt.Fprintf(w, "paused after %s (%s written); rerun the same command to resume\n",
-				round(s.Elapsed), humanBytes(s.Done))
-			return
-		}
-		if errors.Is(err, download.ErrStalled) {
-			fmt.Fprintf(w, "%v after %s (%s written)%s\n",
-				err, round(s.Elapsed), humanBytes(s.Done), hint)
-			return
-		}
-		if errors.Is(err, context.Canceled) {
-			fmt.Fprintf(w, "interrupted after %s (%s written)%s\n",
-				round(s.Elapsed), humanBytes(s.Done), hint)
-			return
-		}
-		fmt.Fprintf(w, "failed after %s (%s written): %v\n",
-			round(s.Elapsed), humanBytes(s.Done), err)
-		return
+	switch row.State {
+	case download.Queued:
+		return fmt.Sprintf("%s  queued", name)
+	case download.Paused:
+		return fmt.Sprintf("%s  paused at %s", name, humanBytes(s.Done))
+	case download.Canceled:
+		return fmt.Sprintf("%s  canceled at %s", name, humanBytes(s.Done))
+	case download.Failed:
+		return fmt.Sprintf("%s  failed: %v", name, row.Err)
+	case download.Done:
+		return fmt.Sprintf("%s  done  %s in %s", name, humanBytes(s.Done), round(s.Elapsed))
 	}
 
-	avg := float64(s.Done) / s.Elapsed.Seconds()
-	fmt.Fprintf(w, "saved %s (%s) in %s, avg %s/s\n",
-		path, humanBytes(s.Done), round(s.Elapsed), humanBytes(int64(avg)))
-}
-
-func format(d *download.Download, s download.Snapshot, speed float64) string {
-	target, path := d.Info()
-	name := path
-	if name == "" {
-		return "connecting..."
+	if row.Path == "" {
+		return fmt.Sprintf("%s  connecting...", name)
 	}
 
 	var b strings.Builder
+	b.WriteString(name)
+	b.WriteString("  ")
 	if s.Total > 0 {
 		frac := float64(s.Done) / float64(s.Total)
 		filled := int(frac * barWidth)
@@ -126,15 +142,72 @@ func format(d *download.Download, s download.Snapshot, speed float64) string {
 	}
 
 	fmt.Fprintf(&b, "  %s/s", humanBytes(int64(speed)))
-
 	if s.Total > 0 && speed > 0 {
 		eta := time.Duration(float64(s.Total-s.Done)/speed) * time.Second
 		fmt.Fprintf(&b, "  eta %s", round(eta))
 	}
-	if !target.Resumable {
+	if !row.Target.Resumable {
 		b.WriteString("  (single stream)")
 	}
 	return b.String()
+}
+
+func summary(row download.ItemSnapshot) string {
+	s := row.Progress
+	name := strings.TrimSpace(displayName(row))
+
+	switch row.State {
+	case download.Done:
+		avg := float64(s.Done) / s.Elapsed.Seconds()
+		return fmt.Sprintf("saved %s (%s) in %s, avg %s/s",
+			row.Path, humanBytes(s.Done), round(s.Elapsed), humanBytes(int64(avg)))
+	case download.Queued:
+		return fmt.Sprintf("%s: never started", name)
+	case download.Failed:
+		// A stall is a cancellation underneath, but reporting it as an interrupt
+		// would blame the user for a dead connection.
+		return fmt.Sprintf("%s: failed after %s (%s written): %v%s",
+			name, round(s.Elapsed), humanBytes(s.Done), row.Err, resumeHint(row))
+	case download.Paused:
+		return fmt.Sprintf("%s: paused after %s (%s written); rerun the same command to resume",
+			name, round(s.Elapsed), humanBytes(s.Done))
+	case download.Canceled:
+		return fmt.Sprintf("%s: interrupted after %s (%s written)%s",
+			name, round(s.Elapsed), humanBytes(s.Done), resumeHint(row))
+	}
+	return fmt.Sprintf("%s: %s", name, row.State)
+}
+
+// resumeHint is only honest for a ranged download. Telling the user to rerun
+// after a single-stream interrupt sends them into a restart from zero, writing
+// "name (1).ext" alongside the abandoned partial.
+func resumeHint(row download.ItemSnapshot) string {
+	switch {
+	case row.Path == "":
+		return "" // died during the probe; nothing was written
+	case !row.Target.Resumable:
+		return "; this server does not support ranges, so a rerun starts over"
+	}
+	return "; rerun the same command to resume"
+}
+
+// displayName is the output filename once the probe has resolved one, and the
+// URL until then. It is padded so the bars line up down the queue.
+func displayName(row download.ItemSnapshot) string {
+	name := row.URL
+	if row.Path != "" {
+		name = filepath.Base(row.Path)
+	}
+	// Truncate by rune, not by byte: filenames are frequently not ASCII, and
+	// cutting one mid-rune puts a replacement character on screen.
+	if r := []rune(name); len(r) > nameWidth {
+		name = string(r[:nameWidth-1]) + "…"
+	}
+	// Pad by rune count too; %-*s would count bytes and misalign the column.
+	if pad := nameWidth - len([]rune(name)); pad > 0 {
+		name += strings.Repeat(" ", pad)
+	}
+	return name
 }
 
 func humanBytes(n int64) string {

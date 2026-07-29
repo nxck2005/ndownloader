@@ -13,9 +13,11 @@ type Progress struct {
 	done    atomic.Int64
 	workers []atomic.Int64
 
-	// started is Unix nanos rather than a time.Time because reset restamps it
-	// while the UI is polling Snapshot; a plain field would be a data race.
-	started atomic.Int64
+	// started and finished are Unix nanos rather than time.Time because reset
+	// restamps them while the UI is polling Snapshot; plain fields would be a
+	// data race. finished is 0 while the attempt is still running.
+	started  atomic.Int64
+	finished atomic.Int64
 }
 
 func newProgress(workers int) *Progress {
@@ -39,6 +41,15 @@ func (p *Progress) reset() {
 		p.workers[i].Store(0)
 	}
 	p.started.Store(time.Now().UnixNano())
+	p.finished.Store(0)
+}
+
+// stop freezes Elapsed. Without it a finished download's elapsed time keeps
+// climbing for as long as the process lives, and the average rate derived from
+// it decays towards zero — a queue would report its first completed file as
+// slower and slower while the rest of the queue ran.
+func (p *Progress) stop() {
+	p.finished.CompareAndSwap(0, time.Now().UnixNano())
 }
 
 func (p *Progress) add(worker int, n int64) {
@@ -58,11 +69,15 @@ type Snapshot struct {
 }
 
 func (p *Progress) Snapshot() Snapshot {
+	end := time.Now()
+	if f := p.finished.Load(); f != 0 {
+		end = time.Unix(0, f)
+	}
 	s := Snapshot{
 		Total:   p.total.Load(),
 		Done:    p.done.Load(),
 		Workers: make([]int64, len(p.workers)),
-		Elapsed: time.Since(time.Unix(0, p.started.Load())),
+		Elapsed: end.Sub(time.Unix(0, p.started.Load())),
 	}
 	for i := range p.workers {
 		s.Workers[i] = p.workers[i].Load()

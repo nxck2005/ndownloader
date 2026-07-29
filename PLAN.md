@@ -4,40 +4,47 @@ Roadmap, design rationale, and known gaps. `AGENTS.md` holds the invariants that
 must not be broken; this file holds what is not built yet and why things are the
 way they are.
 
-Status as of 2026-07-24: **Milestone 1 complete** — parallel ranged engine plus a
-line-based CLI. Verified against real servers, byte-identical to `curl`. The
-limiter and stall-watchdog gaps are fixed; the engine is ready for a `Manager`.
+Status as of 2026-07-29: **Milestone 2 engine work complete.** `Manager` owns a
+queue, one shared `Limiter`, and a cap on concurrent downloads; pause is a
+first-class state distinct from cancel; the CLI takes several URLs. Verified
+against real servers — a two-URL queue interrupted with SIGINT and rerun resumes
+into the same files and comes out byte-identical to `curl`.
+
+What is left for the TUI is the TUI.
 
 ## Very next steps
 
-Ordered. Step 3 gets materially harder once a UI sits on top of the engine, so
-resist jumping to step 4 first. Details for each are under
-[Known gaps](#known-gaps) and [Open questions](#open-questions); this is the
-sequencing.
+**1. Bubble Tea TUI.** The engine prerequisites are done, so this is now
+genuinely just a view: ticker → `Manager.Snapshot()` → render, plus key handling
+that calls `Pause`/`Resume`/`Cancel`. `Manager.Start` and `Wait` are split
+precisely so a TUI can hold a Manager open across an idle queue while the CLI
+drains and exits.
 
-**1. Benchmark HTTP/1.1 against h2.** The `-http2` flag already exists, so this is
-just timing the same large CDN file both ways a few times. Settle it before a UI
-exposes it as a toggle.
-
-**2. Add a `Manager` type.** Owns a queue of `Download`s, one shared `Limiter`,
-and a global concurrency cap. The limiter is already built for this: `NewLimiter`
-takes a global and a per-host budget, a nil `Options.Limiter` means no cap, and
-the CLI already constructs a single instance the way a `Manager` will. Engine-
-side, still stdlib, still testable without a UI. Nothing currently owns more than
-one download.
-
-**3. Make pause a first-class state, distinct from cancel.** Everything today is a
-context cancel surfacing as `context.Canceled` — except a stall, which is now
-`ErrStalled`. Pause must stop workers, flush state, hold the file open, and not
-look like a failure. Design it into `Manager` from the start — retrofitting means
-touching every error path.
-
-**4. Bubble Tea TUI.** By this point it is genuinely just a view: ticker →
-`Snapshot()` → render, plus key handling that calls `Manager` methods.
+**2. Benchmark HTTP/1.1 against h2.** Independent of everything else and still
+unmeasured. The `-http2` flag already exists, so this is just timing the same
+large CDN file both ways a few times. Settle it before the TUI exposes it as a
+toggle.
 
 Small independent win, whenever: checksum verification. A `-sha256 <hex>` flag is
 cheap given every byte is already streamed through one place, and nothing
 currently reads `Content-MD5` or digest headers.
+
+## Pause: why it unwinds rather than parks
+
+The earlier plan here said pause should hold the file open. It does not, and the
+reason is the `Limiter`. A parked worker still holds its tokens, so a paused
+download would throttle every download still running — precisely the starvation
+the host-token-then-global-token ordering exists to prevent. It would also hold
+an fd and N sockets across an arbitrary human-scale pause.
+
+So pause cancels the workers, flushes the sidecar, closes the file, and returns
+`ErrPaused`; `Run` is re-runnable and continues from the sidecar. That path has
+to be correct regardless, since it is the one that survives a process exit —
+parking would have been a second resume mechanism to keep working.
+
+The consequence is that pause is meaningless without a sidecar, so `Pause`
+returns `ErrNotResumable` for a single-stream download rather than silently
+restarting it into `name (1).ext`.
 
 ## Goal
 
@@ -76,20 +83,21 @@ UI, so Bubble Tea can replace the line renderer without the engine changing.
 
 ## Milestone 2 — TUI
 
-Bubble Tea + Lipgloss in `internal/ui`, consuming `Snapshot()` from a `tea.Cmd`
-ticker. Scope: a multi-download queue, per-worker progress bars, and
-pause/resume/cancel wired to per-download contexts.
+Bubble Tea + Lipgloss in `internal/ui`, consuming `Manager.Snapshot()` from a
+`tea.Cmd` ticker. Scope: a multi-download queue, per-worker progress bars, and
+pause/resume/cancel wired to `Manager` methods.
 
-Prerequisites in the engine, which is currently single-download:
+The engine prerequisites are done:
 
-- **A real `Manager`/queue type.** `Download` handles one file; nothing owns a set
-  of them, schedules them, or bounds how many run at once. It must build one
-  `Limiter` and pass that same instance to every `Download` — that is the only
-  arrangement in which the caps bind.
-- **Pause needs to be distinct from cancel.** Today cancellation is a context
-  cancel that surfaces as `context.Canceled`. Pause should stop workers, flush
-  state, and hold the file open — it must not look like a failure to the UI.
-  `ErrStalled` is the precedent: same cancellation underneath, different event.
+- `Manager` owns the queue, one `Limiter`, one `*http.Client`, and `MaxActive`.
+  `Add` overwrites `Options.Limiter`/`Client` rather than filling them in when
+  unset, since a caller-supplied limiter would be the per-download one that never
+  binds.
+- Pause is `ErrPaused`, distinct from both `context.Canceled` and `ErrStalled`,
+  and a paused download occupies no scheduler slot.
+
+Still open for the TUI itself: terminal resize handling, and what to show per
+worker when `Threads` exceeds the visible rows.
 
 ## Known gaps
 
@@ -100,15 +108,15 @@ the code back after Milestone 1.
    every in-flight chunk. With the 4 MiB default and 8 workers that is up to 32 MiB
    of refetch. Smaller `-chunk` trades request count for finer resume. A partial
    chunk offset could be persisted, but only if the bytes are known to be on disk.
-2. **Single-stream downloads cannot resume, and the UI claims otherwise.**
-   Unresumable is correct — without ranges there is nothing to resume with — but
-   `ui.Final` prints "rerun the same command to resume" on *every* interrupt and
-   stall, including this one. Rerunning actually restarts from zero into
-   `name (1).ext`. It needs to branch on `Target.Resumable`, which `Info()`
-   already exposes.
-3. **No content verification beyond length.** Completion checks bytes written
+2. **No content verification beyond length.** Completion checks bytes written
    against `Content-Length`. Nothing looks at `Content-MD5`/digest headers, and
    there is no way to pass an expected checksum.
+3. **A cancelled download leaves its sidecar behind.** That is deliberate — it
+   stays resumable by a later run — but nothing ever cleans up the sidecar of a
+   download the user has abandoned for good. There is no `Manager.Remove` yet.
+4. **`Wait` blocks forever on a queue where everything is paused.** Pausing
+   implies an intent to resume, so that is the intended reading, but a CLI with
+   no pause key cannot reach it and a TUI must not rely on `Wait` returning.
 
 ## Open questions
 
@@ -146,6 +154,13 @@ go run ./cmd/ndownloader -d /tmp/x -per-host 2 -v https://proof.ovh.net/files/10
 timeout -s INT 12 go run ./cmd/ndownloader -d /tmp/y -chunk 1M <url>
 cat /tmp/y/*.ndl          # inspect completed chunk indices
 go run ./cmd/ndownloader -d /tmp/y -chunk 1M <url>
+
+# a queue: -max-active bounds files, -max-conns bounds requests across all of
+# them. Interrupt and rerun; every file must resume into itself.
+timeout -s INT 12 go run ./cmd/ndownloader -d /tmp/y -chunk 1M -max-active 2 \
+    https://proof.ovh.net/files/10Mb.dat https://proof.ovh.net/files/1Mb.dat
+go run ./cmd/ndownloader -d /tmp/y -chunk 1M -max-active 2 \
+    https://proof.ovh.net/files/10Mb.dat https://proof.ovh.net/files/1Mb.dat
 ```
 
 ## History worth not repeating

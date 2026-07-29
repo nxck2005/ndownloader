@@ -4,26 +4,26 @@ Roadmap, design rationale, and known gaps. `AGENTS.md` holds the invariants that
 must not be broken; this file holds what is not built yet and why things are the
 way they are.
 
-Status as of 2026-07-29: **Milestone 2 engine work complete.** `Manager` owns a
-queue, one shared `Limiter`, and a cap on concurrent downloads; pause is a
-first-class state distinct from cancel; the CLI takes several URLs. Verified
-against real servers — a two-URL queue interrupted with SIGINT and rerun resumes
-into the same files and comes out byte-identical to `curl`.
-
-What is left for the TUI is the TUI.
+Status as of 2026-07-30: **Milestone 2 complete.** `Manager` owns a queue, one
+shared `Limiter`, and a cap on concurrent downloads; pause is a first-class state
+distinct from cancel; the CLI takes several URLs; and the Bubble Tea TUI is
+built, with pause/resume/cancel/retry wired to `Manager`. Verified against real
+servers — a two-URL queue interrupted with SIGINT and rerun resumes into the same
+files, byte-identical to `curl`, and the TUI was driven through a real pty
+covering pause, resume, cancel, retry, the detail pane, resize, and quit.
 
 ## Very next steps
 
-**1. Bubble Tea TUI.** The engine prerequisites are done, so this is now
-genuinely just a view: ticker → `Manager.Snapshot()` → render, plus key handling
-that calls `Pause`/`Resume`/`Cancel`. `Manager.Start` and `Wait` are split
-precisely so a TUI can hold a Manager open across an idle queue while the CLI
-drains and exits.
-
-**2. Benchmark HTTP/1.1 against h2.** Independent of everything else and still
+**1. Benchmark HTTP/1.1 against h2.** The oldest open question and still
 unmeasured. The `-http2` flag already exists, so this is just timing the same
-large CDN file both ways a few times. Settle it before the TUI exposes it as a
-toggle.
+large CDN file both ways a few times. It is now the only thing standing between a
+reasoned default and a measured one.
+
+**2. Checksum verification.** A `-sha256 <hex>` flag; see known gap 2.
+
+**3. `Manager.Remove`,** so a cancelled download can be cleared from the queue
+and its sidecar cleaned up. The TUI already prunes its per-ID bookkeeping when an
+ID vanishes from a snapshot, so the UI side is ready for it.
 
 Small independent win, whenever: checksum verification. A `-sha256 <hex>` flag is
 cheap given every byte is already streamed through one place, and nothing
@@ -81,23 +81,28 @@ a ticker. A channel send per chunk write would flood the render loop and add
 contention on the hot path. This is also what keeps the engine ignorant of the
 UI, so Bubble Tea can replace the line renderer without the engine changing.
 
-## Milestone 2 — TUI
+## Milestone 2 — what got built, and one scope correction
 
 Bubble Tea + Lipgloss in `internal/ui`, consuming `Manager.Snapshot()` from a
-`tea.Cmd` ticker. Scope: a multi-download queue, per-worker progress bars, and
-pause/resume/cancel wired to `Manager` methods.
+`tea.Cmd` ticker: a queue list, a detail pane, and pause/resume/cancel/retry
+bound to `Manager` methods.
 
-The engine prerequisites are done:
+**The scope said "per-worker progress bars". There is no such thing here.** The
+chunk queue is a pre-filled, closed channel that workers pull from — that is the
+whole reason there is no static N-way split and no work-stealing — so a worker
+owns no range and has no denominator. `Snapshot.Workers[i]` is only the bytes
+worker `i` has written this attempt. Drawing a progress bar from it would mean
+inventing the bottom half of the fraction.
 
-- `Manager` owns the queue, one `Limiter`, one `*http.Client`, and `MaxActive`.
-  `Add` overwrites `Options.Limiter`/`Client` rather than filling them in when
-  unset, since a caller-supplied limiter would be the per-download one that never
-  binds.
-- Pause is `ErrPaused`, distinct from both `context.Canceled` and `ErrStalled`,
-  and a paused download occupies no scheduler slot.
+What shipped instead is a **share** bar, scaled to the busiest worker and
+captioned as such. Users read any horizontal bar as progress no matter the
+label, so the file's real bar stays the prominent one in the list and shares live
+only inside the detail pane.
 
-Still open for the TUI itself: terminal resize handling, and what to show per
-worker when `Threads` exceeds the visible rows.
+Two smaller resolutions: when `Threads` exceeds the pane, the surplus collapses
+into a `+N more workers, X combined` line so no bytes silently vanish; and resize
+is handled by re-clamping the viewport from the same function the keys use, since
+a shrinking queue moves the cursor exactly as an arrow key does.
 
 ## Known gaps
 
@@ -112,11 +117,17 @@ the code back after Milestone 1.
    against `Content-Length`. Nothing looks at `Content-MD5`/digest headers, and
    there is no way to pass an expected checksum.
 3. **A cancelled download leaves its sidecar behind.** That is deliberate — it
-   stays resumable by a later run — but nothing ever cleans up the sidecar of a
-   download the user has abandoned for good. There is no `Manager.Remove` yet.
+   stays resumable, and it is what makes retry-after-cancel resume rather than
+   restart — but nothing ever cleans up the sidecar of a download abandoned for
+   good. There is no `Manager.Remove` yet.
 4. **`Wait` blocks forever on a queue where everything is paused.** Pausing
-   implies an intent to resume, so that is the intended reading, but a CLI with
-   no pause key cannot reach it and a TUI must not rely on `Wait` returning.
+   implies an intent to resume, so that is the intended reading. Both callers
+   handle it by only calling `Wait` after cancelling the queue context, which is
+   what makes it a drain rather than a wait.
+5. **`Snapshot.Elapsed` is per attempt,** because `Run` restamps it. So the
+   average rate in a summary line counts a resumed download's sidecar bytes
+   against this attempt's clock and reads high. The TUI labels it "this attempt";
+   the summary line does not.
 
 ## Open questions
 
@@ -161,6 +172,12 @@ timeout -s INT 12 go run ./cmd/ndownloader -d /tmp/y -chunk 1M -max-active 2 \
     https://proof.ovh.net/files/10Mb.dat https://proof.ovh.net/files/1Mb.dat
 go run ./cmd/ndownloader -d /tmp/y -chunk 1M -max-active 2 \
     https://proof.ovh.net/files/10Mb.dat https://proof.ovh.net/files/1Mb.dat
+
+# the piped path must stay exactly as it was, TUI or no TUI
+go run ./cmd/ndownloader -d /tmp/z https://proof.ovh.net/files/1Mb.dat 2>&1 | tail -3
+
+# the build must not need the network
+GOPROXY=off go build ./...
 ```
 
 ## History worth not repeating

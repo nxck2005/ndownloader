@@ -35,6 +35,7 @@ func run() error {
 		stall     = flag.Duration("stall", 60*time.Second, "abort if no bytes arrive for this long")
 		allowH2   = flag.Bool("http2", false, "allow HTTP/2 (workers then share one TCP connection)")
 		showFlags = flag.Bool("v", false, "print the resolved targets when finished")
+		uiMode    = flag.String("tui", "auto", "full-screen interface: auto, on, off")
 	)
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: ndownloader [flags] <url>...\n\n")
@@ -52,10 +53,20 @@ func run() error {
 		return fmt.Errorf("bad -chunk value: %w", err)
 	}
 
+	useTUI, err := wantTUI(*uiMode)
+	if err != nil {
+		return err
+	}
+
 	// SIGINT/SIGTERM cancel the context, which lets the engine flush its resume
 	// state so Ctrl-C leaves a download that can be continued.
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+
+	// The queue gets its own cancellation so the UI can bring it down on exit
+	// without waiting for a signal.
+	queueCtx, stopQueue := context.WithCancel(ctx)
+	defer stopQueue()
 
 	client := download.NewClient(download.ClientOptions{
 		ForceHTTP1:            !*allowH2,
@@ -93,16 +104,29 @@ func run() error {
 		})
 	}
 
-	// The renderer runs on its own context so it survives the interrupt that
-	// stops the queue, and can paint the final state.
-	renderCtx, stopRender := context.WithCancel(context.Background())
-	go ui.Render(renderCtx, os.Stderr, m, 100*time.Millisecond)
+	m.Start(queueCtx)
 
-	m.Start(ctx)
-	runErr := m.Wait()
-	stopRender()
+	if useTUI {
+		if err := ui.RunTUI(ctx, m, ui.DefaultInterval); err != nil {
+			return err
+		}
+		// The alt screen is gone by here — Program.Run restores the terminal
+		// before returning — so the summary lands on the normal screen and stays
+		// in scrollback. Summary rather than Final: Final's cursor-ups assume the
+		// line renderer's block is on screen, and would erase the user's own.
+		drain(m, stopQueue)
+		ui.Summary(os.Stderr, m)
+	} else {
+		// The renderer runs on its own context so it survives the interrupt that
+		// stops the queue, and can paint the final state.
+		renderCtx, stopRender := context.WithCancel(context.Background())
+		go ui.Render(renderCtx, os.Stderr, m, ui.DefaultInterval)
 
-	ui.Final(os.Stderr, m)
+		m.Wait()
+		stopRender()
+		drain(m, stopQueue)
+		ui.Final(os.Stderr, m)
+	}
 
 	if *showFlags {
 		for _, row := range m.Snapshot() {
@@ -110,7 +134,49 @@ func run() error {
 				row.Target.URL, row.Target.Resumable, row.Target.Size, row.Path, row.State)
 		}
 	}
-	return runErr
+	return failed(m)
+}
+
+// drain stops the scheduler and waits for every download to wind down, so the
+// resume sidecars are on disk before the process exits.
+//
+// Wait is only safe on a stopped queue: it blocks until nothing is queued,
+// running, or paused, and an all-paused queue would never satisfy that. Once the
+// scheduler is stopped it returns regardless, and then reaps the item
+// goroutines — which is exactly the guarantee wanted on the way out.
+func drain(m *download.Manager, stopQueue context.CancelFunc) {
+	stopQueue()
+	m.Wait()
+}
+
+// failed derives the exit status from the final queue rather than from Wait.
+// Wait counts a cancellation as an error, but quitting the TUI deliberately
+// cancels whatever was still running, and a user pressing q has not failed.
+func failed(m *download.Manager) error {
+	var n int
+	for _, row := range m.Snapshot() {
+		if row.State == download.Failed {
+			n++
+		}
+	}
+	if n > 0 {
+		return fmt.Errorf("%d download(s) failed", n)
+	}
+	return nil
+}
+
+// wantTUI resolves -tui. auto requires a terminal on both ends: output alone
+// gives a view that renders perfectly and responds to no keys.
+func wantTUI(mode string) (bool, error) {
+	switch mode {
+	case "auto":
+		return ui.Interactive(), nil
+	case "on", "true", "yes":
+		return true, nil
+	case "off", "false", "no":
+		return false, nil
+	}
+	return false, fmt.Errorf("bad -tui value %q: want auto, on, or off", mode)
 }
 
 // parseSize accepts a plain byte count or a K/M/G suffix.

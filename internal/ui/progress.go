@@ -1,7 +1,3 @@
-// Package ui renders download progress. Milestone 1 is a set of rewriting
-// lines, one per queued download; a Bubble Tea front-end will replace it
-// without the engine changing, because progress is sampled here rather than
-// pushed from there.
 package ui
 
 import (
@@ -65,8 +61,8 @@ func Render(ctx context.Context, w io.Writer, m *download.Manager, interval time
 	}
 }
 
-// Final prints the closing summary, replacing whatever the renderer left on
-// screen.
+// Final prints the closing summary, replacing the block Render left on screen.
+// Use it only after Render: the cursor-up escapes assume that block is there.
 func Final(w io.Writer, m *download.Manager) {
 	rows := m.Snapshot()
 	if isTerminal(w) && len(rows) > 0 {
@@ -76,6 +72,18 @@ func Final(w io.Writer, m *download.Manager) {
 		}
 		fmt.Fprintf(w, "\033[%dA", len(rows))
 	}
+	writeSummaries(w, rows)
+}
+
+// Summary prints the same closing lines with no cursor motion at all, for
+// callers that have nothing on screen to erase. The TUI needs this: by the time
+// it prints a summary its alt screen is gone, so Final's cursor-ups would walk
+// back over the user's own shell scrollback and overwrite it.
+func Summary(w io.Writer, m *download.Manager) {
+	writeSummaries(w, m.Snapshot())
+}
+
+func writeSummaries(w io.Writer, rows []download.ItemSnapshot) {
 	for _, row := range rows {
 		fmt.Fprintln(w, summary(row))
 	}
@@ -202,20 +210,36 @@ func resumeHint(row download.ItemSnapshot) string {
 	return "; rerun the same command to resume"
 }
 
+// nameOf is what to call a download on screen: its output filename once the
+// probe has resolved one, and the URL it was given until then. Unpadded and
+// untruncated — callers that need a column use displayNameWidth.
+func nameOf(row download.ItemSnapshot) string {
+	if row.Path != "" {
+		return filepath.Base(row.Path)
+	}
+	return row.URL
+}
+
 // displayName is the output filename once the probe has resolved one, and the
 // URL until then. It is padded so the bars line up down the queue.
 func displayName(row download.ItemSnapshot) string {
-	name := row.URL
-	if row.Path != "" {
-		name = filepath.Base(row.Path)
+	return displayNameWidth(row, nameWidth)
+}
+
+// displayNameWidth is displayName with a caller-chosen column, so the TUI can
+// give the name more room on a wide terminal and less on a narrow one.
+func displayNameWidth(row download.ItemSnapshot, width int) string {
+	name := nameOf(row)
+	if width <= 0 {
+		return ""
 	}
 	// Truncate by rune, not by byte: filenames are frequently not ASCII, and
 	// cutting one mid-rune puts a replacement character on screen.
-	if r := []rune(name); len(r) > nameWidth {
-		name = string(r[:nameWidth-1]) + "…"
+	if r := []rune(name); len(r) > width {
+		name = string(r[:width-1]) + "…"
 	}
 	// Pad by rune count too; %-*s would count bytes and misalign the column.
-	if pad := nameWidth - len([]rune(name)); pad > 0 {
+	if pad := width - len([]rune(name)); pad > 0 {
 		name += strings.Repeat(" ", pad)
 	}
 	return name
@@ -245,9 +269,10 @@ func round(d time.Duration) time.Duration {
 // os.File.Stat is enough for this; no terminal library needed.
 func isTerminal(w io.Writer) bool {
 	f, ok := w.(*os.File)
-	if !ok {
-		return false
-	}
+	return ok && isTTY(f)
+}
+
+func isTTY(f *os.File) bool {
 	info, err := f.Stat()
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }

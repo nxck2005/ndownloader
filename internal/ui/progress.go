@@ -90,6 +90,17 @@ type rate struct {
 }
 
 func (r *rate) sample(done int64, now time.Time) float64 {
+	// A counter that went backwards means a new attempt: Run zeroes the progress
+	// counters at entry, so a paused-and-resumed download restarts from whatever
+	// its sidecar carries. Sampling across that discontinuity would feed the
+	// smoother a large negative rate that it then carries for many frames — a
+	// negative speed on screen, and an ETA computed from it.
+	if done < r.lastDone {
+		r.speed = 0
+		r.lastDone, r.lastAt = done, now
+		return 0
+	}
+
 	if !r.lastAt.IsZero() {
 		if dt := now.Sub(r.lastAt).Seconds(); dt > 0 {
 			s := float64(done-r.lastDone) / dt

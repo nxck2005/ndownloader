@@ -227,14 +227,14 @@ func TestManagerCancelIsDistinctFromPause(t *testing.T) {
 	for _, row := range m.Snapshot() {
 		switch row.ID {
 		case paused:
-			if row.State.terminal() {
+			if row.State.Terminal() {
 				t.Errorf("paused download is in terminal state %s", row.State)
 			}
 			if row.Err != nil {
 				t.Errorf("paused download carries error %v; a pause is not a failure", row.Err)
 			}
 		case killed:
-			if !row.State.terminal() {
+			if !row.State.Terminal() {
 				t.Errorf("cancelled download is in non-terminal state %s", row.State)
 			}
 			if row.State == Failed {

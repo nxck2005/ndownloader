@@ -61,6 +61,17 @@ These each correspond to a regression test; if you touch the relevant code, run 
   count and never binds. `MaxActive` bounds *downloads* and the limiter bounds
   *requests*; they are separate dimensions and both are needed.
   (`TestManagerSharesOneLimiterAcrossDownloads`, `TestManagerMaxActive`)
+- **`Manager.Retry` must clear the item's sticky `canceled` flag.** `startLocked`
+  classifies a finished attempt with `it.canceled || errors.Is(err, context.Canceled)`
+  *before* it looks at the error, so a retried-after-cancel download that
+  transfers every byte correctly is still recorded as `Canceled`. Full file,
+  wrong label — exactly the class of bug this repo keeps producing.
+  (`TestManagerRetryClearsTheCanceledFlag`)
+- **Retrying a `Done` download forks the filename.** A completed download has no
+  sidecar, so `UniquePath` returns `name (1).ext` rather than continuing into the
+  finished file. That is the safe direction — it cannot destroy good data — but
+  callers must say so rather than let it surprise anyone.
+  (`TestManagerRetryOfDoneForksTheFilename`)
 - **A paused download occupies no scheduler slot.** Counting one as active lets a
   paused queue deadlock: nothing running, nothing able to start.
   (`TestManagerPauseFreesASlot`)

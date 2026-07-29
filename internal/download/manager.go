@@ -51,8 +51,11 @@ func (s State) String() string {
 	return "unknown"
 }
 
-// terminal reports whether a state can still change without the caller asking.
-func (s State) terminal() bool { return s == Done || s == Failed || s == Canceled }
+// Terminal reports whether a state can still change without the caller asking.
+// Exported because the UI keys retry eligibility, its "all finished" banner, and
+// the process exit code off it; duplicating the switch there would rot the next
+// time a state is added.
+func (s State) Terminal() bool { return s == Done || s == Failed || s == Canceled }
 
 var ErrNoSuchDownload = errors.New("no such download")
 
@@ -273,7 +276,7 @@ func (m *Manager) Wait() error {
 
 func (m *Manager) idleLocked() bool {
 	for _, it := range m.items {
-		if !it.state.terminal() {
+		if !it.state.Terminal() {
 			return false
 		}
 	}
@@ -327,6 +330,39 @@ func (m *Manager) Resume(id ID) error {
 	return nil
 }
 
+// Retry returns a settled download to the queue. It accepts Failed, Canceled,
+// and Done — all three leave a download that a fresh attempt can do something
+// with, and the engine treats them identically because Run is re-runnable and
+// picks up whatever the sidecar carries.
+//
+// Retrying a Done download forks its filename. A completed download has no
+// sidecar, so UniquePath sees the finished file and returns "name (1).ext"
+// rather than continuing into it. That is the safe behaviour — it cannot destroy
+// a good file — but callers should say so rather than let it surprise anyone.
+func (m *Manager) Retry(id ID) error {
+	m.mu.Lock()
+	it, ok := m.items[id]
+	if !ok {
+		m.mu.Unlock()
+		return ErrNoSuchDownload
+	}
+	if !it.state.Terminal() {
+		state := it.state
+		m.mu.Unlock()
+		return fmt.Errorf("download %d is %s, not settled", id, state)
+	}
+
+	it.state, it.err = Queued, nil
+	// canceled is sticky. Leaving it set would have the item goroutine mark this
+	// download Canceled again the instant its next attempt finished, so a retried
+	// download would look like it had been cancelled the moment it succeeded.
+	it.canceled = false
+	m.mu.Unlock()
+
+	m.cond.Broadcast()
+	return nil
+}
+
 // Cancel stops a download for good. Unlike Pause it is terminal, and it leaves
 // the sidecar on disk — a cancelled download is still resumable by a later run,
 // it just is not this Manager's business any more.
@@ -337,7 +373,7 @@ func (m *Manager) Cancel(id ID) error {
 		m.mu.Unlock()
 		return ErrNoSuchDownload
 	}
-	if it.state.terminal() {
+	if it.state.Terminal() {
 		m.mu.Unlock()
 		return nil // already settled
 	}

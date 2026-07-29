@@ -238,6 +238,11 @@ func testOptions(t *testing.T, url, dir string) Options {
 func readOutput(t *testing.T, d *Download) []byte {
 	t.Helper()
 	_, path := d.Info()
+	return readPath(t, path)
+}
+
+func readPath(t *testing.T, path string) []byte {
+	t.Helper()
 	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("reading output: %v", err)

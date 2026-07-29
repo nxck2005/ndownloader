@@ -33,6 +33,13 @@ Progress is **sampled, not pushed**: workers bump `atomic.Int64` counters (`prog
 
 The chunk queue is a pre-filled, closed channel. Workers self-balance by pulling from it, which is why there is no static N-way range split and no work-stealing logic.
 
+`Manager` (`manager.go`) sits above that: it owns the queue, the one shared
+`Limiter`, the one `*http.Client`, and the cap on how many downloads run at
+once. `Start` launches the scheduler and returns; `Wait` blocks until the queue
+settles. Splitting them is what lets the CLI drain and exit while a TUI keeps the
+same `Manager` alive across an idle queue. It is polled through `Snapshot()` like
+everything else here.
+
 `Run` also starts the stall watchdog, which is what makes it cover the single-stream path as well as the parallel one. The `Limiter` is owned by the *caller*, not by `Download` — that is the only arrangement in which its caps bind across more than one download.
 
 ## Invariants that are easy to break
@@ -48,6 +55,15 @@ These each correspond to a regression test; if you touch the relevant code, run 
 - **Never `http.Client.Timeout`.** It caps total transfer time and kills long downloads. Cancellation is `context.Context` plus the stall watchdog in `watchStall`.
 - **`watchStall` is started in `Run`, not in `runWorkers`.** It has to cover the single-stream path too: that path has no `Client.Timeout` to save it, and `ResponseHeaderTimeout` guards headers, not a body that goes quiet mid-transfer. A stall is relabelled `ErrStalled` so it does not read as a user interrupt. (`TestStallTimeoutSingleStream`, `TestUserCancelIsNotReportedAsStall`)
 - **Every request goes through the shared `Limiter` — probe, single-stream, and each chunk.** It is only meaningful when one instance is shared across downloads; a per-`Download` limiter caps at that download's own worker count and never binds, which is what the old `applyDefaults` did. Acquisition is always **host token first, then global**: the other order lets one busy host hold the whole global budget while its workers queue on the host cap, starving every other host. (`TestLimiterPerHostCap`, `TestLimiterGlobalCapAcrossHosts`)
+- **`Manager.Add` overwrites `Options.Limiter` and `Options.Client`,** it does
+  not fill them in only when unset. Honouring a caller-supplied limiter would
+  reintroduce the per-download limiter that caps at that download's own worker
+  count and never binds. `MaxActive` bounds *downloads* and the limiter bounds
+  *requests*; they are separate dimensions and both are needed.
+  (`TestManagerSharesOneLimiterAcrossDownloads`, `TestManagerMaxActive`)
+- **A paused download occupies no scheduler slot.** Counting one as active lets a
+  paused queue deadlock: nothing running, nothing able to start.
+  (`TestManagerPauseFreesASlot`)
 - **Pause unwinds the workers, it does not park them.** A parked worker still
   holds its `Limiter` tokens, so a paused download would throttle every download
   still running — the same starvation the acquire ordering exists to prevent.

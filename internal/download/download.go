@@ -85,7 +85,16 @@ func (d *Download) Info() (Target, string) {
 	return d.target, d.path
 }
 
+// Run performs the transfer. It may be called again on the same Download to
+// resume one that was interrupted or paused: the sidecar written by the previous
+// attempt is what carries the completed chunks across, and UniquePath returns
+// the same output path as long as that sidecar is on disk. Per-attempt state is
+// reset here rather than in New, so nothing from the previous attempt leaks into
+// this one's progress or error classification.
 func (d *Download) Run(ctx context.Context) error {
+	d.prog.reset()
+	d.stalled.Store(false)
+
 	// The probe is one request like any other, so it goes through the limiter
 	// too — keyed on the host we were given, since the redirect target is
 	// exactly what we are about to learn.

@@ -390,6 +390,56 @@ func TestResumeAfterFailure(t *testing.T) {
 	}
 }
 
+// Run may be called twice on the same Download to resume it. The second attempt
+// re-adds the chunks the sidecar records as complete, so without a per-attempt
+// counter reset those bytes are counted once by each attempt and Done overshoots
+// Total — a progress bar past 100% and a meaningless rate, on a file that is
+// nonetheless correct on disk.
+func TestResumeDoesNotDoubleCountProgress(t *testing.T) {
+	data := payload(1 << 20) // 16 chunks at 64 KiB
+	dir := t.TempDir()
+
+	fs := &fakeServer{data: data, etag: `"v1"`, acceptRanges: true, failFrom: 5}
+	srv := httptest.NewServer(fs)
+	defer srv.Close()
+
+	d := New(testOptions(t, srv.URL+"/rerun.bin", dir))
+	if err := d.Run(context.Background()); err == nil {
+		t.Fatal("expected the first attempt to fail")
+	}
+	partial := d.Snapshot().Done
+	if partial == 0 {
+		t.Fatal("first attempt completed no chunks; the double-count would be untested")
+	}
+
+	fs.mu.Lock()
+	fs.failFrom = 0
+	fs.mu.Unlock()
+
+	// Same object, second attempt.
+	if err := d.Run(context.Background()); err != nil {
+		t.Fatalf("second attempt: %v", err)
+	}
+
+	s := d.Snapshot()
+	if s.Done != int64(len(data)) {
+		t.Errorf("Done = %d, want %d (resumed bytes counted twice)", s.Done, len(data))
+	}
+	if s.Total != int64(len(data)) {
+		t.Errorf("Total = %d, want %d", s.Total, len(data))
+	}
+	var workerSum int64
+	for _, w := range s.Workers {
+		workerSum += w
+	}
+	if workerSum > int64(len(data)) {
+		t.Errorf("per-worker bytes sum to %d, want <= %d", workerSum, len(data))
+	}
+	if got := readOutput(t, d); !bytes.Equal(got, data) {
+		t.Fatalf("output differs: got %d bytes, want %d", len(got), len(data))
+	}
+}
+
 func TestUniquePathAvoidsClobbering(t *testing.T) {
 	dir := t.TempDir()
 	existing := filepath.Join(dir, "file.txt")

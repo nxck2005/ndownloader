@@ -71,6 +71,8 @@ pub struct ServerKnob {
     pub content_disposition: Option<String>,
     pub redirect_from: Option<String>,
     pub redirect_to: Option<String>,
+    pub rotating_redirect: bool,
+    pub redirect_seq: usize,
     pub shared_inflight: Option<Arc<InflightCounter>>,
 
     pub served: usize,
@@ -95,6 +97,8 @@ impl ServerKnob {
             content_disposition: None,
             redirect_from: None,
             redirect_to: None,
+            rotating_redirect: false,
+            redirect_seq: 0,
             shared_inflight: None,
             served: 0,
             inflight: 0,
@@ -305,7 +309,15 @@ async fn handle(
         let redirect = match (&st.redirect_from, &st.redirect_to) {
             (Some(from), Some(to)) if from == &path => Some(to.clone()),
             _ => None,
-        };
+        }
+        .map(|to| {
+            if st.rotating_redirect {
+                st.redirect_seq += 1;
+                format!("{to}?sig={}", st.redirect_seq)
+            } else {
+                to
+            }
+        });
         (
             n,
             st.data.clone(),

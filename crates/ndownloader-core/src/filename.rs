@@ -165,27 +165,29 @@ pub fn sanitize(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Returns a path in `dir` that collides with neither an existing final file
-/// nor an active `.ndpart` file.
-pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let candidate = dir.join(name);
-    if !path_taken(&candidate) {
-        return candidate;
+/// Builds `dir/name` when `index == 0`, or `dir/stem (index).ext` when `index > 0`.
+pub(crate) fn numbered_path(dir: &Path, name: &str, index: u64) -> PathBuf {
+    if index == 0 {
+        return dir.join(name);
     }
-
     let path = Path::new(name);
     let ext = path.extension().and_then(|e| e.to_str());
     let stem = match ext {
         Some(e) => name.strip_suffix(&format!(".{e}")).unwrap_or(name),
         None => name,
     };
+    let numbered = match ext {
+        Some(e) => format!("{stem} ({index}).{e}"),
+        None => format!("{stem} ({index})"),
+    };
+    dir.join(numbered)
+}
 
-    for i in 1u64.. {
-        let numbered = match ext {
-            Some(e) => format!("{stem} ({i}).{e}"),
-            None => format!("{stem} ({i})"),
-        };
-        let next = dir.join(numbered);
+/// Returns a path in `dir` that collides with neither an existing final file
+/// nor an active `.ndpart` file.
+pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    for i in 0u64.. {
+        let next = numbered_path(dir, name, i);
         if !path_taken(&next) {
             return next;
         }

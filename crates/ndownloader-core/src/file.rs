@@ -3,9 +3,10 @@
 //! Files are never opened in append mode because positioned concurrent writes
 //! (`pwrite` / `seek_write`) require non-append handles.
 
+use crate::filename::{numbered_path, part_path};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Opens or creates `<filename>.ndpart` for random-access read/write.
 pub fn open_part_file(part_path: &Path) -> io::Result<File> {
@@ -21,6 +22,40 @@ pub fn open_part_file(part_path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(part_path)
+}
+
+/// Atomically reserves a unique `<filename>.ndpart` file in `dir` via
+/// `create_new(true)` so concurrent downloads with the same filename never
+/// pick or corrupt the same partial file.
+pub fn reserve_part_file(dir: &Path, name: &str) -> io::Result<(PathBuf, PathBuf, File)> {
+    if !dir.as_os_str().is_empty() {
+        fs::create_dir_all(dir)?;
+    }
+    for i in 0u64.. {
+        let final_path = numbered_path(dir, name, i);
+        if final_path.exists() {
+            continue;
+        }
+        let part = part_path(&final_path);
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&part)
+        {
+            Ok(file) => {
+                if final_path.exists() {
+                    drop(file);
+                    let _ = fs::remove_file(&part);
+                    continue;
+                }
+                return Ok((final_path, part, file));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("u64 counter exhausted")
 }
 
 /// Preallocates (as a sparse file where supported) so workers can write at any offset.
@@ -59,15 +94,47 @@ fn write_at_once(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
     file.seek_write(buf, offset)
 }
 
-/// Syncs and atomically moves `part_path` to `final_path`.
-pub fn atomic_finish(part_path: &Path, final_path: &Path) -> io::Result<()> {
-    fs::rename(part_path, final_path)
+/// Moves `part_path` to `desired_final` (or a numbered sibling if a file
+/// already exists there) without ever overwriting an existing file.
+///
+/// Returns the actual final path written.
+pub fn atomic_finish_unique(part: &Path, desired_final: &Path) -> io::Result<PathBuf> {
+    let dir = desired_final.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = desired_final
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid final filename"))?;
+
+    for i in 0u64.. {
+        let candidate = numbered_path(dir, base_name, i);
+        // If we had to pick a fallback name (i > 0), avoid stealing a name
+        // whose `.ndpart` is already reserved by another active download.
+        if i > 0 && part_path(&candidate).exists() {
+            continue;
+        }
+        match fs::hard_link(part, &candidate) {
+            Ok(()) => {
+                let _ = fs::remove_file(part);
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // Filesystem without hard-link support (e.g. FAT32/exFAT): check
+                // existence before renaming to avoid clobbering.
+                if candidate.exists() {
+                    continue;
+                }
+                fs::rename(part, &candidate)?;
+                return Ok(candidate);
+            }
+        }
+    }
+    unreachable!("u64 counter exhausted")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::filename::part_path;
     use std::sync::Arc;
 
     #[test]
@@ -95,8 +162,9 @@ mod tests {
 
         file.sync_all().unwrap();
         drop(file);
-        atomic_finish(&part, &final_path).unwrap();
+        let written = atomic_finish_unique(&part, &final_path).unwrap();
 
+        assert_eq!(written, final_path);
         assert!(!part.exists());
         assert_eq!(fs::read(&final_path).unwrap(), expected);
     }

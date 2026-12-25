@@ -3,8 +3,9 @@
 use crate::client::{
     DEFAULT_HEADER_TIMEOUT, DEFAULT_STALL_TIMEOUT, DEFAULT_THREADS, Limiter, SpeedLimiter, host_of,
 };
-use crate::file::{atomic_finish, open_part_file, preallocate, write_all_at};
-use crate::filename::{part_path, unique_path};
+use crate::file::{
+    atomic_finish_unique, open_part_file, preallocate, reserve_part_file, write_all_at,
+};
 use crate::plan::{Chunk, adaptive_chunk_size, plan_chunks};
 use crate::probe::{apply_request_headers, probe, read_error_snippet};
 use crate::progress::Progress;
@@ -245,25 +246,32 @@ impl Download {
         )
         .await?;
 
-        let (final_path, part, chunk_size, completed_chunks) = self.prepare_paths(&target)?;
+        let (final_path, part, chunk_size, completed_chunks, file, newly_reserved) =
+            self.prepare_paths(&target)?;
 
-        // Persist target metadata to SQLite *before* creating or preallocating
-        // `.ndpart`, so an early crash is always recoverable.
+        // Persist target metadata to SQLite *before* preallocating `.ndpart`,
+        // so an early crash is always recoverable.
         if let Some(store) = &self.cfg.store {
             let category = self.meta.lock().expect("meta mutex poisoned").category;
-            store.save_resolved_target(
+            if let Err(err) = store.save_resolved_target(
                 self.cfg.id,
                 &target,
                 &final_path,
                 &part,
                 chunk_size,
                 category,
-            )?;
+            ) {
+                drop(file);
+                if newly_reserved {
+                    let _ = std::fs::remove_file(&part);
+                }
+                return Err(err);
+            }
         }
 
         self.prog.set_total(target.size);
 
-        let file = Arc::new(open_part_file(&part)?);
+        let file = Arc::new(file);
         let inner_cancel = outer_cancel.child_token();
         self.meta.lock().expect("meta mutex poisoned").active_cancel = Some(inner_cancel.clone());
 
@@ -302,19 +310,27 @@ impl Download {
         self.classify(result, &inner_cancel)
     }
 
+    #[allow(clippy::type_complexity)]
     fn prepare_paths(
         &self,
         target: &DownloadTarget,
-    ) -> Result<(PathBuf, PathBuf, Option<u64>, HashSet<u32>), CoreError> {
+    ) -> Result<(PathBuf, PathBuf, Option<u64>, HashSet<u32>, File, bool), CoreError> {
         let mut m = self.meta.lock().expect("meta mutex poisoned");
+
+        let same_entity = m.target.as_ref().is_some_and(|prev| {
+            if prev.size != target.size {
+                return false;
+            }
+            match (&prev.validator, &target.validator) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => prev.resolved_url == target.resolved_url,
+                _ => false,
+            }
+        });
 
         let can_reuse = target.resumable
             && target.size.is_some()
-            && m.target.as_ref().is_some_and(|prev| {
-                prev.resolved_url == target.resolved_url
-                    && prev.size == target.size
-                    && prev.validator == target.validator
-            })
+            && same_entity
             && m.part_path.as_ref().is_some_and(|p| p.exists())
             && m.final_path.is_some()
             && m.chunk_size.is_some();
@@ -327,19 +343,23 @@ impl Download {
                 Some(store) => store.load_completed_chunks(self.cfg.id)?,
                 None => m.completed_chunks.clone(),
             };
+            let file = open_part_file(&part)?;
             m.completed_chunks = completed.clone();
             m.target = Some(target.clone());
-            return Ok((final_path, part, cs, completed));
+            return Ok((final_path, part, cs, completed, file, false));
         }
 
-        // Fresh download (or remote entity changed between attempts): clear stale chunk map.
+        // Fresh download, non-resumable retry, or remote entity changed: clean up
+        // this download's own old `.ndpart` first so it does not clash with itself.
+        if let Some(old_part) = m.part_path.take() {
+            let _ = std::fs::remove_file(&old_part);
+        }
         m.completed_chunks.clear();
         if let Some(store) = &self.cfg.store {
             store.clear_completed_chunks(self.cfg.id)?;
         }
 
-        let final_path = unique_path(&self.cfg.dir, &target.filename);
-        let part = part_path(&final_path);
+        let (final_path, part, file) = reserve_part_file(&self.cfg.dir, &target.filename)?;
         let cs = if target.resumable {
             target.size.map(|size| {
                 self.cfg
@@ -359,7 +379,18 @@ impl Download {
         m.part_path = Some(part.clone());
         m.chunk_size = cs;
 
-        Ok((final_path, part, cs, HashSet::new()))
+        Ok((final_path, part, cs, HashSet::new(), file, true))
+    }
+
+    fn finish_file(&self, part: &Path, desired_final: &Path) -> Result<(), CoreError> {
+        let actual_final = atomic_finish_unique(part, desired_final)?;
+        if actual_final != desired_final {
+            self.meta.lock().expect("meta mutex poisoned").final_path = Some(actual_final.clone());
+            if let Some(store) = &self.cfg.store {
+                store.update_final_path(self.cfg.id, &actual_final)?;
+            }
+        }
+        Ok(())
     }
 
     fn classify(
@@ -437,7 +468,7 @@ impl Download {
         .map_err(|e| CoreError::Transfer(format!("file sync task failed: {e}")))??;
 
         drop(file);
-        atomic_finish(part, final_path)?;
+        self.finish_file(part, final_path)?;
         Ok(())
     }
 
@@ -492,7 +523,7 @@ impl Download {
             .map_err(|e| CoreError::Transfer(format!("sync task failed: {e}")))??;
 
         drop(file);
-        atomic_finish(part, final_path)?;
+        self.finish_file(part, final_path)?;
 
         if let Some(store) = &self.cfg.store {
             store.clear_completed_chunks(self.cfg.id)?;

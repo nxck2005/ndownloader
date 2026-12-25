@@ -297,6 +297,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn update_final_path(&self, id: DownloadId, final_path: &Path) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE downloads SET final_path = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![final_path.to_string_lossy().as_ref(), now_ms(), id.0],
+        )?;
+        Ok(())
+    }
+
     pub fn update_speed_limit(
         &self,
         id: DownloadId,

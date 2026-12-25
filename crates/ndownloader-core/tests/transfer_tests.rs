@@ -358,3 +358,191 @@ async fn limiter_caps_per_host_and_global_across_downloads_and_speed_limiter_pac
         start.elapsed()
     );
 }
+
+#[tokio::test]
+async fn concurrent_same_name_downloads_reserve_distinct_files_byte_exact() {
+    let data_a = payload(512 * 1024);
+    let data_b: Vec<u8> = data_a.iter().map(|b| b.wrapping_add(1)).collect();
+
+    let mut ka = ServerKnob::ranged(data_a.clone());
+    ka.delay = Duration::from_millis(10);
+    let srv_a = FakeServer::start_http(ka).await;
+
+    let mut kb = ServerKnob::ranged(data_b.clone());
+    kb.delay = Duration::from_millis(10);
+    let srv_b = FakeServer::start_http(kb).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let d1 = Download::new(test_config(1, srv_a.url("/same.bin"), dir.path()));
+    let d2 = Download::new(test_config(2, srv_b.url("/same.bin"), dir.path()));
+
+    let (r1, r2) = tokio::join!(
+        d1.run(CancellationToken::new()),
+        d2.run(CancellationToken::new()),
+    );
+    r1.unwrap();
+    r2.unwrap();
+
+    let p1 = d1.info().1.unwrap();
+    let p2 = d2.info().1.unwrap();
+    assert_ne!(p1, p2, "concurrent same-name downloads collided on {p1:?}");
+    assert_eq!(fs::read(&p1).unwrap(), data_a);
+    assert_eq!(fs::read(&p2).unwrap(), data_b);
+}
+
+#[tokio::test]
+async fn finish_never_overwrites_file_created_mid_download_and_updates_store() {
+    let data = payload(512 * 1024);
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(30);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let url = srv.url("/target.bin");
+    let id = store
+        .insert_download(&NewDownloadRecord {
+            package_id: None,
+            category: Category::General,
+            request: RequestSpec::new(&url),
+            dir: dir.path().to_path_buf(),
+            threads: 2,
+            chunk_size_override: Some(64 * 1024),
+            speed_limit_bps: 0,
+        })
+        .unwrap();
+
+    let mut cfg = test_config(id.0, url, dir.path());
+    cfg.threads = 2;
+    cfg.store = Some(store.clone());
+    let d = Arc::new(Download::new(cfg));
+
+    // Pause mid-transfer so the planned final path exists in meta, then create a user file there.
+    let d_pauser = Arc::clone(&d);
+    let pauser = tokio::spawn(async move {
+        loop {
+            if d_pauser.info().1.is_some() && d_pauser.progress_snapshot().done > 0 {
+                return d_pauser.pause();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(matches!(
+        d.run(CancellationToken::new()).await,
+        Err(CoreError::Paused)
+    ));
+    pauser.await.unwrap().unwrap();
+
+    let planned = d.info().1.unwrap();
+    assert!(!planned.exists());
+    fs::write(&planned, b"do not clobber me").unwrap();
+
+    // Resume to completion -> must pick a sibling name, never overwrite `planned`, and update DB.
+    srv.state.lock().unwrap().delay = Duration::ZERO;
+    d.run(CancellationToken::new()).await.unwrap();
+
+    let actual = d.info().1.unwrap();
+    assert_ne!(actual, planned);
+    assert_eq!(fs::read(&planned).unwrap(), b"do not clobber me");
+    assert_eq!(fs::read(&actual).unwrap(), data);
+    assert_eq!(
+        store.load_download(id).unwrap().unwrap().final_path,
+        Some(actual)
+    );
+}
+
+#[tokio::test]
+async fn resume_succeeds_across_changing_signed_redirect_url_when_validator_matches() {
+    let data = payload(1024 * 1024); // 16 chunks
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(20);
+    knob.redirect_from = Some("/release.iso".into());
+    knob.redirect_to = Some("/cdn/release.iso".into());
+    knob.rotating_redirect = true;
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let url = srv.url("/release.iso");
+    let id = store
+        .insert_download(&NewDownloadRecord {
+            package_id: None,
+            category: Category::General,
+            request: RequestSpec::new(&url),
+            dir: dir.path().to_path_buf(),
+            threads: 4,
+            chunk_size_override: Some(64 * 1024),
+            speed_limit_bps: 0,
+        })
+        .unwrap();
+
+    let mut cfg = test_config(id.0, url, dir.path());
+    cfg.threads = 4;
+    cfg.store = Some(store.clone());
+    let d = Arc::new(Download::new(cfg));
+
+    let d_pauser = Arc::clone(&d);
+    let pauser = tokio::spawn(async move {
+        loop {
+            if !d_pauser.progress_snapshot().completed_chunks.is_empty() {
+                return d_pauser.pause();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(matches!(
+        d.run(CancellationToken::new()).await,
+        Err(CoreError::Paused)
+    ));
+    pauser.await.unwrap().unwrap();
+    let first_resolved = d.info().0.unwrap().resolved_url;
+
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.delay = Duration::ZERO;
+        st.served = 0;
+    }
+    d.run(CancellationToken::new()).await.unwrap();
+
+    let second_resolved = d.info().0.unwrap().resolved_url;
+    assert_ne!(
+        first_resolved, second_resolved,
+        "expected rotating signed URL on second probe"
+    );
+    assert_eq!(fs::read(d.info().1.unwrap()).unwrap(), data);
+    // 1 redirect + 1 probe + remaining chunks < 18 (full refetch would be >= 18).
+    let served = srv.state.lock().unwrap().served;
+    assert!(
+        served < 18,
+        "resumed download across rotating signed URL refetched all chunks ({served} requests)"
+    );
+}
+
+#[tokio::test]
+async fn retrying_single_stream_reuses_original_name_and_leaves_no_orphan_part() {
+    let data = payload(128 * 1024);
+    let mut knob = ServerKnob::single_stream(data.clone());
+    knob.fail_from = 1; // probe succeeds (req 1), GET fails with 500 (req 2)
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(1, srv.url("/stream.bin"), dir.path());
+    cfg.max_retries = 0;
+    let d = Download::new(cfg);
+
+    assert!(d.run(CancellationToken::new()).await.is_err());
+    let expected_final = dir.path().join("stream.bin");
+    assert!(part_path(&expected_final).exists());
+
+    // Heal server and retry: must reuse `stream.bin` (not `stream (1).bin`) and leave no orphan `.ndpart`.
+    srv.state.lock().unwrap().fail_from = 0;
+    d.run(CancellationToken::new()).await.unwrap();
+
+    assert_eq!(d.info().1.unwrap(), expected_final);
+    assert_eq!(fs::read(&expected_final).unwrap(), data);
+    let entries: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["stream.bin".to_string()]);
+}

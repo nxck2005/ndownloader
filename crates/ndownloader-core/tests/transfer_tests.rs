@@ -746,3 +746,82 @@ async fn cookies_and_auth_are_not_sent_to_different_origin_after_redirect() {
         assert!(!req_hdrs.iter().any(|(k, _)| k == "authorization"));
     }
 }
+
+#[tokio::test]
+async fn pause_during_probe_of_resumed_download_preserves_done_bytes() {
+    let data = payload(1024 * 1024); // 16 chunks
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(25);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let url = srv.url("/probe-progress.bin");
+    let id = store
+        .insert_download(&NewDownloadRecord {
+            package_id: None,
+            category: Category::General,
+            request: RequestSpec::new(&url),
+            dir: dir.path().to_path_buf(),
+            threads: 2,
+            chunk_size_override: Some(64 * 1024),
+            speed_limit_bps: 0,
+        })
+        .unwrap();
+
+    let mut cfg = test_config(id.0, url, dir.path());
+    cfg.threads = 2;
+    cfg.store = Some(store.clone());
+    let d = Arc::new(Download::new(cfg));
+
+    // Pause partway after at least one chunk is flushed.
+    let d_pauser = Arc::clone(&d);
+    let pauser = tokio::spawn(async move {
+        loop {
+            if !d_pauser.progress_snapshot().completed_chunks.is_empty() {
+                return d_pauser.pause();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(matches!(
+        d.run(CancellationToken::new()).await,
+        Err(CoreError::Paused)
+    ));
+    pauser.await.unwrap().unwrap();
+    let done_before = d.progress_snapshot().done;
+    assert!(done_before > 0);
+
+    // Pause during the slow probe on resume -> done bytes must remain unchanged.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.served = 0;
+        st.probe_delay = Duration::from_secs(5);
+    }
+    let d_pauser2 = Arc::clone(&d);
+    let pauser2 = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        d_pauser2.pause()
+    });
+    let err = tokio::time::timeout(Duration::from_secs(2), d.run(CancellationToken::new()))
+        .await
+        .expect("pause during resume probe timed out")
+        .unwrap_err();
+    pauser2.await.unwrap().unwrap();
+    assert!(matches!(err, CoreError::Paused));
+    assert_eq!(
+        d.progress_snapshot().done,
+        done_before,
+        "done bytes dropped to 0 on pause during resume probe"
+    );
+
+    // Resume cleanly to completion -> exact total, no double-counting.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.probe_delay = Duration::ZERO;
+        st.delay = Duration::ZERO;
+    }
+    d.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(d.progress_snapshot().done, data.len() as u64);
+    assert_eq!(fs::read(d.info().1.unwrap()).unwrap(), data);
+}

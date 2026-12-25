@@ -554,3 +554,92 @@ async fn done_download_scrubs_cookies_from_sqlite_and_restricts_db_permissions()
     assert_eq!(snap.state, DownloadState::Done);
     assert_eq!(snap.request.cookies, None);
 }
+
+#[tokio::test]
+async fn resume_after_captive_portal_html_keeps_partial_and_later_retry_finishes() {
+    let data = payload(1024 * 1024); // 16 chunks
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(25);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let m = Manager::new(ManagerOptions::with_store(store.clone())).unwrap();
+
+    let mut opts = add_opts(srv.url("/important.iso"), dir.path());
+    opts.threads = Some(2);
+    let id = m.add(opts).unwrap();
+
+    let cancel = CancellationToken::new();
+    m.start(cancel.clone());
+
+    // Wait until at least one chunk is flushed, then pause.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(row) = m.snapshot().into_iter().find(|r| r.id == id)
+            && !row.progress.completed_chunks.is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    m.pause(id).unwrap();
+    wait_for_state(&m, id, |s| *s == DownloadState::Paused).await;
+
+    let paused_snap = m.snapshot().into_iter().find(|r| r.id == id).unwrap();
+    let planned_final = paused_snap.output_path.unwrap();
+    let saved_part = part_path(&planned_final);
+    let saved_chunks = store.load_completed_chunks(id).unwrap();
+    assert!(saved_part.exists());
+    assert!(!saved_chunks.is_empty());
+
+    // Simulate a captive portal returning 200 OK with a tiny HTML login page.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.accept_ranges = false;
+        st.etag = None;
+        st.delay = Duration::ZERO;
+        st.data = b"<html><body>Please sign in to hotel Wi-Fi</body></html>".to_vec();
+    }
+
+    m.resume(id).unwrap();
+    wait_for_state(&m, id, |s| matches!(s, DownloadState::Failed { .. })).await;
+
+    let failed_snap = m.snapshot().into_iter().find(|r| r.id == id).unwrap();
+    match &failed_snap.state {
+        DownloadState::Failed { message } => {
+            assert!(
+                message.contains("partial file kept"),
+                "expected partial-kept guidance in error message, got: {message}"
+            );
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(saved_part.exists(), "captive portal wiped .ndpart");
+    assert!(
+        !planned_final.exists(),
+        "captive portal HTML was saved as final file"
+    );
+    assert_eq!(store.load_completed_chunks(id).unwrap(), saved_chunks);
+    assert_eq!(failed_snap.progress.done, paused_snap.progress.done);
+
+    // Restore the real server and Retry: must finish byte-exact without refetching saved chunks.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.accept_ranges = true;
+        st.etag = Some("\"v1\"".to_string());
+        st.data = data.clone();
+        st.served = 0;
+    }
+
+    m.retry(id).unwrap();
+    wait_for_state(&m, id, |s| *s == DownloadState::Done).await;
+    assert_eq!(fs::read(&planned_final).unwrap(), data);
+    assert!(
+        srv.state.lock().unwrap().served < 17,
+        "retry refetched already-saved chunks"
+    );
+
+    cancel.cancel();
+    let _ = m.wait().await;
+}

@@ -216,7 +216,7 @@ pub enum CoreError {
     InvalidState(DownloadId, &'static str),
     #[error("no such download: {0:?}")]
     NoSuchDownload(DownloadId),
-    #[error("remote content changed during download")]
+    #[error("remote content changed (partial file kept; remove and re-add the link to start over)")]
     ContentChanged,
     #[error("HTTP {status}: {detail}")]
     HttpStatus { status: u16, detail: String },

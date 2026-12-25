@@ -274,10 +274,34 @@ impl Download {
         Ok(())
     }
 
+    fn restore_saved_progress(&self) {
+        let (total, already) = {
+            let m = self.meta.lock().expect("meta mutex poisoned");
+            let total = m.target.as_ref().and_then(|t| t.size);
+            let already = match (&m.target, m.chunk_size) {
+                (Some(t), Some(cs)) if t.resumable && cs > 0 => t.size.map(|size| {
+                    plan_chunks(size, cs)
+                        .into_iter()
+                        .filter(|c| m.completed_chunks.contains(&c.index))
+                        .map(|c| c.len())
+                        .sum::<u64>()
+                }),
+                _ => None,
+            }
+            .unwrap_or(0);
+            (total, already)
+        };
+        self.prog.reset();
+        self.prog.set_total(total);
+        if already > 0 {
+            self.prog.add(None, already as i64);
+        }
+    }
+
     /// Runs (or resumes) the transfer. Safe to invoke multiple times on the same
     /// `Download` after a pause, stall, failure, or cancellation.
     pub async fn run(&self, outer_cancel: CancellationToken) -> Result<(), CoreError> {
-        self.prog.reset();
+        self.restore_saved_progress();
         self.paused.store(false, Ordering::SeqCst);
         self.stalled.store(false, Ordering::SeqCst);
 
@@ -332,6 +356,9 @@ impl Download {
             }
         }
 
+        // Reset right before transfer starts so `run_parallel` adds `resumed_bytes`
+        // once without double-counting the pre-probe seed.
+        self.prog.reset();
         self.prog.set_total(target.size);
 
         let file = Arc::new(file);
@@ -413,8 +440,26 @@ impl Download {
             return Ok((final_path, part, cs, completed, file, false));
         }
 
-        // Fresh download, non-resumable retry, or remote entity changed: clean up
-        // this download's own old `.ndpart` first so it does not clash with itself.
+        // Protect an existing resumable partial with saved progress: if the server
+        // now answers differently (e.g. captive portal HTML or changed file), fail
+        // loudly without wiping `.ndpart`, chunks, or stored target metadata.
+        let has_resumable_part = m
+            .target
+            .as_ref()
+            .is_some_and(|prev| prev.resumable && prev.size.is_some())
+            && m.part_path.as_ref().is_some_and(|p| p.exists());
+        if has_resumable_part {
+            let has_saved_chunks = match &self.cfg.store {
+                Some(store) => !store.load_completed_chunks(self.cfg.id)?.is_empty(),
+                None => !m.completed_chunks.is_empty(),
+            };
+            if has_saved_chunks {
+                return Err(CoreError::ContentChanged);
+            }
+        }
+
+        // Fresh download, 0-chunk retry, or non-resumable retry: clean up this
+        // download's own old `.ndpart` first so it does not clash with itself.
         if let Some(old_part) = m.part_path.take() {
             let _ = std::fs::remove_file(&old_part);
         }

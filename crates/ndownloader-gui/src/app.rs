@@ -1,8 +1,10 @@
 //! Main `AppShell` view wired directly to `ndownloader_core::manager::Manager`.
 
+use crate::dialogs::{open_add_url_dialog, open_remove_dialog, open_speed_limit_dialog};
 use crate::format::{
     RateTracker, display_name, human_bytes, human_eta, human_rate, progress_fraction,
 };
+use crate::inspector::render_inspector;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode,
@@ -17,9 +19,10 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, TestSupportExt as _, Window, div, px, uniform_list,
 };
-use ndownloader_core::manager::Manager;
+use ndownloader_core::manager::{AddOptions, Manager};
 use ndownloader_core::store::{AppSettings, Store};
-use ndownloader_core::{Category, DownloadId, DownloadSnapshot, DownloadState};
+use ndownloader_core::{Category, DownloadId, DownloadSnapshot, DownloadState, RequestSpec};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -63,7 +66,6 @@ impl NavSection {
 
 pub struct AppShell {
     manager: Manager,
-    #[allow(dead_code)]
     store: Store,
     settings: AppSettings,
     section: NavSection,
@@ -72,6 +74,7 @@ pub struct AppShell {
     rows: Vec<DownloadSnapshot>,
     visible_indices: Vec<usize>,
     selected_id: Option<DownloadId>,
+    inspector_open: bool,
     rates: RateTracker,
     status_banner: Option<(SharedString, bool, Instant)>,
     _subscriptions: Vec<Subscription>,
@@ -105,6 +108,7 @@ impl AppShell {
             rows: Vec::new(),
             visible_indices: Vec::new(),
             selected_id: None,
+            inspector_open: false,
             rates: RateTracker::default(),
             status_banner: None,
             _subscriptions: vec![search_sub],
@@ -240,14 +244,126 @@ impl AppShell {
         self.apply_action_result(result, cx);
     }
 
-    fn remove_selected(&mut self, delete_files: bool, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_row().cloned() else {
+    pub fn settings(&self) -> &AppSettings {
+        &self.settings
+    }
+
+    pub fn global_speed_limit_bps(&self) -> u64 {
+        self.manager.global_speed_limit_bps()
+    }
+
+    pub fn set_global_speed_limit(&mut self, bps: u64, cx: &mut Context<Self>) {
+        self.manager.set_global_speed_limit_bps(bps);
+        self.settings.global_speed_limit_bps = bps;
+        if let Err(err) = self.store.save_settings(&self.settings) {
+            self.set_status(format!("Saved cap in memory, DB error: {err}"), true, cx);
             return;
-        };
-        let name = display_name(&row);
+        }
+        if bps == 0 {
+            self.set_status("Global speed limit removed", false, cx);
+        } else {
+            self.set_status(
+                format!("Global speed limit set to {}", human_rate(bps as f64)),
+                false,
+                cx,
+            );
+        }
+    }
+
+    pub fn enqueue_urls(
+        &mut self,
+        urls: Vec<String>,
+        dir: PathBuf,
+        suggested_filename: Option<String>,
+        start_paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let single = urls.len() == 1;
+        let mut added = 0usize;
+        let mut first_id: Option<DownloadId> = None;
+
+        for url in urls {
+            let mut req = RequestSpec::new(url);
+            if single {
+                req.suggested_filename = suggested_filename.clone();
+            }
+            let mut opts = AddOptions::new(req, dir.clone());
+            opts.start_paused = start_paused;
+            match self.manager.add(opts) {
+                Ok(id) => {
+                    if first_id.is_none() {
+                        first_id = Some(id);
+                    }
+                    added += 1;
+                }
+                Err(err) => {
+                    self.set_status(format!("Failed to add download: {err}"), true, cx);
+                    break;
+                }
+            }
+        }
+
+        if let Some(id) = first_id {
+            self.selected_id = Some(id);
+            self.section = NavSection::AllDownloads;
+        }
+        self.refresh_snapshot(Instant::now());
+        if added == 1 {
+            self.set_status("Added 1 download", false, cx);
+        } else if added > 1 {
+            self.set_status(format!("Added {added} downloads"), false, cx);
+        }
+    }
+
+    pub fn pause_all(&mut self, cx: &mut Context<Self>) {
+        let mut count = 0usize;
+        for row in self.rows.clone() {
+            if matches!(
+                row.state,
+                DownloadState::Running | DownloadState::Queued | DownloadState::Probing
+            ) && self.manager.pause(row.id).is_ok()
+            {
+                count += 1;
+            }
+        }
+        self.refresh_snapshot(Instant::now());
+        if count > 0 {
+            self.set_status(format!("Paused {count} download(s)"), false, cx);
+        } else {
+            self.set_status("Nothing running to pause", false, cx);
+        }
+    }
+
+    pub fn resume_all(&mut self, cx: &mut Context<Self>) {
+        let mut count = 0usize;
+        for row in self.rows.clone() {
+            if row.state == DownloadState::Paused && self.manager.resume(row.id).is_ok() {
+                count += 1;
+            }
+        }
+        self.refresh_snapshot(Instant::now());
+        if count > 0 {
+            self.set_status(format!("Resumed {count} download(s)"), false, cx);
+        } else {
+            self.set_status("Nothing paused to resume", false, cx);
+        }
+    }
+
+    pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        self.inspector_open = !self.inspector_open;
+        cx.notify();
+    }
+
+    pub fn remove_download(&mut self, id: DownloadId, delete_files: bool, cx: &mut Context<Self>) {
+        let name = self
+            .rows
+            .iter()
+            .find(|r| r.id == id)
+            .map(display_name)
+            .unwrap_or_else(|| format!("#{}", id.0));
         let result = self
             .manager
-            .remove(row.id, delete_files)
+            .remove(id, delete_files)
             .map(|()| format!("Removed {name}"));
         self.apply_action_result(result, cx);
     }
@@ -408,21 +524,9 @@ impl AppShell {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let is_dark = theme.is_dark();
-        let selected = self.selected_row();
-
-        let (pause_label, can_toggle_pause) = match selected.map(|r| &r.state) {
-            Some(DownloadState::Paused) => ("Resume", true),
-            Some(DownloadState::Running | DownloadState::Queued | DownloadState::Probing) => {
-                ("Pause", true)
-            }
-            _ => ("Pause", false),
-        };
-        let can_cancel = selected.is_some_and(|r| !r.state.is_terminal());
-        let can_retry = selected.is_some_and(|r| r.state.is_terminal());
-        let has_selection = selected.is_some();
 
         h_flex()
-            .h(px(50.))
+            .h(px(46.))
             .w_full()
             .px_4()
             .gap_3()
@@ -442,61 +546,24 @@ impl AppShell {
                     )
                     .child(
                         div()
-                            .w(px(210.))
+                            .w(px(190.))
                             .child(Input::new(&self.search_input).small().cleanable(true)),
                     ),
             )
             .child(
                 h_flex()
-                    .gap_1p5()
+                    .gap_2()
                     .items_center()
-                    .child(
-                        Button::new("action-pause-resume")
-                            .ghost()
-                            .small()
-                            .label(pause_label)
-                            .disabled(!can_toggle_pause)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_pause_selected(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("action-cancel")
-                            .ghost()
-                            .small()
-                            .label("Cancel")
-                            .disabled(!can_cancel)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_selected(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("action-retry")
-                            .ghost()
-                            .small()
-                            .label("Retry")
-                            .disabled(!can_retry)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.retry_selected(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("action-remove")
-                            .ghost()
-                            .small()
-                            .label("Remove")
-                            .disabled(!has_selection)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.remove_selected(false, cx);
-                            })),
-                    )
                     .child(
                         Button::new("add-url")
                             .primary()
                             .small()
                             .label("Add URL")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_status("Add URL dialog lands in Slice 3", false, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let default_dir =
+                                    this.settings.default_dir.to_string_lossy().to_string();
+                                let shell = cx.entity();
+                                open_add_url_dialog(shell, default_dir, window, cx);
                             })),
                     )
                     .child(
@@ -506,6 +573,118 @@ impl AppShell {
                             .label(if is_dark { "Light" } else { "Dark" })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_theme(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_action_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let selected = self.selected_row();
+
+        let (pause_label, can_toggle_pause) = match selected.map(|r| &r.state) {
+            Some(DownloadState::Paused) => ("Resume", true),
+            Some(DownloadState::Running | DownloadState::Queued | DownloadState::Probing) => {
+                ("Pause", true)
+            }
+            _ => ("Pause", false),
+        };
+        let can_cancel = selected.is_some_and(|r| !r.state.is_terminal());
+        let can_retry = selected.is_some_and(|r| r.state.is_terminal());
+        let has_selection = selected.is_some();
+
+        h_flex()
+            .h(px(36.))
+            .w_full()
+            .px_4()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("action-pause-resume")
+                            .ghost()
+                            .xsmall()
+                            .label(pause_label)
+                            .disabled(!can_toggle_pause)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_pause_selected(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("action-cancel")
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .disabled(!can_cancel)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_selected(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("action-retry")
+                            .ghost()
+                            .xsmall()
+                            .label("Retry")
+                            .disabled(!can_retry)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.retry_selected(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("action-remove")
+                            .ghost()
+                            .xsmall()
+                            .label("Remove")
+                            .disabled(!has_selection)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(row) = this.selected_row().cloned() {
+                                    let shell = cx.entity();
+                                    open_remove_dialog(shell, row, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("action-inspector")
+                            .ghost()
+                            .xsmall()
+                            .label(if self.inspector_open {
+                                "Hide Details"
+                            } else {
+                                "Details"
+                            })
+                            .disabled(!has_selection)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_inspector(cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("action-pause-all")
+                            .ghost()
+                            .xsmall()
+                            .label("Pause All")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pause_all(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("action-resume-all")
+                            .ghost()
+                            .xsmall()
+                            .label("Resume All")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.resume_all(cx);
                             })),
                     ),
             )
@@ -794,7 +973,7 @@ impl AppShell {
         let cap_label = if cap > 0 {
             format!("Cap: {}", human_rate(cap as f64))
         } else {
-            "Unlimited".to_string()
+            "Speed: Unlimited".to_string()
         };
         let proto = if self.settings.force_http1 {
             "HTTP/1.1"
@@ -803,7 +982,7 @@ impl AppShell {
         };
 
         h_flex()
-            .h(px(28.))
+            .h(px(30.))
             .w_full()
             .px_4()
             .items_center()
@@ -813,9 +992,21 @@ impl AppShell {
             .text_xs()
             .child(div().text_color(left_color).child(left_text))
             .child(
-                div()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("{cap_label} · {proto}")),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("speed-cap-btn")
+                            .ghost()
+                            .xsmall()
+                            .label(cap_label)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let current = this.manager.global_speed_limit_bps();
+                                let shell = cx.entity();
+                                open_speed_limit_dialog(shell, current, window, cx);
+                            })),
+                    )
+                    .child(div().text_color(theme.muted_foreground).child(proto)),
             )
     }
 }
@@ -823,6 +1014,12 @@ impl AppShell {
 impl Render for AppShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+
+        let selected_for_inspector = if self.inspector_open {
+            self.selected_row().cloned()
+        } else {
+            None
+        };
 
         h_flex()
             .size_full()
@@ -835,7 +1032,12 @@ impl Render for AppShell {
                     .h_full()
                     .min_w_0()
                     .child(self.render_toolbar(cx))
+                    .child(self.render_action_bar(cx))
                     .child(self.render_body(cx))
+                    .when_some(selected_for_inspector, |this, row| {
+                        let ws = self.rates.worker_speeds_of(row.id).to_vec();
+                        this.child(render_inspector(&row, &ws, cx))
+                    })
                     .child(self.render_status_bar(cx)),
             )
     }
@@ -960,8 +1162,59 @@ mod tests {
             assert_eq!(snap.state, DownloadState::Canceled);
 
             window.click("action-remove", cx);
+            window.click("remove-confirm", cx);
             assert!(mgr_check.snapshot().iter().all(|r| r.id != id_video));
             assert!(mgr_check.snapshot().iter().any(|r| r.id == id_archive));
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn add_url_speed_cap_and_inspector_workflows(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (manager, store) = test_manager();
+        let mgr_check = manager.clone();
+        let store_check = store.clone();
+
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
+            let view =
+                cx.new(|cx| AppShell::new(manager, store, AppSettings::default(), window, cx));
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            // Open Add URL modal (auto-focused on URL input), type a URL, mark start paused, and submit.
+            window.click("add-url", cx);
+            window.input("https://example.com/release.tar.zst", cx);
+            window.click("add-start-paused", cx);
+            window.click("add-confirm", cx);
+
+            let snaps = mgr_check.snapshot();
+            assert_eq!(snaps.len(), 1);
+            assert_eq!(snaps[0].request.url, "https://example.com/release.tar.zst");
+            assert_eq!(snaps[0].state, DownloadState::Paused);
+            assert_eq!(shell.read(cx).selected_id, Some(snaps[0].id));
+
+            // Open and close the bottom inspector on the selected row.
+            window.click("action-inspector", cx);
+            assert!(shell.read(cx).inspector_open);
+            window.click("close-inspector", cx);
+            assert!(!shell.read(cx).inspector_open);
+
+            // Open Speed Cap dialog and pick 1 MiB/s preset.
+            window.click("speed-cap-btn", cx);
+            window.click("speed-1m", cx);
+            window.click("speed-apply", cx);
+            assert_eq!(mgr_check.global_speed_limit_bps(), 1024 * 1024);
+            assert_eq!(
+                store_check.load_settings().unwrap().global_speed_limit_bps,
+                1024 * 1024
+            );
         })
         .expect("window update succeeded");
     }

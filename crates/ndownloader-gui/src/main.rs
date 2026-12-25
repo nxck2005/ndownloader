@@ -3,7 +3,9 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod dialogs;
 mod format;
+mod inspector;
 
 use app::AppShell;
 use gpui_kit::component::Theme;

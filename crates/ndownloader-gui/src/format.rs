@@ -24,12 +24,10 @@ pub fn progress_fraction(done: u64, total: Option<u64>) -> Option<f64> {
 }
 
 /// Scales one worker's bytes against the busiest worker (`0/0` safely yields `0.0`).
-#[allow(dead_code)]
 pub fn share_fraction(worker_bytes: u64, busiest: u64) -> f64 {
     clamp_fraction(worker_bytes as f64 / busiest as f64)
 }
 
-#[allow(dead_code)]
 pub fn busiest_worker(workers: &[u64]) -> u64 {
     workers.iter().copied().max().unwrap_or(0)
 }
@@ -63,7 +61,6 @@ pub fn human_eta(remaining: u64, bps: f64) -> Option<String> {
     Some(human_duration_secs(secs))
 }
 
-#[allow(dead_code)]
 pub fn human_duration_ms(ms: u64) -> String {
     if ms < 1000 {
         return format!("{ms}ms");
@@ -185,7 +182,6 @@ impl RateTracker {
         self.speeds.get(&id).copied().unwrap_or(0.0)
     }
 
-    #[allow(dead_code)]
     pub fn worker_speeds_of(&self, id: DownloadId) -> &[f64] {
         self.worker_speeds.get(&id).map_or(&[], Vec::as_slice)
     }

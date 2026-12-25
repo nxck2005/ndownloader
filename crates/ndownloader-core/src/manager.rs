@@ -362,6 +362,18 @@ impl Manager {
         self.inner.global_speed.limit_bps()
     }
 
+    pub fn client(&self) -> Client {
+        self.inner.client.clone()
+    }
+
+    pub fn limiter(&self) -> Limiter {
+        self.inner.limiter.clone()
+    }
+
+    pub fn header_timeout(&self) -> Duration {
+        self.inner.header_timeout
+    }
+
     pub fn set_download_speed_limit_bps(
         &self,
         id: DownloadId,

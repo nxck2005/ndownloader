@@ -6,6 +6,7 @@
 pub mod client;
 pub mod file;
 pub mod filename;
+pub mod grabber;
 pub mod manager;
 pub mod plan;
 pub mod probe;

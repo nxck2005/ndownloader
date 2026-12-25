@@ -22,6 +22,8 @@ pub struct AppSettings {
     pub global_speed_limit_bps: u64,
     pub force_http1: bool,
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub clipboard_monitor: bool,
 }
 
 impl Default for AppSettings {
@@ -33,6 +35,7 @@ impl Default for AppSettings {
             global_speed_limit_bps: 0,
             force_http1: true,
             minimize_to_tray: true,
+            clipboard_monitor: false,
         }
     }
 }
@@ -591,6 +594,7 @@ mod tests {
             global_speed_limit_bps: 2_500_000,
             force_http1: false,
             minimize_to_tray: false,
+            clipboard_monitor: true,
         };
         reopened.save_settings(&custom).unwrap();
         assert_eq!(reopened.load_settings().unwrap(), custom);

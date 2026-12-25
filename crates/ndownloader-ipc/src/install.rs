@@ -99,7 +99,15 @@ pub fn install_manifests(
         std::env::current_dir()?.join(host_binary)
     };
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+            IpcError::InvalidConfig("HOME environment variable is not set".into())
+        })?;
+        install_macos_manifests_into(&home, &abs_host, chromium_extension_id)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
             IpcError::InvalidConfig("HOME environment variable is not set".into())
@@ -124,6 +132,47 @@ pub fn install_unix_manifests_into(
     host_binary: &Path,
     chromium_extension_id: Option<&str>,
 ) -> Result<InstallReport, IpcError> {
+    install_posix_manifests_into(
+        home_dir,
+        host_binary,
+        chromium_extension_id,
+        ".mozilla/native-messaging-hosts",
+        &[
+            ".config/google-chrome/NativeMessagingHosts",
+            ".config/chromium/NativeMessagingHosts",
+            ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+            ".config/microsoft-edge/NativeMessagingHosts",
+        ],
+    )
+}
+
+/// Writes macOS Native Messaging manifests under `home_dir` (also used by tests).
+pub fn install_macos_manifests_into(
+    home_dir: &Path,
+    host_binary: &Path,
+    chromium_extension_id: Option<&str>,
+) -> Result<InstallReport, IpcError> {
+    install_posix_manifests_into(
+        home_dir,
+        host_binary,
+        chromium_extension_id,
+        "Library/Application Support/Mozilla/NativeMessagingHosts",
+        &[
+            "Library/Application Support/Google/Chrome/NativeMessagingHosts",
+            "Library/Application Support/Chromium/NativeMessagingHosts",
+            "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+            "Library/Application Support/Microsoft Edge/NativeMessagingHosts",
+        ],
+    )
+}
+
+fn install_posix_manifests_into(
+    home_dir: &Path,
+    host_binary: &Path,
+    chromium_extension_id: Option<&str>,
+    firefox_rel: &str,
+    chromium_rels: &[&str],
+) -> Result<InstallReport, IpcError> {
     let chromium_id = match chromium_extension_id {
         Some(raw) => normalize_chromium_extension_id(raw)?,
         None => None,
@@ -132,21 +181,13 @@ pub fn install_unix_manifests_into(
     let mut report = InstallReport::default();
     let filename = format!("{HOST_NAME}.json");
 
-    // Firefox manifest
-    let ff_dir = home_dir.join(".mozilla").join("native-messaging-hosts");
-    let ff_path = ff_dir.join(&filename);
+    let ff_path = home_dir.join(firefox_rel).join(&filename);
     write_json_file(&ff_path, &firefox_manifest_json(host_binary))?;
     report.installed.push(ff_path);
 
-    // Chromium-family manifests (Chrome, Chromium, Brave, Edge)
     if let Some(id) = chromium_id {
         let manifest = chromium_manifest_json(host_binary, &[id]);
-        for rel in [
-            ".config/google-chrome/NativeMessagingHosts",
-            ".config/chromium/NativeMessagingHosts",
-            ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-            ".config/microsoft-edge/NativeMessagingHosts",
-        ] {
+        for rel in chromium_rels {
             let path = home_dir.join(rel).join(&filename);
             write_json_file(&path, &manifest)?;
             report.installed.push(path);
@@ -269,6 +310,37 @@ mod tests {
         assert_eq!(
             cr_json["allowed_origins"][0],
             "chrome-extension://abcdefghijklmnop/"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_macos_manifests_writes_library_application_support_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "ndownloader-macos-manifest-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let host = PathBuf::from("/Applications/ndownloader/ndownloader-host");
+
+        let report = install_macos_manifests_into(&root, &host, Some("abcdefghijklmnop")).unwrap();
+        assert_eq!(report.installed.len(), 5);
+        assert!(!report.skipped_chromium_missing_id);
+        assert_eq!(
+            report.installed[0],
+            root.join("Library/Application Support/Mozilla/NativeMessagingHosts")
+                .join(format!("{HOST_NAME}.json"))
+        );
+        assert_eq!(
+            report.installed[1],
+            root.join("Library/Application Support/Google/Chrome/NativeMessagingHosts")
+                .join(format!("{HOST_NAME}.json"))
+        );
+        assert_eq!(
+            report.installed[4],
+            root.join("Library/Application Support/Microsoft Edge/NativeMessagingHosts")
+                .join(format!("{HOST_NAME}.json"))
         );
 
         let _ = fs::remove_dir_all(&root);

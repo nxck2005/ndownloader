@@ -102,13 +102,11 @@ fn main() {
         }
     };
 
-    let tray = TrayHandle::try_spawn().map(Arc::new);
     let manager_gui = manager.clone();
     let grabber_gui = grabber.clone();
     let rt_handle_gui = runtime.handle().clone();
     let store_gui = store.clone();
     let settings_gui = settings.clone();
-    let tray_gui = tray.clone();
     let mut ipc_inbox_slot = ipc_inbox;
 
     gpui_kit::application()
@@ -117,13 +115,15 @@ fn main() {
             gpui_kit::init(cx);
             Theme::sync_system_appearance(None, cx);
 
+            // Spawn the system tray inside the UI event loop so macOS AppKit
+            // NSStatusItem initializes on the main thread after NSApplication starts.
+            let tray_win = TrayHandle::try_spawn().map(Arc::new);
             let bounds = default_window_bounds(cx);
             let manager_win = manager_gui.clone();
             let grabber_win = grabber_gui.clone();
             let rt_win = rt_handle_gui.clone();
             let store_win = store_gui.clone();
             let settings_win = settings_gui.clone();
-            let tray_win = tray_gui.clone();
             let ipc_win = ipc_inbox_slot.take();
             gpui_kit::open_window(
                 WindowOptions {
@@ -150,8 +150,7 @@ fn main() {
             .detach_and_log_err(cx);
         });
 
-    // Clean shutdown: drop tray icon & IPC socket, stop grabber probes, cancel transfers, flush SQLite.
-    drop(tray);
+    // Clean shutdown: drop IPC socket, stop grabber probes, cancel transfers, flush SQLite.
     drop(_ipc_guard);
     grabber.cancel_probes();
     queue_cancel.cancel();

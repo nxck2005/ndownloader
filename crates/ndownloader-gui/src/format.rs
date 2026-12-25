@@ -4,10 +4,10 @@ use ndownloader_core::{DownloadId, DownloadSnapshot};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-/// Single guard for every rendered fraction. Tests `!(f > 0.0)` so `NaN`,
-/// negative values, and zero all collapse safely to `0.0`.
+/// Single guard for every rendered fraction. Collapses `NaN`, negative values,
+/// and zero safely to `0.0`.
 pub fn clamp_fraction(f: f64) -> f64 {
-    if !(f > 0.0) {
+    if f.is_nan() || f <= 0.0 {
         0.0
     } else if f > 1.0 {
         1.0
@@ -47,14 +47,14 @@ pub fn human_bytes(n: u64) -> String {
 }
 
 pub fn human_rate(bps: f64) -> String {
-    if !(bps > 0.0) {
+    if bps.is_nan() || bps <= 0.0 {
         return "0 B/s".to_string();
     }
     format!("{}/s", human_bytes(bps as u64))
 }
 
 pub fn human_eta(remaining: u64, bps: f64) -> Option<String> {
-    if remaining == 0 || !(bps > 0.0) {
+    if remaining == 0 || bps.is_nan() || bps <= 0.0 {
         return None;
     }
     let secs = (remaining as f64 / bps).ceil() as u64;

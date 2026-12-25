@@ -5,6 +5,7 @@ use hyper::Version;
 use ndownloader_core::RequestSpec;
 use ndownloader_core::client::{ClientOptions, DEFAULT_HEADER_TIMEOUT, Limiter, build_client};
 use ndownloader_core::probe::probe;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
@@ -166,4 +167,43 @@ async fn weak_etag_is_not_used_as_validator_and_falls_back_to_last_modified() {
     .await
     .unwrap();
     assert_eq!(target_none.validator, None);
+}
+
+#[tokio::test]
+async fn hanging_error_body_respects_cancel() {
+    let mut knob = ServerKnob::ranged(payload(4096));
+    // Redirect on req 1, then return 500 with a hanging body on req 2.
+    knob.redirect_from = Some("/err".into());
+    knob.redirect_to = Some("/boom".into());
+    knob.fail_from = 1;
+    knob.hang_error_body = true;
+    let srv = FakeServer::start_http(knob).await;
+    let client = build_client(&ClientOptions::default()).unwrap();
+
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_bg.cancel();
+    });
+
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(1),
+        probe(
+            &client,
+            None,
+            &RequestSpec::new(srv.url("/err")),
+            DEFAULT_HEADER_TIMEOUT,
+            &cancel,
+        ),
+    )
+    .await
+    .expect("read_error_snippet hung instead of stopping on cancel")
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        ndownloader_core::CoreError::HttpStatus { status: 500, .. }
+    ));
+    assert!(started.elapsed() < Duration::from_millis(800));
 }

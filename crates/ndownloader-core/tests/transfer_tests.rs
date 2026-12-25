@@ -587,3 +587,70 @@ async fn weak_etag_downloads_cleanly_and_bad_content_range_and_short_single_stre
     );
     assert!(!dir.path().join("short.bin").exists());
 }
+
+#[tokio::test]
+async fn pause_during_probe_cancels_probe_and_returns_paused() {
+    let mut knob = ServerKnob::ranged(payload(64 * 1024));
+    knob.probe_delay = Duration::from_secs(5);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = Arc::new(Download::new(test_config(
+        1,
+        srv.url("/slow-probe.bin"),
+        dir.path(),
+    )));
+
+    let d_pauser = Arc::clone(&d);
+    let pauser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        d_pauser.pause()
+    });
+
+    let err = tokio::time::timeout(Duration::from_secs(2), d.run(CancellationToken::new()))
+        .await
+        .expect("pause during probe did not cancel quickly")
+        .unwrap_err();
+    pauser.await.unwrap().unwrap();
+    assert!(matches!(err, CoreError::Paused), "got {err:?}");
+}
+
+#[tokio::test]
+async fn stall_watchdog_ignores_limiter_wait_time() {
+    let data = payload(128 * 1024);
+    let srv_cdn = FakeServer::start_http(ServerKnob::ranged(data.clone())).await;
+    let mut redir = ServerKnob::ranged(Vec::new());
+    redir.redirect_from = Some("/go".into());
+    redir.redirect_to = Some(srv_cdn.url("/actual.bin"));
+    let srv_origin = FakeServer::start_http(redir).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let per_host_limiter = Limiter::new(0, 1);
+    let cdn_host = format!("127.0.0.1:{}", srv_cdn.addr.port());
+    let bg_cancel = CancellationToken::new();
+
+    // Hold the sole slot on `srv_cdn` for 450ms (3x stall_timeout).
+    // Probe hits `srv_origin` (different port -> succeeds immediately), then
+    // workers wait on `srv_cdn`'s per-host limiter slot for 450ms without stalling.
+    let held = per_host_limiter
+        .acquire(&cdn_host, &bg_cancel)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        drop(held);
+    });
+
+    let mut cfg = test_config(1, srv_origin.url("/go"), dir.path());
+    cfg.threads = 2;
+    cfg.limiter = Some(per_host_limiter);
+    cfg.stall_timeout = Duration::from_millis(150);
+    let d = Download::new(cfg);
+
+    let start = Instant::now();
+    d.run(CancellationToken::new())
+        .await
+        .expect("stall watchdog falsely fired while waiting for limiter slot");
+    assert!(start.elapsed() >= Duration::from_millis(400));
+    assert_eq!(fs::read(d.info().1.unwrap()).unwrap(), data);
+}

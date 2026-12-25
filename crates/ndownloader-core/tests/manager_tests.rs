@@ -401,3 +401,92 @@ async fn remove_running_from_outside_tokio_cleans_only_its_own_files_without_clo
 
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn app_quit_saves_running_resumable_and_probing_as_paused_while_user_cancel_stays_canceled() {
+    let data = payload(1024 * 1024); // 16 chunks
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(30);
+    let srv = FakeServer::start_http(knob).await;
+
+    let mut slow_probe_knob = ServerKnob::ranged(data.clone());
+    slow_probe_knob.probe_delay = Duration::from_secs(5);
+    let srv_probing = FakeServer::start_http(slow_probe_knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("quit-test.sqlite");
+
+    let running_id;
+    let probing_id;
+    let canceled_id;
+    {
+        let store = Store::open(&db_path).unwrap();
+        let mut opts = ManagerOptions::with_store(store);
+        opts.max_active = 4;
+        let m1 = Manager::new(opts).unwrap();
+
+        let mut running_opts = add_opts(srv.url("/running.bin"), dir.path());
+        running_opts.threads = Some(2);
+        running_id = m1.add(running_opts).unwrap();
+        probing_id = m1
+            .add(add_opts(srv_probing.url("/probing.bin"), dir.path()))
+            .unwrap();
+        let mut canceled_opts = add_opts(srv.url("/canceled.bin"), dir.path());
+        canceled_opts.threads = Some(2);
+        canceled_id = m1.add(canceled_opts).unwrap();
+
+        let quit_cancel = CancellationToken::new();
+        m1.start(quit_cancel.clone());
+
+        wait_for_bytes(&m1, running_id).await;
+        wait_for_bytes(&m1, canceled_id).await;
+        // User explicitly cancels `canceled_id`.
+        m1.cancel(canceled_id).unwrap();
+        wait_for_state(&m1, canceled_id, |s| *s == DownloadState::Canceled).await;
+
+        // Normal app quit cancels the queue token.
+        quit_cancel.cancel();
+        let _ = m1.wait().await;
+    }
+
+    // Reopen on a fresh Manager (simulating app restart):
+    // `running_id` and `probing_id` must be Paused; `canceled_id` must stay Canceled.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.delay = Duration::ZERO;
+        st.served = 0;
+    }
+    let store2 = Store::open(&db_path).unwrap();
+    let m2 = Manager::new(ManagerOptions::with_store(store2)).unwrap();
+    let snaps = m2.snapshot();
+    assert_eq!(
+        snaps.iter().find(|r| r.id == running_id).unwrap().state,
+        DownloadState::Paused
+    );
+    assert_eq!(
+        snaps.iter().find(|r| r.id == probing_id).unwrap().state,
+        DownloadState::Paused
+    );
+    assert_eq!(
+        snaps.iter().find(|r| r.id == canceled_id).unwrap().state,
+        DownloadState::Canceled
+    );
+
+    // Resuming `running_id` finishes byte-exact without refetching all 16 chunks.
+    let cancel2 = CancellationToken::new();
+    m2.start(cancel2.clone());
+    m2.resume(running_id).unwrap();
+    wait_for_state(&m2, running_id, |s| *s == DownloadState::Done).await;
+    let final_path = m2
+        .snapshot()
+        .into_iter()
+        .find(|r| r.id == running_id)
+        .unwrap()
+        .output_path
+        .unwrap();
+    assert_eq!(fs::read(&final_path).unwrap(), data);
+    assert!(srv.state.lock().unwrap().served < 17);
+
+    cancel2.cancel();
+    let _ = m2.wait().await;
+}

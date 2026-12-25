@@ -88,6 +88,7 @@ struct QueueItem {
     download: Arc<Download>,
     state: DownloadState,
     run_cancel: Option<CancellationToken>,
+    user_canceled: Option<Arc<AtomicBool>>,
     delete_after_run: Option<Arc<AtomicBool>>,
 }
 
@@ -193,6 +194,7 @@ impl Manager {
                     download,
                     state: initial_state,
                     run_cancel: None,
+                    user_canceled: None,
                     delete_after_run: None,
                 },
             );
@@ -299,6 +301,9 @@ impl Manager {
                 return Ok(());
             }
             if item.state == DownloadState::Running {
+                if let Some(flag) = &item.user_canceled {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 item.run_cancel.clone()
             } else {
                 item.state = DownloadState::Canceled;
@@ -523,6 +528,7 @@ impl ManagerInner {
                     download,
                     state: rec.state,
                     run_cancel: None,
+                    user_canceled: None,
                     delete_after_run: None,
                 },
             );
@@ -568,8 +574,10 @@ impl ManagerInner {
             }
             item.state = DownloadState::Running;
             let item_cancel = cancel.child_token();
+            let user_canceled = Arc::new(AtomicBool::new(false));
             let delete_after_run = Arc::new(AtomicBool::new(false));
             item.run_cancel = Some(item_cancel.clone());
+            item.user_canceled = Some(Arc::clone(&user_canceled));
             item.delete_after_run = Some(Arc::clone(&delete_after_run));
             let download = Arc::clone(&item.download);
             st.active_tasks += 1;
@@ -578,13 +586,25 @@ impl ManagerInner {
             let _ = self.store.update_state(id, &DownloadState::Running);
 
             let inner = Arc::clone(self);
+            let queue_cancel = cancel.clone();
             tokio::spawn(async move {
                 let outcome = download.run(item_cancel).await;
                 let completed = outcome.is_ok();
                 let next_state = match outcome {
                     Ok(()) => DownloadState::Done,
                     Err(CoreError::Paused) => DownloadState::Paused,
-                    Err(CoreError::Canceled) => DownloadState::Canceled,
+                    Err(CoreError::Canceled) => {
+                        // On app quit (queue cancel without user cancel), save resumable
+                        // or still-probing downloads as Paused so Resume All picks them up.
+                        if queue_cancel.is_cancelled()
+                            && !user_canceled.load(Ordering::SeqCst)
+                            && download.is_resumable_or_probing()
+                        {
+                            DownloadState::Paused
+                        } else {
+                            DownloadState::Canceled
+                        }
+                    }
                     Err(err) => DownloadState::Failed {
                         message: err.to_string(),
                     },
@@ -594,6 +614,7 @@ impl ManagerInner {
                     let mut st = inner.state.lock().expect("queue mutex poisoned");
                     if let Some(it) = st.items.get_mut(&id) {
                         it.run_cancel = None;
+                        it.user_canceled = None;
                         it.delete_after_run = None;
                         it.state = next_state.clone();
                         let _ = inner.store.update_state(id, &next_state);

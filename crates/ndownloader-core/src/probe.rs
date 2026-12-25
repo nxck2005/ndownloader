@@ -40,7 +40,7 @@ pub async fn probe(
 
     if !res.status().is_success() {
         let status = res.status().as_u16();
-        let snippet = read_error_snippet(res).await;
+        let snippet = read_error_snippet(res, cancel).await;
         return Err(CoreError::HttpStatus {
             status,
             detail: snippet,
@@ -140,14 +140,23 @@ pub(crate) fn apply_request_headers(mut req: RequestBuilder, spec: &RequestSpec)
     req.header(ACCEPT_ENCODING, "identity")
 }
 
-pub(crate) async fn read_error_snippet(mut res: Response) -> String {
+const ERROR_SNIPPET_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) async fn read_error_snippet(mut res: Response, cancel: &CancellationToken) -> String {
     let mut buf = Vec::with_capacity(512);
-    while let Ok(Some(chunk)) = res.chunk().await {
-        let take = (512 - buf.len()).min(chunk.len());
-        buf.extend_from_slice(&chunk[..take]);
-        if buf.len() >= 512 {
-            break;
+    let read_fut = async {
+        while let Ok(Some(chunk)) = res.chunk().await {
+            let take = (512 - buf.len()).min(chunk.len());
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.len() >= 512 {
+                break;
+            }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {}
+        _ = tokio::time::timeout(ERROR_SNIPPET_TIMEOUT, read_fut) => {}
     }
     String::from_utf8_lossy(&buf).trim().to_string()
 }

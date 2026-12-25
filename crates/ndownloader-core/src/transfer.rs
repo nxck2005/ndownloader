@@ -16,7 +16,7 @@ use reqwest::{Client, StatusCode};
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -82,6 +82,7 @@ struct TransferMeta {
     category: Category,
     completed_chunks: HashSet<u32>,
     active_cancel: Option<CancellationToken>,
+    probing: bool,
 }
 
 /// Re-runnable single-file transfer controller.
@@ -102,6 +103,25 @@ impl Drop for AttemptGuard {
     fn drop(&mut self) {
         self.prog.stop();
         self.meta.lock().expect("meta mutex poisoned").active_cancel = None;
+    }
+}
+
+struct ActiveIoGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveIoGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self {
+            counter: Arc::clone(counter),
+        }
+    }
+}
+
+impl Drop for ActiveIoGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -180,6 +200,18 @@ impl Download {
             .clone()
     }
 
+    /// Returns `true` if this download was still probing or is known to be resumable.
+    pub fn is_resumable_or_probing(&self) -> bool {
+        let m = self.meta.lock().expect("meta mutex poisoned");
+        if m.probing {
+            return true;
+        }
+        match &m.target {
+            None => true,
+            Some(t) => t.resumable && t.size.is_some(),
+        }
+    }
+
     pub fn set_speed_limit_bps(&self, limit_bps: u64) {
         self.cfg.download_speed.set_limit_bps(limit_bps);
     }
@@ -201,22 +233,24 @@ impl Download {
         self.prog.set_total(None);
     }
 
-    /// Stops an active resumable download cleanly: workers unwind, limiter tokens
-    /// are released, progress is persisted, and `run` returns `CoreError::Paused`.
+    /// Stops an active resumable or probing download cleanly: workers unwind,
+    /// limiter tokens are released, progress is persisted, and `run` returns `CoreError::Paused`.
     pub fn pause(&self) -> Result<(), CoreError> {
-        let (cancel, target) = {
+        let (cancel, probing, target) = {
             let m = self.meta.lock().expect("meta mutex poisoned");
-            (m.active_cancel.clone(), m.target.clone())
+            (m.active_cancel.clone(), m.probing, m.target.clone())
         };
 
         let Some(cancel) = cancel else {
             return Err(CoreError::NotRunning);
         };
-        let Some(target) = target else {
-            return Err(CoreError::NotRunning);
-        };
-        if !target.resumable || target.size.is_none() {
-            return Err(CoreError::NotResumable);
+        if !probing {
+            let Some(target) = target else {
+                return Err(CoreError::NotRunning);
+            };
+            if !target.resumable || target.size.is_none() {
+                return Err(CoreError::NotResumable);
+            }
         }
 
         // Set before cancelling so `classify` always observes the pause reason.
@@ -232,19 +266,32 @@ impl Download {
         self.paused.store(false, Ordering::SeqCst);
         self.stalled.store(false, Ordering::SeqCst);
 
+        let inner_cancel = outer_cancel.child_token();
+        {
+            let mut m = self.meta.lock().expect("meta mutex poisoned");
+            m.active_cancel = Some(inner_cancel.clone());
+            m.probing = true;
+        }
+
         let _attempt_guard = AttemptGuard {
             prog: Arc::clone(&self.prog),
             meta: Arc::clone(&self.meta),
         };
 
-        let target = probe(
+        let target = match probe(
             &self.cfg.client,
             self.cfg.limiter.as_ref(),
             &self.cfg.request,
             self.cfg.header_timeout,
-            &outer_cancel,
+            &inner_cancel,
         )
-        .await?;
+        .await
+        {
+            Ok(t) => t,
+            Err(err) => return self.classify(Err(err), &inner_cancel),
+        };
+
+        self.meta.lock().expect("meta mutex poisoned").probing = false;
 
         let (final_path, part, chunk_size, completed_chunks, file, newly_reserved) =
             self.prepare_paths(&target)?;
@@ -272,12 +319,12 @@ impl Download {
         self.prog.set_total(target.size);
 
         let file = Arc::new(file);
-        let inner_cancel = outer_cancel.child_token();
-        self.meta.lock().expect("meta mutex poisoned").active_cancel = Some(inner_cancel.clone());
+        let active_io = Arc::new(AtomicUsize::new(0));
 
         let watchdog_done = CancellationToken::new();
         let watchdog = spawn_stall_watchdog(
             Arc::clone(&self.prog),
+            Arc::clone(&active_io),
             Arc::clone(&self.stalled),
             inner_cancel.clone(),
             watchdog_done.clone(),
@@ -294,12 +341,13 @@ impl Download {
                     completed_chunks,
                     &part,
                     &final_path,
+                    &active_io,
                     &inner_cancel,
                 )
                 .await
             }
             _ => {
-                self.run_single_stream(file, &target, &part, &final_path, &inner_cancel)
+                self.run_single_stream(file, &target, &part, &final_path, &active_io, &inner_cancel)
                     .await
             }
         };
@@ -420,6 +468,7 @@ impl Download {
         target: &DownloadTarget,
         part: &Path,
         final_path: &Path,
+        active_io: &Arc<AtomicUsize>,
         cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
         let host = host_of(&target.resolved_url);
@@ -427,13 +476,14 @@ impl Download {
             Some(l) => Some(l.acquire(&host, cancel).await?),
             None => None,
         };
+        let _io_guard = ActiveIoGuard::enter(active_io);
 
         let req =
             apply_request_headers(self.cfg.client.get(&target.resolved_url), &self.cfg.request);
         let mut res = send_with_header_timeout(req, self.cfg.header_timeout, cancel).await?;
         if !res.status().is_success() {
             let status = res.status().as_u16();
-            let detail = read_error_snippet(res).await;
+            let detail = read_error_snippet(res, cancel).await;
             return Err(CoreError::HttpStatus { status, detail });
         }
 
@@ -490,6 +540,7 @@ impl Download {
         completed_chunks: HashSet<u32>,
         part: &Path,
         final_path: &Path,
+        active_io: &Arc<AtomicUsize>,
         cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
         let chunks = plan_chunks(size, chunk_size);
@@ -514,7 +565,7 @@ impl Download {
             .collect();
 
         if !pending.is_empty() {
-            self.run_workers(Arc::clone(&file), target, pending, cancel)
+            self.run_workers(Arc::clone(&file), target, pending, active_io, cancel)
                 .await?;
         }
 
@@ -549,6 +600,7 @@ impl Download {
         file: Arc<File>,
         target: &DownloadTarget,
         pending: VecDeque<Chunk>,
+        active_io: &Arc<AtomicUsize>,
         cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
         let worker_count = self.cfg.threads.min(pending.len());
@@ -575,6 +627,7 @@ impl Download {
                 global_speed: self.cfg.global_speed.clone(),
                 download_speed: self.cfg.download_speed.clone(),
                 prog: Arc::clone(&self.prog),
+                active_io: Arc::clone(active_io),
                 flusher: Arc::clone(&flusher),
                 max_retries: self.cfg.max_retries,
                 header_timeout: self.cfg.header_timeout,
@@ -711,6 +764,7 @@ struct WorkerCtx {
     global_speed: Option<SpeedLimiter>,
     download_speed: SpeedLimiter,
     prog: Arc<Progress>,
+    active_io: Arc<AtomicUsize>,
     flusher: Arc<ChunkFlusher>,
     max_retries: usize,
     header_timeout: Duration,
@@ -777,6 +831,7 @@ async fn try_chunk(ctx: &WorkerCtx, chunk: Chunk) -> (u64, Result<(), CoreError>
         },
         None => None,
     };
+    let _io_guard = ActiveIoGuard::enter(&ctx.active_io);
 
     let mut req = apply_request_headers(ctx.client.get(&ctx.target.resolved_url), &ctx.request)
         .header(RANGE, format!("bytes={}-{}", chunk.start, chunk.end));
@@ -822,7 +877,7 @@ async fn try_chunk(ctx: &WorkerCtx, chunk: Chunk) -> (u64, Result<(), CoreError>
         StatusCode::OK => return (0, Err(CoreError::ContentChanged)),
         status => {
             let code = status.as_u16();
-            let detail = read_error_snippet(res).await;
+            let detail = read_error_snippet(res, &ctx.cancel).await;
             return (
                 0,
                 Err(CoreError::HttpStatus {
@@ -955,6 +1010,7 @@ fn backoff(attempt: usize) -> Duration {
 
 fn spawn_stall_watchdog(
     prog: Arc<Progress>,
+    active_io: Arc<AtomicUsize>,
     stalled: Arc<AtomicBool>,
     cancel: CancellationToken,
     done: CancellationToken,
@@ -975,6 +1031,11 @@ fn spawn_stall_watchdog(
                 biased;
                 _ = done.cancelled() => return,
                 _ = interval.tick() => {
+                    // Time spent waiting for a connection limiter slot is not a stalled socket.
+                    if active_io.load(Ordering::SeqCst) == 0 {
+                        last_change = Instant::now();
+                        continue;
+                    }
                     let now_done = prog.done();
                     if now_done != last_done {
                         last_done = now_done;

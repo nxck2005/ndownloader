@@ -66,7 +66,9 @@ pub struct ServerKnob {
     pub accept_ranges: bool,
     pub gzip_if_offered: bool,
     pub delay: Duration,
+    pub probe_delay: Duration,
     pub fail_from: usize,
+    pub hang_error_body: bool,
     pub change_etag_after: usize,
     pub corrupt_content_range_after: usize,
     pub truncate_single_stream_get_to: Option<usize>,
@@ -95,7 +97,9 @@ impl ServerKnob {
             accept_ranges: true,
             gzip_if_offered: false,
             delay: Duration::ZERO,
+            probe_delay: Duration::ZERO,
             fail_from: 0,
+            hang_error_body: false,
             change_etag_after: 0,
             corrupt_content_range_after: 0,
             truncate_single_stream_get_to: None,
@@ -292,7 +296,9 @@ async fn handle(
         accept_ranges,
         gzip_if_offered,
         delay,
+        probe_delay,
         fail_from,
+        hang_error_body,
         corrupt_content_range_after,
         truncate_single_stream_get_to,
         mut hang_after,
@@ -335,7 +341,9 @@ async fn handle(
             st.accept_ranges,
             st.gzip_if_offered,
             st.delay,
+            st.probe_delay,
             st.fail_from,
+            st.hang_error_body,
             st.corrupt_content_range_after,
             st.truncate_single_stream_get_to,
             st.hang_after,
@@ -359,13 +367,21 @@ async fn handle(
         return Ok(res);
     }
 
+    if !probe_delay.is_zero() && n == 1 {
+        tokio::time::sleep(probe_delay).await;
+    }
     if !delay.is_zero() && n > 1 {
         tokio::time::sleep(delay).await;
     }
     if fail_from > 0 && n > fail_from {
+        let body = if hang_error_body {
+            hanging_body(b"partial err".to_vec(), 7)
+        } else {
+            full_body(Bytes::from_static(b"injected 500"))
+        };
         return Ok(Response::builder()
             .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(full_body(Bytes::from_static(b"injected 500")))
+            .body(body)
             .unwrap());
     }
     if n <= 1 {

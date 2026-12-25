@@ -15,6 +15,7 @@ use gpui_kit::{
     AppContext as _, Entity, Focusable as _, ParentElement as _, Styled as _, Window, div, px,
 };
 use ndownloader_core::grabber::extract_urls;
+use ndownloader_core::probe::same_origin;
 use ndownloader_core::store::{AppSettings, home_dir};
 use ndownloader_core::{DownloadSnapshot, PackageId, RequestSpec};
 use ndownloader_ipc::BrowserCapture;
@@ -77,6 +78,35 @@ pub fn resolve_folder_input(raw: &str) -> Result<PathBuf, String> {
         return Err("Folder path must be absolute (or start with ~/ ).".to_string());
     }
     Ok(path)
+}
+
+/// Builds `RequestSpec`s from the Add URL dialog inputs.
+///
+/// Captured cookies are attached only when the submitted URL has the same
+/// origin (scheme, host, and port) as `capture.url` so editing the URL to a
+/// different site never leaks captured cookies.
+pub fn build_requests_from_dialog(
+    urls: Vec<String>,
+    suggested_filename: Option<String>,
+    capture: Option<&BrowserCapture>,
+) -> Vec<RequestSpec> {
+    let single = urls.len() == 1;
+    urls.into_iter()
+        .map(|url| {
+            let mut spec = RequestSpec::new(url);
+            if single {
+                spec.suggested_filename = suggested_filename.clone();
+                if let Some(cap) = capture {
+                    spec.referer = cap.referer.clone();
+                    spec.user_agent = cap.user_agent.clone();
+                    if same_origin(&cap.url, &spec.url) {
+                        spec.cookies = cap.cookies.clone();
+                    }
+                }
+            }
+            spec
+        })
+        .collect()
 }
 
 /// Opens the IDM-style Add URL modal dialog.
@@ -202,7 +232,7 @@ pub fn open_add_url_dialog_with_capture(
                             .child(Button::new("add-confirm").primary().label("Download")),
                     ),
             )
-            .on_ok(move |_, _, cx| {
+            .on_ok(move |_, window, cx| {
                 let raw_urls = url_in.read(cx).value().to_string();
                 let urls = match parse_urls(&raw_urls) {
                     Ok(u) => u,
@@ -226,27 +256,24 @@ pub fn open_add_url_dialog_with_capture(
                 let suggested = file_in.read(cx).value().trim().to_string();
                 let suggested_opt = (!suggested.is_empty()).then_some(suggested);
 
-                let single = urls.len() == 1;
-                let specs: Vec<RequestSpec> = urls
-                    .into_iter()
-                    .map(|url| {
-                        let mut spec = RequestSpec::new(url);
-                        if single {
-                            spec.suggested_filename = suggested_opt.clone();
-                            if let Some(cap) = &capture_ok {
-                                spec.referer = cap.referer.clone();
-                                spec.user_agent = cap.user_agent.clone();
-                                spec.cookies = cap.cookies.clone();
-                            }
-                        }
-                        spec
-                    })
-                    .collect();
+                let specs = build_requests_from_dialog(urls, suggested_opt, capture_ok.as_ref());
+                let outcome = shell_ok.update(cx, |s, cx| {
+                    s.enqueue_requests(specs, dir, paused_ok.get(), cx)
+                });
+                if let Some(err) = outcome.error {
+                    let remaining_text = outcome.remaining.join(" ");
+                    url_in.update(cx, |input, cx| {
+                        input.set_value(remaining_text, window, cx);
+                    });
+                    *err_ok.borrow_mut() = Some(format!(
+                        "Added {}, {} not added: {err}",
+                        outcome.added,
+                        outcome.remaining.len()
+                    ));
+                    return false;
+                }
 
                 *err_ok.borrow_mut() = None;
-                shell_ok.update(cx, |s, cx| {
-                    s.enqueue_requests(specs, dir, paused_ok.get(), cx);
-                });
                 true
             })
     });
@@ -636,23 +663,39 @@ pub fn open_settings_dialog(
                                                     chromium_btn_in.read(cx).value().to_string();
                                                 let id_opt = (!raw_id.trim().is_empty())
                                                     .then_some(raw_id.as_str());
-                                                let msg = match sibling_host_binary()
-                                                    .and_then(|bin| install_manifests(&bin, id_opt))
-                                                {
-                                                    Ok(report) if report.skipped_chromium_missing_id => (
+                                                let msg = match sibling_host_binary() {
+                                                    Ok(bin) if !bin.is_file() => (
                                                         format!(
-                                                            "Installed Firefox manifest ({}). Enter a Chromium extension ID to also register Chrome/Brave/Edge.",
-                                                            report.installed.len()
+                                                            "Host binary not found at {}",
+                                                            bin.display()
                                                         ),
-                                                        false,
+                                                        true,
                                                     ),
-                                                    Ok(report) => (
-                                                        format!(
-                                                            "Installed {} browser manifest(s) for Firefox & Chromium.",
-                                                            report.installed.len()
+                                                    Ok(bin) => match install_manifests(&bin, id_opt)
+                                                    {
+                                                        Ok(report)
+                                                            if report
+                                                                .skipped_chromium_missing_id =>
+                                                        {
+                                                            (
+                                                                format!(
+                                                                    "Installed Firefox manifest ({}). Enter a Chromium extension ID to also register Chrome/Brave/Edge.",
+                                                                    report.installed.len()
+                                                                ),
+                                                                false,
+                                                            )
+                                                        }
+                                                        Ok(report) => (
+                                                            format!(
+                                                                "Installed {} browser manifest(s) for Firefox & Chromium.",
+                                                                report.installed.len()
+                                                            ),
+                                                            false,
                                                         ),
-                                                        false,
-                                                    ),
+                                                        Err(err) => {
+                                                            (format!("Install failed: {err}"), true)
+                                                        }
+                                                    },
                                                     Err(err) => {
                                                         (format!("Install failed: {err}"), true)
                                                     }
@@ -894,8 +937,9 @@ pub fn open_edit_package_dialog(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_urls, resolve_folder_input};
+    use super::{build_requests_from_dialog, parse_urls, resolve_folder_input};
     use ndownloader_core::store::home_dir;
+    use ndownloader_ipc::BrowserCapture;
     use std::path::PathBuf;
 
     #[test]
@@ -925,5 +969,39 @@ mod tests {
         assert!(resolve_folder_input("relative/dir").is_err());
         assert!(resolve_folder_input("~other/Videos").is_err());
         assert!(resolve_folder_input("   ").is_err());
+    }
+
+    #[test]
+    fn browser_capture_cookies_follow_origin_when_url_is_edited() {
+        let cap = BrowserCapture {
+            url: "https://files.example:443/downloads/a.zip".into(),
+            suggested_filename: Some("a.zip".into()),
+            referer: Some("https://files.example/".into()),
+            user_agent: Some("TestBrowser/1".into()),
+            cookies: Some("session=secret".into()),
+            mime_type: None,
+            browser: Some("firefox".into()),
+        };
+
+        // Path change on the same origin keeps cookies.
+        let same = build_requests_from_dialog(
+            vec!["https://files.example/other/b.zip".into()],
+            None,
+            Some(&cap),
+        );
+        assert_eq!(same[0].cookies.as_deref(), Some("session=secret"));
+
+        // Scheme, host, or port changes drop cookies.
+        for different in [
+            "http://files.example/downloads/a.zip",
+            "https://evil.example/downloads/a.zip",
+            "https://files.example:8443/downloads/a.zip",
+        ] {
+            let specs = build_requests_from_dialog(vec![different.into()], None, Some(&cap));
+            assert_eq!(
+                specs[0].cookies, None,
+                "cookies leaked to edited URL {different}"
+            );
+        }
     }
 }

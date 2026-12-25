@@ -7,7 +7,7 @@ use crate::dialogs::{
 use crate::format::{
     RateTracker, display_name, human_bytes, human_eta, human_rate, progress_fraction,
 };
-use crate::grabber_view::{render_grabber_action_bar, render_grabber_body};
+use crate::grabber_view::{matches_grab_filter, render_grabber_action_bar, render_grabber_body};
 use crate::inspector::render_inspector;
 use crate::ipc_server::IpcInbox;
 use crate::tray::{TrayAction, TrayHandle};
@@ -75,6 +75,12 @@ impl NavSection {
             Self::Category(cat) => cat.label(),
         }
     }
+}
+
+pub struct EnqueueOutcome {
+    pub added: usize,
+    pub remaining: Vec<String>,
+    pub error: Option<String>,
 }
 
 pub struct AppShell {
@@ -288,12 +294,14 @@ impl AppShell {
                 }
                 TrayAction::PauseAll => self.pause_all(cx),
                 TrayAction::ResumeAll => self.resume_all(cx),
-                TrayAction::Quit => {
-                    self.force_quit.store(true, Ordering::Relaxed);
-                    cx.quit();
-                }
+                TrayAction::Quit => self.quit_app(cx),
             }
         }
+    }
+
+    pub fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.force_quit.store(true, Ordering::Relaxed);
+        cx.quit();
     }
 
     pub fn refresh_snapshot(&mut self, now: Instant) {
@@ -425,11 +433,19 @@ impl AppShell {
         self.grab_packages.iter().map(|p| p.items.len()).sum()
     }
 
-    pub fn grabber_selected_count(&self) -> usize {
+    pub fn grabber_visible_selected_count(&self) -> usize {
         self.grab_packages
             .iter()
-            .map(GrabPackage::selected_count)
-            .sum()
+            .flat_map(|p| p.items.iter())
+            .filter(|item| {
+                item.selected
+                    && !matches!(
+                        item.status,
+                        ndownloader_core::grabber::GrabStatus::Offline { .. }
+                    )
+                    && matches_grab_filter(item, &self.search_query, self.grab_category_filter)
+            })
+            .count()
     }
 
     pub fn set_grab_category_filter(&mut self, cat: Option<Category>, cx: &mut Context<Self>) {
@@ -547,8 +563,12 @@ impl AppShell {
     }
 
     pub fn start_grabbed_downloads(&mut self, start_paused: bool, cx: &mut Context<Self>) {
-        match self.grabber.start_selected(start_paused) {
-            Ok(0) => self.set_status("No online selected links to start", false, cx),
+        let query = self.search_query.clone();
+        let cat_filter = self.grab_category_filter;
+        match self.grabber.start_selected_where(start_paused, |item| {
+            matches_grab_filter(item, &query, cat_filter)
+        }) {
+            Ok(0) => self.set_status("No matching selected links to start", false, cx),
             Ok(n) => {
                 self.section = NavSection::AllDownloads;
                 self.refresh_snapshot(Instant::now());
@@ -621,11 +641,15 @@ impl AppShell {
         dir: PathBuf,
         start_paused: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> EnqueueOutcome {
         let mut added = 0usize;
         let mut first_id: Option<DownloadId> = None;
+        let mut remaining = Vec::new();
+        let mut error = None;
 
-        for req in requests {
+        let mut iter = requests.into_iter();
+        while let Some(req) = iter.next() {
+            let url_copy = req.url.clone();
             let mut opts = AddOptions::new(req, dir.clone());
             opts.start_paused = start_paused;
             match self.manager.add(opts) {
@@ -636,7 +660,9 @@ impl AppShell {
                     added += 1;
                 }
                 Err(err) => {
-                    self.set_status(format!("Failed to add download: {err}"), true, cx);
+                    remaining.push(url_copy);
+                    remaining.extend(iter.map(|r| r.url));
+                    error = Some(err.to_string());
                     break;
                 }
             }
@@ -647,10 +673,23 @@ impl AppShell {
             self.section = NavSection::AllDownloads;
         }
         self.refresh_snapshot(Instant::now());
-        if added == 1 {
+
+        if let Some(err) = &error {
+            self.set_status(
+                format!("Added {added}, {} failed: {err}", remaining.len()),
+                true,
+                cx,
+            );
+        } else if added == 1 {
             self.set_status("Added 1 download", false, cx);
         } else if added > 1 {
             self.set_status(format!("Added {added} downloads"), false, cx);
+        }
+
+        EnqueueOutcome {
+            added,
+            remaining,
+            error,
         }
     }
 
@@ -927,6 +966,15 @@ impl AppShell {
                             .label(if is_dark { "Light" } else { "Dark" })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_theme(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("quit-btn")
+                            .ghost()
+                            .small()
+                            .label("Quit")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quit_app(cx);
                             })),
                     ),
             )
@@ -1738,6 +1786,152 @@ mod tests {
             );
             assert_eq!(req.user_agent.as_deref(), Some("Firefox/135.0"));
             assert_eq!(req.cookies.as_deref(), Some("session=tok123"));
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn add_url_dialog_keeps_unadded_urls_on_partial_db_failure_without_duplicates(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("add-partial-fail.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let manager = Manager::new(ManagerOptions::with_store(store.clone())).unwrap();
+        let grabber = LinkGrabber::new(manager.clone());
+        let mgr_check = manager.clone();
+
+        let mut settings = AppSettings::default();
+        settings.default_dir = dir.path().to_path_buf();
+
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager, grabber, None, store, settings, None, None, window, cx,
+                )
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let _shell = shell.expect("AppShell mounted");
+
+        // Inject a SQLite trigger that rejects the 2nd insert into `downloads`.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second_add
+             BEFORE INSERT ON downloads
+             WHEN (SELECT COUNT(*) FROM downloads) >= 1
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected add failure');
+             END;",
+        )
+        .unwrap();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("add-url", cx);
+            window.input(
+                "https://a.example/one.zip https://a.example/two.zip https://a.example/three.zip",
+                cx,
+            );
+            window.click("add-start-paused", cx);
+            window.click("add-confirm", cx);
+
+            // First link was added; dialog stayed open with only the two remaining links.
+            let first_pass = mgr_check.snapshot();
+            assert_eq!(first_pass.len(), 1);
+            assert_eq!(first_pass[0].request.url, "https://a.example/one.zip");
+
+            // Drop trigger and click Download again -> adds remaining 2 with no duplicates.
+            conn.execute_batch("DROP TRIGGER fail_second_add;").unwrap();
+            window.click("add-confirm", cx);
+
+            let urls: Vec<String> = mgr_check
+                .snapshot()
+                .into_iter()
+                .map(|r| r.request.url)
+                .collect();
+            assert_eq!(
+                urls,
+                vec![
+                    "https://a.example/one.zip",
+                    "https://a.example/two.zip",
+                    "https://a.example/three.zip",
+                ]
+            );
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn linkgrabber_filter_starts_only_matching_selected_items_and_keeps_hidden_selected(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let mgr_check = manager.clone();
+
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |s, cx| {
+                s.grab_urls(
+                    vec![
+                        "https://cdn.example/pack/movie.mkv".into(),
+                        "https://cdn.example/pack/archive.zip".into(),
+                    ],
+                    true,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+
+            // Collapse the package to verify collapsed packages still count as visible.
+            let pkg_id = shell.read(cx).grab_packages()[0].id;
+            shell.update(cx, |s, cx| s.toggle_grab_package_collapsed(pkg_id, cx));
+
+            // Filter to Video: only movie.mkv matches; archive.zip is hidden.
+            window.click("grab-filter-video", cx);
+            assert_eq!(shell.read(cx).grabber_visible_selected_count(), 1);
+
+            // Click Add Paused -> starts ONLY movie.mkv, leaves archive.zip in LinkGrabber & selected.
+            window.click("grab-start-paused", cx);
+            let snaps = mgr_check.snapshot();
+            assert_eq!(snaps.len(), 1);
+            assert_eq!(snaps[0].request.url, "https://cdn.example/pack/movie.mkv");
+
+            let remaining = shell.read(cx).grab_packages();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].items.len(), 1);
+            assert_eq!(
+                remaining[0].items[0].request.url,
+                "https://cdn.example/pack/archive.zip"
+            );
+            assert!(
+                remaining[0].items[0].selected,
+                "hidden item should remain selected in LinkGrabber"
+            );
         })
         .expect("window update succeeded");
     }

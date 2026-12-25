@@ -24,8 +24,10 @@ pub struct TrayHandle {
 impl TrayHandle {
     /// Tries to create a system tray icon (`ksni` D-Bus on Linux, Win32 on Windows).
     ///
-    /// Returns `None` gracefully on headless systems or window managers without
-    /// a tray host so the app still launches normally.
+    /// Returns `None` if building the icon fails (for example, no D-Bus session).
+    /// Note that on Linux (`ksni`), `build()` can still succeed even when the
+    /// desktop environment has no visible tray host, so the UI also keeps an
+    /// always-visible Quit button.
     pub fn try_spawn() -> Option<Self> {
         let icon = build_rgba_icon()?;
         let menu = Menu::new();

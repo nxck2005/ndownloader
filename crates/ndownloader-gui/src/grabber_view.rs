@@ -20,7 +20,7 @@ use ndownloader_core::grabber::{GrabItem, GrabPackage, GrabStatus};
 pub fn render_grabber_action_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let theme = cx.theme();
     let watch_on = shell.settings().clipboard_monitor;
-    let selected_n = shell.grabber_selected_count();
+    let selected_n = shell.grabber_visible_selected_count();
     let total_n = shell.grabber_total_count();
     let active_cat = shell.grab_category_filter();
 
@@ -217,7 +217,11 @@ pub fn render_grabber_body(shell: &AppShell, cx: &mut Context<AppShell>) -> impl
     list.into_any_element()
 }
 
-fn matches_grab_filter(item: &GrabItem, query: &str, cat_filter: Option<Category>) -> bool {
+pub(crate) fn matches_grab_filter(
+    item: &GrabItem,
+    query: &str,
+    cat_filter: Option<Category>,
+) -> bool {
     if let Some(cat) = cat_filter
         && item.category != cat
     {

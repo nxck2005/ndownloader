@@ -413,12 +413,26 @@ impl LinkGrabber {
     /// fails partway, remaining items stay in LinkGrabber with their package
     /// name and folder intact.
     pub fn start_selected(&self, start_paused: bool) -> Result<usize, CoreError> {
+        self.start_selected_where(start_paused, |_| true)
+    }
+
+    /// Like [`Self::start_selected`], but starts only selected non-offline
+    /// items for which `predicate` returns `true`, leaving non-matching items
+    /// untouched in LinkGrabber with their selection preserved.
+    pub fn start_selected_where(
+        &self,
+        start_paused: bool,
+        mut predicate: impl FnMut(&GrabItem) -> bool,
+    ) -> Result<usize, CoreError> {
         let candidates: Vec<(PackageId, GrabItemId, PathBuf, RequestSpec, Category)> = {
             let st = self.inner.state.lock().expect("grabber mutex poisoned");
             let mut picked = Vec::new();
             for pkg in &st.packages {
                 for item in &pkg.items {
-                    if item.selected && !matches!(item.status, GrabStatus::Offline { .. }) {
+                    if item.selected
+                        && !matches!(item.status, GrabStatus::Offline { .. })
+                        && predicate(item)
+                    {
                         picked.push((
                             pkg.id,
                             item.id,

@@ -15,4 +15,5 @@ tray-icon.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+rusqlite.workspace = true
 tempfile = "3"

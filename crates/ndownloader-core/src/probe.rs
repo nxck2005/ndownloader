@@ -115,7 +115,7 @@ async fn send_probe(
 }
 
 /// Returns `true` only when `a` and `b` share scheme, host, and effective port.
-pub(crate) fn same_origin(a: &str, b: &str) -> bool {
+pub fn same_origin(a: &str, b: &str) -> bool {
     let (Ok(ua), Ok(ub)) = (Url::parse(a), Url::parse(b)) else {
         return false;
     };

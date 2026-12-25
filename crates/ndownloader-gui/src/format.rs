@@ -85,15 +85,16 @@ fn human_duration_secs(total_secs: u64) -> String {
 }
 
 pub fn display_name(row: &DownloadSnapshot) -> String {
+    if let Some(path) = &row.output_path
+        && let Some(name) = path.file_name().and_then(|s| s.to_str())
+        && !name.is_empty()
+    {
+        return name.to_string();
+    }
     if let Some(target) = &row.target
         && !target.filename.is_empty()
     {
         return target.filename.clone();
-    }
-    if let Some(path) = &row.output_path
-        && let Some(name) = path.file_name().and_then(|s| s.to_str())
-    {
-        return name.to_string();
     }
     if let Some(suggested) = &row.request.suggested_filename
         && !suggested.is_empty()
@@ -216,5 +217,42 @@ mod tests {
         let reset_at = t0 + Duration::from_millis(500);
         assert_eq!(r.sample(0, reset_at), 0.0);
         assert!(r.sample(50_000, reset_at + Duration::from_millis(100)) > 0.0);
+    }
+
+    #[test]
+    fn display_name_prefers_output_path_before_target_suggested_and_url() {
+        use ndownloader_core::{
+            Category, DownloadProgress, DownloadState, DownloadTarget, RequestSpec,
+        };
+        use std::path::PathBuf;
+
+        let mut snap = DownloadSnapshot {
+            id: DownloadId(1),
+            package_id: None,
+            category: Category::Archives,
+            request: RequestSpec::new("https://example.com/setup.zip"),
+            target: Some(DownloadTarget {
+                resolved_url: "https://example.com/setup.zip".into(),
+                filename: "setup.zip".into(),
+                size: Some(100),
+                resumable: true,
+                validator: None,
+            }),
+            output_path: Some(PathBuf::from("/tmp/setup (1).zip")),
+            state: DownloadState::Done,
+            progress: DownloadProgress::default(),
+            speed_limit_bps: 0,
+        };
+        snap.request.suggested_filename = Some("suggested.zip".into());
+        assert_eq!(display_name(&snap), "setup (1).zip");
+
+        snap.output_path = None;
+        assert_eq!(display_name(&snap), "setup.zip");
+
+        snap.target = None;
+        assert_eq!(display_name(&snap), "suggested.zip");
+
+        snap.request.suggested_filename = None;
+        assert_eq!(display_name(&snap), "https://example.com/setup.zip");
     }
 }

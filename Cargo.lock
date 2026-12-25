@@ -4720,6 +4720,7 @@ dependencies = [
  "gpui-kit",
  "ndownloader-core",
  "ndownloader-ipc",
+ "rusqlite",
  "tempfile",
  "tokio",
  "tokio-util",

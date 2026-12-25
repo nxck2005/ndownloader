@@ -4,10 +4,10 @@ A modern, cross-platform (Linux + Windows) desktop download manager written in
 Rust and [GPUI](https://gpui-kit.com) (`gpui-kit`), combining IDM's fast,
 uncluttered UX with JDownloader-style LinkGrabber and browser integration.
 
-> **Status:** **M1 complete** (`ndownloader-core` engine, SQLite persistence,
-> `.ndpart` atomic resume, speed caps, and queue manager). Next up: **M2**
-> (IDM-style GPUI desktop UI). See [PLAN.md](PLAN.md) for the Open Beta roadmap
-> and [AGENTS.md](AGENTS.md) for architecture rules and engine invariants.
+> **Status:** **M2 complete** (parallel engine, SQLite state, and IDM-style GPUI
+> desktop app with dialogs, segment inspector, settings, and system tray). Next
+> up: **M3** (LinkGrabber). See [PLAN.md](PLAN.md) for the Open Beta roadmap and
+> [AGENTS.md](AGENTS.md) for architecture rules and engine invariants.
 >
 > Looking for the previous Go CLI/TUI release? It is archived on the
 > [`legacy-go`](../../tree/legacy-go) branch and [`v0.2-go`](../../releases/tag/v0.2-go)

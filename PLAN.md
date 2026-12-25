@@ -57,7 +57,7 @@ LinkGrabber and browser integration.
   resume, `.ndpart` rename, speed limits, categories, `Remove`, and HTTP/1.1
   ALPN against TLS HTTP/2.
 
-### M2 — IDM-Style GPUI Desktop App *(next)*
+### M2 — IDM-Style GPUI Desktop App *(done — see `plans/M2_GUI.md`)*
 - Category sidebar, virtualized download table, toolbar + speed-limit control,
   Add-URL modal, and collapsible segment/worker inspector.
 - Pause/resume/cancel/retry/remove actions, search/filter, dark/light theme,
@@ -65,7 +65,7 @@ LinkGrabber and browser integration.
 - **Verify:** headless `gpui-kit` UI tests plus live desktop check on Linux and
   Windows.
 
-### M3 — LinkGrabber
+### M3 — LinkGrabber *(next)*
 - Opt-in clipboard monitor without stealing focus.
 - Batch URL probing (size, filename, availability, duplicate detection).
 - Package grouping with bulk edit and one-click move to Downloads.

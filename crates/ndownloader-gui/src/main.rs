@@ -6,6 +6,7 @@ mod app;
 mod dialogs;
 mod format;
 mod inspector;
+mod tray;
 
 use app::AppShell;
 use gpui_kit::component::Theme;
@@ -17,12 +18,27 @@ use ndownloader_core::manager::{Manager, ManagerOptions};
 use ndownloader_core::store::{Store, default_data_dir};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use tray::{SingleInstanceLock, TrayHandle};
 
 fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
     Bounds::centered(None, size(px(1160.), px(720.)), cx)
 }
 
 fn main() {
+    let data_dir = default_data_dir();
+    let lock_path = data_dir.join("ndownloader.lock");
+    let _instance_lock = match SingleInstanceLock::try_acquire(&lock_path) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!("ndownloader is already running.");
+            return;
+        }
+        Err(err) => {
+            eprintln!("ndownloader: failed to acquire instance lock: {err}");
+            return;
+        }
+    };
+
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -30,7 +46,7 @@ fn main() {
             .expect("failed to start Tokio runtime"),
     );
 
-    let db_path = default_data_dir().join("ndownloader.sqlite");
+    let db_path = data_dir.join("ndownloader.sqlite");
     let store = Store::open(&db_path).expect("failed to open SQLite store");
     let settings = store.load_settings().unwrap_or_default();
 
@@ -58,9 +74,11 @@ fn main() {
         manager.start(queue_cancel.clone());
     }
 
+    let tray = TrayHandle::try_spawn().map(Arc::new);
     let manager_gui = manager.clone();
     let store_gui = store.clone();
     let settings_gui = settings.clone();
+    let tray_gui = tray.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -72,6 +90,7 @@ fn main() {
             let manager_win = manager_gui.clone();
             let store_win = store_gui.clone();
             let settings_win = settings_gui.clone();
+            let tray_win = tray_gui.clone();
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -79,13 +98,16 @@ fn main() {
                 },
                 cx,
                 move |window, cx| {
-                    cx.new(|cx| AppShell::new(manager_win, store_win, settings_win, window, cx))
+                    cx.new(|cx| {
+                        AppShell::new(manager_win, store_win, settings_win, tray_win, window, cx)
+                    })
                 },
             )
             .detach_and_log_err(cx);
         });
 
-    // Clean shutdown: cancel active transfers and wait for `.ndpart` / SQLite flush.
+    // Clean shutdown: drop tray icon, cancel active transfers, and wait for SQLite/`.ndpart` flush.
+    drop(tray);
     queue_cancel.cancel();
     let _ = runtime.block_on(manager.wait());
 }

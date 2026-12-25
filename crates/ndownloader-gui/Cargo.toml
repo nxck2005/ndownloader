@@ -10,6 +10,8 @@ gpui-kit.workspace = true
 ndownloader-core.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tray-icon.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile = "3"

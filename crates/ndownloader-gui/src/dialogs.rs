@@ -15,6 +15,7 @@ use gpui_kit::{
     AppContext as _, Entity, Focusable as _, ParentElement as _, Styled as _, Window, div, px,
 };
 use ndownloader_core::DownloadSnapshot;
+use ndownloader_core::store::AppSettings;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -336,6 +337,197 @@ pub fn open_remove_dialog(
             )
             .on_ok(move |_, _, cx| {
                 shell_ok.update(cx, |s, cx| s.remove_download(id, del_ok.get(), cx));
+                true
+            })
+    });
+}
+
+/// Opens the Settings modal to configure defaults, network protocol, and tray behavior.
+pub fn open_settings_dialog(
+    shell: Entity<AppShell>,
+    current: AppSettings,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    let dir_input = cx.new(|cx| {
+        InputState::new(window, cx).default_value(current.default_dir.to_string_lossy().to_string())
+    });
+    let max_active_input =
+        cx.new(|cx| InputState::new(window, cx).default_value(current.max_active.to_string()));
+    let threads_input = cx.new(|cx| {
+        InputState::new(window, cx).default_value(current.threads_per_download.to_string())
+    });
+    let speed_kib_input = cx.new(|cx| {
+        let v = if current.global_speed_limit_bps > 0 {
+            (current.global_speed_limit_bps / 1024).to_string()
+        } else {
+            String::new()
+        };
+        InputState::new(window, cx)
+            .default_value(v)
+            .placeholder("0 or empty = unlimited")
+    });
+
+    let force_http1 = Rc::new(Cell::new(current.force_http1));
+    let minimize_to_tray = Rc::new(Cell::new(current.minimize_to_tray));
+    let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let theme = cx.theme();
+        let muted_fg = theme.muted_foreground;
+        let danger = theme.danger;
+
+        let dir_ok = dir_input.clone();
+        let active_ok = max_active_input.clone();
+        let threads_ok = threads_input.clone();
+        let speed_ok = speed_kib_input.clone();
+        let h1_cb = force_http1.clone();
+        let h1_ok = force_http1.clone();
+        let tray_cb = minimize_to_tray.clone();
+        let tray_ok = minimize_to_tray.clone();
+        let err_ok = error_msg.clone();
+        let shell_ok = shell.clone();
+        let current_err = error_msg.borrow().clone();
+
+        dialog
+            .title("Settings")
+            .w(px(500.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child("Default download folder"),
+                            )
+                            .child(Input::new(&dir_input).id("settings-dir-input")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child("Max active downloads (1–32)"),
+                                    )
+                                    .child(Input::new(&max_active_input).id("settings-max-active")),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child("Workers per download (1–32)"),
+                                    )
+                                    .child(Input::new(&threads_input).id("settings-threads")),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child("Global speed limit (KiB/s)"),
+                            )
+                            .child(Input::new(&speed_kib_input).id("settings-speed-kib")),
+                    )
+                    .child(
+                        Checkbox::new("settings-force-http1")
+                            .label("Force HTTP/1.1 (separate TCP connections per worker)")
+                            .checked(h1_cb.get())
+                            .on_click(move |checked, _, _| {
+                                h1_cb.set(*checked);
+                            }),
+                    )
+                    .child(
+                        Checkbox::new("settings-minimize-tray")
+                            .label("Minimize to system tray when closing the window")
+                            .checked(tray_cb.get())
+                            .on_click(move |checked, _, _| {
+                                tray_cb.set(*checked);
+                            }),
+                    )
+                    .child(
+                        div().text_xs().text_color(muted_fg).child(
+                            "Changes to concurrency and HTTP/1.1 take effect on next restart.",
+                        ),
+                    )
+                    .children(
+                        current_err
+                            .map(|e| div().text_xs().text_color(danger).child(format!("! {e}"))),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        DialogClose::new()
+                            .child(Button::new("settings-cancel").ghost().label("Cancel")),
+                    )
+                    .child(
+                        DialogAction::new()
+                            .child(Button::new("settings-save").primary().label("Save")),
+                    ),
+            )
+            .on_ok(move |_, _, cx| {
+                let dir_val = dir_ok.read(cx).value().trim().to_string();
+                if dir_val.is_empty() {
+                    *err_ok.borrow_mut() = Some("Default download folder cannot be empty.".into());
+                    return false;
+                }
+                let Ok(max_active) = active_ok.read(cx).value().trim().parse::<usize>() else {
+                    *err_ok.borrow_mut() = Some("Max active downloads must be 1–32.".into());
+                    return false;
+                };
+                if !(1..=32).contains(&max_active) {
+                    *err_ok.borrow_mut() = Some("Max active downloads must be 1–32.".into());
+                    return false;
+                }
+                let Ok(threads) = threads_ok.read(cx).value().trim().parse::<usize>() else {
+                    *err_ok.borrow_mut() = Some("Workers per download must be 1–32.".into());
+                    return false;
+                };
+                if !(1..=32).contains(&threads) {
+                    *err_ok.borrow_mut() = Some("Workers per download must be 1–32.".into());
+                    return false;
+                }
+                let raw_speed = speed_ok.read(cx).value().trim().to_string();
+                let speed_bps = if raw_speed.is_empty() {
+                    0
+                } else {
+                    match raw_speed.parse::<u64>() {
+                        Ok(kib) => kib.saturating_mul(1024),
+                        Err(_) => {
+                            *err_ok.borrow_mut() =
+                                Some("Speed limit must be a whole number in KiB/s.".into());
+                            return false;
+                        }
+                    }
+                };
+
+                *err_ok.borrow_mut() = None;
+                let updated = AppSettings {
+                    default_dir: PathBuf::from(dir_val),
+                    max_active,
+                    threads_per_download: threads,
+                    global_speed_limit_bps: speed_bps,
+                    force_http1: h1_ok.get(),
+                    minimize_to_tray: tray_ok.get(),
+                };
+                shell_ok.update(cx, |s, cx| s.save_settings(updated, cx));
                 true
             })
     });

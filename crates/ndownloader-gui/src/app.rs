@@ -1,10 +1,13 @@
 //! Main `AppShell` view wired directly to `ndownloader_core::manager::Manager`.
 
-use crate::dialogs::{open_add_url_dialog, open_remove_dialog, open_speed_limit_dialog};
+use crate::dialogs::{
+    open_add_url_dialog, open_remove_dialog, open_settings_dialog, open_speed_limit_dialog,
+};
 use crate::format::{
     RateTracker, display_name, human_bytes, human_eta, human_rate, progress_fraction,
 };
 use crate::inspector::render_inspector;
+use crate::tray::{TrayAction, TrayHandle};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode,
@@ -15,14 +18,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window, div, px, uniform_list,
+    AnyWindowHandle, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, Window, div, px, uniform_list,
 };
 use ndownloader_core::manager::{AddOptions, Manager};
 use ndownloader_core::store::{AppSettings, Store};
 use ndownloader_core::{Category, DownloadId, DownloadSnapshot, DownloadState, RequestSpec};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -68,6 +73,10 @@ pub struct AppShell {
     manager: Manager,
     store: Store,
     settings: AppSettings,
+    tray: Option<Arc<TrayHandle>>,
+    minimize_to_tray: Arc<AtomicBool>,
+    force_quit: Arc<AtomicBool>,
+    window_handle: AnyWindowHandle,
     section: NavSection,
     search_input: Entity<InputState>,
     search_query: String,
@@ -85,9 +94,27 @@ impl AppShell {
         manager: Manager,
         store: Store,
         settings: AppSettings,
+        tray: Option<Arc<TrayHandle>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let minimize_to_tray = Arc::new(AtomicBool::new(settings.minimize_to_tray));
+        let force_quit = Arc::new(AtomicBool::new(false));
+        let tray_active = tray.is_some();
+
+        // Intercept window close when minimize-to-tray is active so downloads
+        // keep running in the background until the user chooses Quit.
+        let min_flag = Arc::clone(&minimize_to_tray);
+        let quit_flag = Arc::clone(&force_quit);
+        window.on_window_should_close(cx, move |window, _cx| {
+            if tray_active && min_flag.load(Ordering::Relaxed) && !quit_flag.load(Ordering::Relaxed)
+            {
+                window.minimize_window();
+                return false;
+            }
+            true
+        });
+
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter downloads..."));
         let search_sub = cx.subscribe(&search_input, |this, input, event, cx| {
@@ -102,6 +129,10 @@ impl AppShell {
             manager,
             store,
             settings,
+            tray,
+            minimize_to_tray,
+            force_quit,
+            window_handle: window.window_handle(),
             section: NavSection::AllDownloads,
             search_input,
             search_query: String::new(),
@@ -124,6 +155,7 @@ impl AppShell {
                 cx.background_executor().timer(POLL_INTERVAL).await;
                 let keep_going = this
                     .update(cx, |shell, cx| {
+                        shell.poll_tray_actions(cx);
                         shell.refresh_snapshot(Instant::now());
                         cx.notify();
                     })
@@ -134,6 +166,29 @@ impl AppShell {
             }
         })
         .detach();
+    }
+
+    fn poll_tray_actions(&mut self, cx: &mut Context<Self>) {
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        for action in tray.drain_actions() {
+            match action {
+                TrayAction::Show => {
+                    cx.activate(true);
+                    let handle = self.window_handle;
+                    let _ = cx.update_window(handle, |_, window, _| {
+                        window.activate_window();
+                    });
+                }
+                TrayAction::PauseAll => self.pause_all(cx),
+                TrayAction::ResumeAll => self.resume_all(cx),
+                TrayAction::Quit => {
+                    self.force_quit.store(true, Ordering::Relaxed);
+                    cx.quit();
+                }
+            }
+        }
     }
 
     pub fn refresh_snapshot(&mut self, now: Instant) {
@@ -250,6 +305,32 @@ impl AppShell {
 
     pub fn global_speed_limit_bps(&self) -> u64 {
         self.manager.global_speed_limit_bps()
+    }
+
+    pub fn save_settings(&mut self, next: AppSettings, cx: &mut Context<Self>) {
+        let needs_restart = next.max_active != self.settings.max_active
+            || next.threads_per_download != self.settings.threads_per_download
+            || next.force_http1 != self.settings.force_http1;
+
+        self.manager
+            .set_global_speed_limit_bps(next.global_speed_limit_bps);
+        self.minimize_to_tray
+            .store(next.minimize_to_tray, Ordering::Relaxed);
+        self.settings = next;
+
+        if let Err(err) = self.store.save_settings(&self.settings) {
+            self.set_status(format!("Failed to save settings: {err}"), true, cx);
+            return;
+        }
+        if needs_restart {
+            self.set_status(
+                "Settings saved (restart app to apply concurrency/HTTP changes)",
+                false,
+                cx,
+            );
+        } else {
+            self.set_status("Settings saved", false, cx);
+        }
     }
 
     pub fn set_global_speed_limit(&mut self, bps: u64, cx: &mut Context<Self>) {
@@ -564,6 +645,17 @@ impl AppShell {
                                     this.settings.default_dir.to_string_lossy().to_string();
                                 let shell = cx.entity();
                                 open_add_url_dialog(shell, default_dir, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("settings-btn")
+                            .ghost()
+                            .small()
+                            .label("Settings")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let current = this.settings.clone();
+                                let shell = cx.entity();
+                                open_settings_dialog(shell, current, window, cx);
                             })),
                     )
                     .child(
@@ -1078,8 +1170,8 @@ mod tests {
 
         let mut shell: Option<Entity<AppShell>> = None;
         let window = cx.open_window(size(px(1100.), px(680.)), |window, cx| {
-            let view =
-                cx.new(|cx| AppShell::new(manager, store, AppSettings::default(), window, cx));
+            let view = cx
+                .new(|cx| AppShell::new(manager, store, AppSettings::default(), None, window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -1123,8 +1215,8 @@ mod tests {
         let mgr_check = manager.clone();
         let mut shell: Option<Entity<AppShell>> = None;
         let window = cx.open_window(size(px(1100.), px(680.)), |window, cx| {
-            let view =
-                cx.new(|cx| AppShell::new(manager, store, AppSettings::default(), window, cx));
+            let view = cx
+                .new(|cx| AppShell::new(manager, store, AppSettings::default(), None, window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -1178,8 +1270,8 @@ mod tests {
 
         let mut shell: Option<Entity<AppShell>> = None;
         let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
-            let view =
-                cx.new(|cx| AppShell::new(manager, store, AppSettings::default(), window, cx));
+            let view = cx
+                .new(|cx| AppShell::new(manager, store, AppSettings::default(), None, window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -1215,6 +1307,16 @@ mod tests {
                 store_check.load_settings().unwrap().global_speed_limit_bps,
                 1024 * 1024
             );
+
+            // Open Settings dialog, toggle HTTP/1.1 & tray checkboxes, and save.
+            window.click("settings-btn", cx);
+            window.click("settings-force-http1", cx);
+            window.click("settings-minimize-tray", cx);
+            window.click("settings-save", cx);
+
+            let persisted = store_check.load_settings().unwrap();
+            assert!(!persisted.force_http1);
+            assert!(!persisted.minimize_to_tray);
         })
         .expect("window update succeeded");
     }

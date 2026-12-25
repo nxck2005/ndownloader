@@ -10,7 +10,7 @@ Consult `AGENTS.md` for all invariants and coding rules before editing.
 - [x] **Slice 1 — Core hooks for M2:** Expose chunk map (`chunk_count`, `completed_chunks`) in `DownloadProgress`, add `AppSettings` + SQLite `settings` table, and OS default paths (`default_data_dir`, `default_download_dir`).
 - [x] **Slice 2 — Live Queue & Dense Table (`ndownloader-gui`):** Wire real `Manager` + background Tokio runtime + 100ms polling, sidebar with live counts & category filters, search filter, toolbar actions (`Pause`/`Resume`/`Cancel`/`Retry`/`Remove`), EWMA speed smoothing, and virtualized download rows (`format.rs`, `app.rs`, `main.rs`) + headless GPUI tests.
 - [x] **Slice 3 — Add-URL Modal, Speed Cap & Segment Inspector:** Add-URL dialog (single/batch URLs, custom filename, folder, category, start vs paused), global speed-limit dialog, remove-with-files dialog (`dialogs.rs`), and collapsible bottom inspector (`inspector.rs`) showing the IDM-style chunk map, per-worker share bars, URLs, output path, and error details + headless GPUI tests.
-- [ ] **Slice 4 — Settings Modal, Tray & Single-Instance Lifecycle:** Settings dialog persisted to SQLite, cross-platform System Tray (`tray-icon` with `ksni` on Linux / Win32 on Windows, graceful fallback if unavailable), close-to-tray + clean shutdown drain, and single-instance lock via `File::try_lock` (`tray.rs`).
+- [x] **Slice 4 — Settings Modal, Tray & Single-Instance Lifecycle:** Settings dialog persisted to SQLite, cross-platform System Tray (`tray-icon` with `ksni` on Linux / Win32 on Windows, graceful fallback if unavailable), close-to-tray + clean shutdown drain, and single-instance lock via `File::try_lock` (`tray.rs`).
 
 ## Module Map (`crates/ndownloader-gui/src/`)
 

@@ -408,36 +408,38 @@ impl LinkGrabber {
             .clear();
     }
 
-    /// Moves all selected non-offline items into `Manager` and removes them from
-    /// LinkGrabber. Returns how many downloads were enqueued.
+    /// Moves all selected non-offline items into `Manager` and removes each
+    /// item from LinkGrabber only after it is successfully queued. If an insert
+    /// fails partway, remaining items stay in LinkGrabber with their package
+    /// name and folder intact.
     pub fn start_selected(&self, start_paused: bool) -> Result<usize, CoreError> {
-        let to_enqueue: Vec<(PackageId, PathBuf, GrabItem)> = {
-            let mut st = self.inner.state.lock().expect("grabber mutex poisoned");
+        let candidates: Vec<(PackageId, GrabItemId, PathBuf, RequestSpec, Category)> = {
+            let st = self.inner.state.lock().expect("grabber mutex poisoned");
             let mut picked = Vec::new();
-            for pkg in &mut st.packages {
-                let mut keep = Vec::with_capacity(pkg.items.len());
-                for item in pkg.items.drain(..) {
-                    let sendable =
-                        item.selected && !matches!(item.status, GrabStatus::Offline { .. });
-                    if sendable {
-                        picked.push((pkg.id, pkg.dir.clone(), item));
-                    } else {
-                        keep.push(item);
+            for pkg in &st.packages {
+                for item in &pkg.items {
+                    if item.selected && !matches!(item.status, GrabStatus::Offline { .. }) {
+                        picked.push((
+                            pkg.id,
+                            item.id,
+                            pkg.dir.clone(),
+                            item.request.clone(),
+                            item.category,
+                        ));
                     }
                 }
-                pkg.items = keep;
             }
-            st.packages.retain(|p| !p.items.is_empty());
             picked
         };
 
         let mut added = 0usize;
-        for (pkg_id, dir, item) in to_enqueue {
-            let mut opts = AddOptions::new(item.request, dir);
+        for (pkg_id, item_id, dir, request, category) in candidates {
+            let mut opts = AddOptions::new(request, dir);
             opts.package_id = Some(pkg_id);
-            opts.category = Some(item.category);
+            opts.category = Some(category);
             opts.start_paused = start_paused;
             self.inner.manager.add(opts)?;
+            self.remove_item(item_id);
             added += 1;
         }
         Ok(added)

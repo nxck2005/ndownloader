@@ -1,7 +1,7 @@
 //! Initial 1-byte ranged GET probe to learn size, filename, validator, and final URL.
 
 use crate::client::{Limiter, host_of};
-use crate::filename::resolve_filename;
+use crate::filename::{percent_decode, resolve_filename};
 use crate::{CoreError, DownloadTarget, RequestSpec};
 use reqwest::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, HeaderName,
@@ -47,7 +47,7 @@ pub async fn probe(
         });
     }
 
-    let resolved_url = res.url().as_str().to_string();
+    let resolved_url = strip_url_userinfo(res.url().as_str());
     let validator = validator_of(&res);
     // Decode raw header bytes lossily so servers sending raw UTF-8 in
     // Content-Disposition are not silently rejected by ASCII-only `to_str()`.
@@ -91,7 +91,11 @@ async fn send_probe(
     header_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Response, CoreError> {
-    let mut req = apply_request_headers(client.get(&spec.url), spec, &spec.url);
+    // Strip embedded URL userinfo before handing to reqwest so `apply_request_headers`
+    // is the single source of truth for Basic auth (percent-decoded, origin-scoped,
+    // and never overriding an explicit `Authorization` header).
+    let clean_url = strip_url_userinfo(&spec.url);
+    let mut req = apply_request_headers(client.get(&clean_url), spec, &clean_url);
     if ranged {
         req = req.header(RANGE, "bytes=0-0");
     }
@@ -130,18 +134,31 @@ fn is_sensitive_header(name: &HeaderName) -> bool {
         )
 }
 
+fn strip_url_userinfo(raw: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw) else {
+        return raw.to_string();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+    }
+    parsed.into()
+}
+
 /// Applies browser/user headers from `spec` while always enforcing
 /// `Accept-Encoding: identity` so byte ranges are never transparently decoded.
 ///
-/// Cookies, `Authorization`, and other sensitive custom headers are attached
-/// only when `target_url` has the same origin (scheme, host, and port) as
-/// `spec.url`, preventing credential leaks after cross-origin redirects.
+/// Cookies, `Authorization`, URL-embedded Basic logins, and other sensitive
+/// custom headers are attached only when `target_url` has the same origin
+/// (scheme, host, and port) as `spec.url`, preventing credential leaks after
+/// cross-origin redirects.
 pub(crate) fn apply_request_headers(
     mut req: RequestBuilder,
     spec: &RequestSpec,
     target_url: &str,
 ) -> RequestBuilder {
     let allow_credentials = same_origin(&spec.url, target_url);
+    let mut has_explicit_auth = false;
     for (k, v) in &spec.headers {
         let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
             continue;
@@ -149,12 +166,24 @@ pub(crate) fn apply_request_headers(
         if name == ACCEPT_ENCODING || name == RANGE || name == IF_RANGE {
             continue;
         }
+        if name == AUTHORIZATION {
+            has_explicit_auth = true;
+        }
         if !allow_credentials && is_sensitive_header(&name) {
             continue;
         }
         if let Ok(value) = HeaderValue::from_str(v) {
             req = req.header(name, value);
         }
+    }
+    if allow_credentials
+        && !has_explicit_auth
+        && let Ok(parsed) = Url::parse(&spec.url)
+        && (!parsed.username().is_empty() || parsed.password().is_some())
+    {
+        let user = percent_decode(parsed.username());
+        let pass = parsed.password().map(percent_decode);
+        req = req.basic_auth(user, pass);
     }
     if let Some(referer) = &spec.referer
         && let Ok(val) = HeaderValue::from_str(referer)

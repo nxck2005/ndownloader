@@ -328,7 +328,7 @@ impl Manager {
     ///
     /// Safe to call from any thread, including outside a Tokio runtime.
     pub fn remove(&self, id: DownloadId, delete_files: bool) -> Result<(), CoreError> {
-        let (was_running, was_done, cancel_token, part, final_path) = {
+        let (was_running, was_done, cancel_token, part, final_path, final_shared) = {
             let mut st = self.inner.state.lock().expect("queue mutex poisoned");
             let Some(item) = st.items.remove(&id) else {
                 return Err(CoreError::NoSuchDownload(id));
@@ -343,9 +343,27 @@ impl Manager {
                 flag.store(true, Ordering::SeqCst);
             }
             let cancel_token = item.run_cancel;
-            let part = item.download.part_path();
+            // Never delete a `.ndpart` file for a completed download (even for
+            // legacy rows loaded from older DBs that still stored `part_path`).
+            let part = if was_done {
+                None
+            } else {
+                item.download.part_path()
+            };
             let (_, final_path, _) = item.download.info();
-            (was_running, was_done, cancel_token, part, final_path)
+            let final_shared = final_path.as_ref().is_some_and(|fp| {
+                st.items
+                    .values()
+                    .any(|other| other.download.info().1.as_ref() == Some(fp))
+            });
+            (
+                was_running,
+                was_done,
+                cancel_token,
+                part,
+                final_path,
+                final_shared,
+            )
         };
 
         self.inner.store.delete_download(id)?;
@@ -355,7 +373,7 @@ impl Manager {
         }
 
         if delete_files && !was_running {
-            let completed_path = was_done.then_some(final_path).flatten();
+            let completed_path = (was_done && !final_shared).then_some(final_path).flatten();
             remove_files(part.as_deref(), completed_path.as_deref());
         }
 
@@ -630,9 +648,19 @@ impl ManagerInner {
 
                 if should_delete {
                     // Read paths after `download.run` has unwound and closed handles.
-                    // Delete `final_path` only if this download actually finished.
-                    let part = download.part_path();
-                    let final_path = completed.then(|| download.info().1).flatten();
+                    // Never delete `.ndpart` for a finished download, and never delete
+                    // `final_path` if another row now owns that path.
+                    let part = if completed {
+                        None
+                    } else {
+                        download.part_path()
+                    };
+                    let final_path = completed.then(|| download.info().1).flatten().filter(|fp| {
+                        let st = inner.state.lock().expect("queue mutex poisoned");
+                        !st.items
+                            .values()
+                            .any(|other| other.download.info().1.as_ref() == Some(fp))
+                    });
                     remove_files(part.as_deref(), final_path.as_deref());
                 }
 

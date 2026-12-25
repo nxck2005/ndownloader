@@ -825,3 +825,88 @@ async fn pause_during_probe_of_resumed_download_preserves_done_bytes() {
     assert_eq!(d.progress_snapshot().done, data.len() as u64);
     assert_eq!(fs::read(d.info().1.unwrap()).unwrap(), data);
 }
+
+#[tokio::test]
+async fn url_login_sent_on_same_origin_percent_decoded_and_not_leaked_cross_origin() {
+    let data = payload(256 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Same-origin ranged download with percent-encoded userinfo (`alice@me:p:ss`).
+    // Base64("alice@me:p:ss") == "YWxpY2VAbWU6cDpzcw=="
+    let mut ranged_knob = ServerKnob::ranged(data.clone());
+    ranged_knob.required_auth = Some("Basic YWxpY2VAbWU6cDpzcw==".into());
+    let srv_ranged = FakeServer::start_http(ranged_knob).await;
+    let auth_url = format!(
+        "http://alice%40me:p%3Ass@127.0.0.1:{}/protected.bin",
+        srv_ranged.addr.port()
+    );
+    let d_ranged = Download::new(test_config(1, auth_url, dir.path()));
+    d_ranged.run(CancellationToken::new()).await.unwrap();
+    let (target, final_path, _) = d_ranged.info();
+    let target = target.unwrap();
+    assert!(
+        !target.resolved_url.contains("alice") && !target.resolved_url.contains('@'),
+        "resolved_url leaked URL login: {}",
+        target.resolved_url
+    );
+    assert_eq!(fs::read(final_path.unwrap()).unwrap(), data);
+
+    // 2. Single-stream download with URL login (`bob:s3cr3t` -> `Ym9iOnMzY3IzdA==`).
+    let mut single_knob = ServerKnob::single_stream(data.clone());
+    single_knob.required_auth = Some("Basic Ym9iOnMzY3IzdA==".into());
+    let srv_single = FakeServer::start_http(single_knob).await;
+    let single_url = format!(
+        "http://bob:s3cr3t@127.0.0.1:{}/plain-auth.bin",
+        srv_single.addr.port()
+    );
+    let d_single = Download::new(test_config(2, single_url, dir.path()));
+    d_single.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(fs::read(d_single.info().1.unwrap()).unwrap(), data);
+
+    // 3. Explicit Authorization header wins over URL login (only that one header is sent).
+    let mut explicit_knob = ServerKnob::ranged(data.clone());
+    explicit_knob.required_auth = Some("Bearer explicit-token".into());
+    let srv_explicit = FakeServer::start_http(explicit_knob).await;
+    let mut spec_explicit = RequestSpec::new(format!(
+        "http://bob:ignored@127.0.0.1:{}/explicit.bin",
+        srv_explicit.addr.port()
+    ));
+    spec_explicit
+        .headers
+        .push(("Authorization".into(), "Bearer explicit-token".into()));
+    let mut cfg_explicit = test_config(3, spec_explicit.url.clone(), dir.path());
+    cfg_explicit.request = spec_explicit;
+    let d_explicit = Download::new(cfg_explicit);
+    d_explicit.run(CancellationToken::new()).await.unwrap();
+    for req_hdrs in &srv_explicit.state.lock().unwrap().all_headers {
+        let auth_vals: Vec<&str> = req_hdrs
+            .iter()
+            .filter(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(auth_vals, vec!["Bearer explicit-token"]);
+    }
+
+    // 4. Cross-origin redirect must NOT forward URL login to the other origin.
+    // Base64("alice:secret") == "YWxpY2U6c2VjcmV0"
+    let srv_cdn = FakeServer::start_http(ServerKnob::ranged(data.clone())).await;
+    let mut origin_knob = ServerKnob::ranged(Vec::new());
+    origin_knob.required_auth = Some("Basic YWxpY2U6c2VjcmV0".into());
+    origin_knob.redirect_from = Some("/go".into());
+    origin_knob.redirect_to = Some(srv_cdn.url("/public.bin"));
+    let srv_origin = FakeServer::start_http(origin_knob).await;
+
+    let cross_url = format!(
+        "http://alice:secret@127.0.0.1:{}/go",
+        srv_origin.addr.port()
+    );
+    let d_cross = Download::new(test_config(4, cross_url, dir.path()));
+    d_cross.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(fs::read(d_cross.info().1.unwrap()).unwrap(), data);
+    for (idx, req_hdrs) in srv_cdn.state.lock().unwrap().all_headers.iter().enumerate() {
+        assert!(
+            !req_hdrs.iter().any(|(k, _)| k == "authorization"),
+            "cross-origin CDN request #{idx} leaked URL login Authorization: {req_hdrs:?}"
+        );
+    }
+}

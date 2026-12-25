@@ -643,3 +643,134 @@ async fn resume_after_captive_portal_html_keeps_partial_and_later_retry_finishes
     cancel.cancel();
     let _ = m.wait().await;
 }
+
+#[tokio::test]
+async fn removing_done_row_never_deletes_newer_downloads_part_or_shared_final() {
+    let data = payload(512 * 1024);
+    let srv = FakeServer::start_http(ServerKnob::ranged(data.clone())).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let m = Manager::new(ManagerOptions::with_store(store.clone())).unwrap();
+    let cancel = CancellationToken::new();
+    m.start(cancel.clone());
+
+    // Download A finishes as `setup.zip`, then user moves `setup.zip` away.
+    let id_a = m.add(add_opts(srv.url("/setup.zip"), dir.path())).unwrap();
+    wait_for_state(&m, id_a, |s| *s == DownloadState::Done).await;
+    assert_eq!(store.load_download(id_a).unwrap().unwrap().part_path, None);
+
+    let setup_path = dir.path().join("setup.zip");
+    fs::rename(&setup_path, dir.path().join("archived-setup.zip")).unwrap();
+
+    // Start B with the same name (`setup.zip`) and pause it partway -> B owns `setup.zip.ndpart`.
+    srv.state.lock().unwrap().delay = Duration::from_millis(30);
+    let mut opts_b = add_opts(srv.url("/setup.zip"), dir.path());
+    opts_b.threads = Some(2);
+    let id_b = m.add(opts_b).unwrap();
+    wait_for_bytes(&m, id_b).await;
+    m.pause(id_b).unwrap();
+    wait_for_state(&m, id_b, |s| *s == DownloadState::Paused).await;
+
+    let b_part = part_path(&setup_path);
+    assert!(b_part.exists());
+
+    // Removing old Done row A with delete_files must NOT touch B's `.ndpart`!
+    m.remove(id_a, true).unwrap();
+    assert!(
+        b_part.exists(),
+        "removing old Done row deleted new download's .ndpart"
+    );
+
+    // Resume B -> finishes cleanly at `setup.zip`.
+    srv.state.lock().unwrap().delay = Duration::ZERO;
+    m.resume(id_b).unwrap();
+    wait_for_state(&m, id_b, |s| *s == DownloadState::Done).await;
+    assert_eq!(fs::read(&setup_path).unwrap(), data);
+
+    // Also verify shared-final guard: if an older Done row shares the same final_path
+    // as B, removing that old row with delete_files must NOT delete B's file.
+    let db_path = dir.path().join("shared-final.sqlite");
+    let store2 = Store::open(&db_path).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let req_json = serde_json::to_string(&RequestSpec::new(srv.url("/setup.zip"))).unwrap();
+    for state in ["done", "done"] {
+        conn.execute(
+            "INSERT INTO downloads (
+                 category, request_json, dir, threads, final_path, part_path,
+                 state, speed_limit_bps, created_at_ms, updated_at_ms
+             ) VALUES ('archives', ?1, ?2, 4, ?3, ?4, ?5, 0, 1, 1)",
+            rusqlite::params![
+                req_json,
+                dir.path().to_string_lossy().as_ref(),
+                setup_path.to_string_lossy().as_ref(),
+                b_part.to_string_lossy().as_ref(),
+                state,
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    drop(store2);
+
+    let store3 = Store::open(&db_path).unwrap();
+    let m2 = Manager::new(ManagerOptions::with_store(store3)).unwrap();
+    let ids: Vec<_> = m2.snapshot().into_iter().map(|r| r.id).collect();
+    assert_eq!(ids.len(), 2);
+    m2.remove(ids[0], true).unwrap();
+    assert!(
+        setup_path.exists(),
+        "removing Done row deleted final_path shared with another row"
+    );
+
+    cancel.cancel();
+    let _ = m.wait().await;
+}
+
+#[test]
+fn store_open_scrubs_cookies_only_from_done_rows_leaving_paused_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy-cookies.sqlite");
+
+    // Initialize schema first, then inject pre-existing Done and Paused rows with cookies.
+    drop(Store::open(&db_path).unwrap());
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+
+    let mut done_spec = RequestSpec::new("https://example.com/old.zip");
+    done_spec.cookies = Some("session=stale-done-secret".into());
+    let mut paused_spec = RequestSpec::new("https://example.com/in-progress.zip");
+    paused_spec.cookies = Some("session=needed-for-resume".into());
+
+    conn.execute(
+        "INSERT INTO downloads (
+             category, request_json, dir, threads, part_path, state,
+             speed_limit_bps, created_at_ms, updated_at_ms
+         ) VALUES ('archives', ?1, '/tmp', 4, '/tmp/old.zip.ndpart', 'done', 0, 1, 1)",
+        rusqlite::params![serde_json::to_string(&done_spec).unwrap()],
+    )
+    .unwrap();
+    let done_id = DownloadId(conn.last_insert_rowid());
+
+    conn.execute(
+        "INSERT INTO downloads (
+             category, request_json, dir, threads, part_path, state,
+             speed_limit_bps, created_at_ms, updated_at_ms
+         ) VALUES ('archives', ?1, '/tmp', 4, '/tmp/in-progress.zip.ndpart', 'paused', 0, 1, 1)",
+        rusqlite::params![serde_json::to_string(&paused_spec).unwrap()],
+    )
+    .unwrap();
+    let paused_id = DownloadId(conn.last_insert_rowid());
+    drop(conn);
+
+    // Reopening Store must scrub Done row cookies & part_path, while keeping Paused row intact.
+    let store = Store::open(&db_path).unwrap();
+    let done_rec = store.load_download(done_id).unwrap().unwrap();
+    let paused_rec = store.load_download(paused_id).unwrap().unwrap();
+    assert_eq!(done_rec.request.cookies, None);
+    assert_eq!(done_rec.part_path, None);
+    assert_eq!(
+        paused_rec.request.cookies.as_deref(),
+        Some("session=needed-for-resume")
+    );
+    assert!(paused_rec.part_path.is_some());
+}

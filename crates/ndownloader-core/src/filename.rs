@@ -128,7 +128,7 @@ fn decode_rfc5987(val: &str) -> Option<String> {
     Some(percent_decode(encoded))
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

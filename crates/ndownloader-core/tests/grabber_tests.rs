@@ -134,3 +134,71 @@ async fn grabber_probes_detects_duplicates_groups_packages_and_starts_downloads(
     }
     panic!("grabbed item did not download to completion");
 }
+
+#[test]
+fn start_selected_preserves_uninserted_items_and_package_metadata_when_db_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("grabber-fail.sqlite");
+    let custom_dir = dir.path().join("my-folder");
+
+    let store = Store::open(&db_path).unwrap();
+    let manager = Manager::new(ManagerOptions::with_store(store)).unwrap();
+    let grabber = LinkGrabber::new(manager.clone());
+
+    let added = grabber.submit_urls(
+        vec![
+            "https://files.example/pack/one.zip".into(),
+            "https://files.example/pack/two.zip".into(),
+            "https://files.example/pack/three.zip".into(),
+        ],
+        dir.path().to_path_buf(),
+    );
+    assert_eq!(added, 3);
+
+    let pkg_id = grabber.snapshot()[0].id;
+    grabber.rename_package(pkg_id, "My Pack".into());
+    grabber.set_package_dir(pkg_id, custom_dir.clone());
+
+    // Force the 2nd insert into `downloads` to fail via a SQLite trigger on a second connection.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_second_insert
+         BEFORE INSERT ON downloads
+         WHEN (SELECT COUNT(*) FROM downloads) >= 1
+         BEGIN
+             SELECT RAISE(ABORT, 'injected db failure');
+         END;",
+    )
+    .unwrap();
+
+    assert!(grabber.start_selected(true).is_err());
+
+    // Item 1 was queued and removed from LinkGrabber; items 2 & 3 stayed intact in "My Pack".
+    let queued = manager.snapshot();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].request.url, "https://files.example/pack/one.zip");
+
+    let remaining_pkgs = grabber.snapshot();
+    assert_eq!(remaining_pkgs.len(), 1);
+    assert_eq!(remaining_pkgs[0].name, "My Pack");
+    assert_eq!(remaining_pkgs[0].dir, custom_dir);
+    let remaining_urls: Vec<&str> = remaining_pkgs[0]
+        .items
+        .iter()
+        .map(|i| i.request.url.as_str())
+        .collect();
+    assert_eq!(
+        remaining_urls,
+        vec![
+            "https://files.example/pack/two.zip",
+            "https://files.example/pack/three.zip",
+        ]
+    );
+
+    // Drop the trigger and start the remaining 2 items: total 3, no duplicates, grabber empty.
+    conn.execute_batch("DROP TRIGGER fail_second_insert;")
+        .unwrap();
+    assert_eq!(grabber.start_selected(true).unwrap(), 2);
+    assert!(grabber.snapshot().is_empty());
+    assert_eq!(manager.snapshot().len(), 3);
+}

@@ -493,11 +493,18 @@ impl Download {
 
     fn finish_file(&self, part: &Path, desired_final: &Path) -> Result<(), CoreError> {
         let actual_final = atomic_finish_unique(part, desired_final)?;
-        if actual_final != desired_final {
-            self.meta.lock().expect("meta mutex poisoned").final_path = Some(actual_final.clone());
-            if let Some(store) = &self.cfg.store {
-                store.update_final_path(self.cfg.id, &actual_final)?;
+        {
+            let mut m = self.meta.lock().expect("meta mutex poisoned");
+            // Once moved to the final path, this download no longer owns a `.ndpart`.
+            m.part_path = None;
+            if actual_final != desired_final {
+                m.final_path = Some(actual_final.clone());
             }
+        }
+        if actual_final != desired_final
+            && let Some(store) = &self.cfg.store
+        {
+            store.update_final_path(self.cfg.id, &actual_final)?;
         }
         Ok(())
     }

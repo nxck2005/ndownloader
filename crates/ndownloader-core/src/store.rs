@@ -164,7 +164,45 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
         };
         store.recover_unclean_shutdown()?;
+        store.scrub_done_rows()?;
         Ok(store)
+    }
+
+    /// Removes persisted cookies and stale `.ndpart` paths from rows that are
+    /// already `done`, leaving non-done rows untouched so they can still resume.
+    fn scrub_done_rows(&self) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT id, request_json, part_path FROM downloads WHERE state = 'done'")?;
+        let done_rows: Vec<(i64, String, Option<String>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        let now = now_ms();
+        for (id, raw_req, part_path) in done_rows {
+            let mut cleaned_json: Option<String> = None;
+            if let Ok(mut spec) = serde_json::from_str::<RequestSpec>(&raw_req)
+                && spec.cookies.take().is_some()
+                && let Ok(json) = serde_json::to_string(&spec)
+            {
+                cleaned_json = Some(json);
+            }
+            if let Some(json) = cleaned_json {
+                conn.execute(
+                    "UPDATE downloads
+                     SET request_json = ?1, part_path = NULL, updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![json, now, id],
+                )?;
+            } else if part_path.is_some() {
+                conn.execute(
+                    "UPDATE downloads SET part_path = NULL, updated_at_ms = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Transitions rows left `running` or `probing` after a crash:
@@ -301,8 +339,8 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let now = now_ms();
         if *state == DownloadState::Done {
-            // Scrub persisted cookies once a download finishes so session secrets
-            // do not sit in SQLite indefinitely.
+            // Scrub persisted cookies and clear stale `.ndpart` path once a
+            // download finishes.
             let raw_req: Option<String> = conn
                 .query_row(
                     "SELECT request_json FROM downloads WHERE id = ?1",
@@ -317,12 +355,20 @@ impl Store {
             {
                 conn.execute(
                     "UPDATE downloads
-                     SET state = ?1, error_message = ?2, request_json = ?3, updated_at_ms = ?4
+                     SET state = ?1, error_message = ?2, request_json = ?3,
+                         part_path = NULL, updated_at_ms = ?4
                      WHERE id = ?5",
                     params![tag, err_msg, cleaned, now, id.0],
                 )?;
                 return Ok(());
             }
+            conn.execute(
+                "UPDATE downloads
+                 SET state = ?1, error_message = ?2, part_path = NULL, updated_at_ms = ?3
+                 WHERE id = ?4",
+                params![tag, err_msg, now, id.0],
+            )?;
+            return Ok(());
         }
         conn.execute(
             "UPDATE downloads SET state = ?1, error_message = ?2, updated_at_ms = ?3 WHERE id = ?4",

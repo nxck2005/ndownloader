@@ -6,8 +6,8 @@ use flate2::write::GzEncoder;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper::header::{
-    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH,
-    CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE,
+    ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_ENCODING,
+    CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE,
 };
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Version};
@@ -79,6 +79,7 @@ pub struct ServerKnob {
     pub redirect_to: Option<String>,
     pub rotating_redirect: bool,
     pub redirect_seq: usize,
+    pub required_auth: Option<String>,
     pub shared_inflight: Option<Arc<InflightCounter>>,
 
     pub served: usize,
@@ -112,6 +113,7 @@ impl ServerKnob {
             redirect_to: None,
             rotating_redirect: false,
             redirect_seq: 0,
+            required_auth: None,
             shared_inflight: None,
             served: 0,
             inflight: 0,
@@ -286,6 +288,11 @@ async fn handle(
         .get(IF_RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let auth_hdr = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let headers_vec: Vec<(String, String)> = req
         .headers()
         .iter()
@@ -309,6 +316,7 @@ async fn handle(
         disposition,
         raw_disposition,
         redirect,
+        required_auth,
         shared,
     ) = {
         let mut st = state.lock().unwrap();
@@ -356,6 +364,7 @@ async fn handle(
             st.content_disposition.clone(),
             st.raw_content_disposition.clone(),
             redirect,
+            st.required_auth.clone(),
             st.shared_inflight.clone(),
         )
     };
@@ -364,6 +373,15 @@ async fn handle(
         shared_ref.enter();
     }
     let _guard = InflightGuard { state, shared };
+
+    if let Some(expected_auth) = required_auth
+        && auth_hdr.as_deref() != Some(expected_auth.as_str())
+    {
+        return Ok(Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(full_body(Bytes::from_static(b"unauthorized")))
+            .unwrap());
+    }
 
     if let Some(target) = redirect {
         let res = Response::builder()

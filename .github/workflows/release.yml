@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: ndownloader-linux-x86_64
+            archive: tar.gz
+            ext: ""
+          - os: windows-latest
+            artifact: ndownloader-windows-x86_64
+            archive: zip
+            ext: ".exe"
+          - os: macos-latest
+            artifact: ndownloader-macos-aarch64
+            archive: tar.gz
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            pkg-config \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release -p ndownloader-gui -p ndownloader-host
+
+      - name: Package tar.gz archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p "dist/${{ matrix.artifact }}"
+          cp target/release/ndownloader-gui "dist/${{ matrix.artifact }}/"
+          cp target/release/ndownloader-host "dist/${{ matrix.artifact }}/"
+          cp LICENSE README.md "dist/${{ matrix.artifact }}/"
+          tar -C dist -czf "dist/${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
+
+      - name: Package zip archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $stage = "dist/${{ matrix.artifact }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/ndownloader-gui.exe" $stage
+          Copy-Item "target/release/ndownloader-host.exe" $stage
+          Copy-Item "LICENSE", "README.md" $stage
+          Compress-Archive -Path $stage -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.${{ matrix.archive }}
+
+  extension:
+    name: Package Browser Extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zip browser extension
+        run: |
+          mkdir -p dist
+          (cd extensions/browser && zip -r ../../dist/ndownloader-browser-extension.zip .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ndownloader-browser-extension
+          path: dist/ndownloader-browser-extension.zip
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build, extension]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-files
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: release-files/*

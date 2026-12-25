@@ -962,10 +962,8 @@ mod tests {
                 home.join("Videos")
             );
         }
-        assert_eq!(
-            resolve_folder_input("/tmp/downloads").unwrap(),
-            PathBuf::from("/tmp/downloads")
-        );
+        let abs = std::env::temp_dir().join("downloads");
+        assert_eq!(resolve_folder_input(&abs.to_string_lossy()).unwrap(), abs);
         assert!(resolve_folder_input("relative/dir").is_err());
         assert!(resolve_folder_input("~other/Videos").is_err());
         assert!(resolve_folder_input("   ").is_err());

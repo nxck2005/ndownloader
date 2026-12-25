@@ -1,0 +1,513 @@
+//! SQLite persistence for downloads, completed chunk indices, and crash recovery.
+
+use crate::{
+    Category, CoreError, DownloadId, DownloadState, DownloadTarget, PackageId, RequestSpec,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Input used when inserting a new download into the database.
+#[derive(Clone, Debug)]
+pub struct NewDownloadRecord {
+    pub package_id: Option<PackageId>,
+    pub category: Category,
+    pub request: RequestSpec,
+    pub dir: PathBuf,
+    pub threads: usize,
+    pub chunk_size_override: Option<u64>,
+    pub speed_limit_bps: u64,
+}
+
+/// Persisted download row loaded from SQLite.
+#[derive(Clone, Debug)]
+pub struct DownloadRecord {
+    pub id: DownloadId,
+    pub package_id: Option<PackageId>,
+    pub category: Category,
+    pub request: RequestSpec,
+    pub dir: PathBuf,
+    pub threads: usize,
+    pub chunk_size_override: Option<u64>,
+    pub target: Option<DownloadTarget>,
+    pub final_path: Option<PathBuf>,
+    pub part_path: Option<PathBuf>,
+    pub chunk_size: Option<u64>,
+    pub state: DownloadState,
+    pub speed_limit_bps: u64,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    /// Opens (or creates) a SQLite database at `path`, applies schema, and
+    /// recovers rows left active by an unclean shutdown.
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    /// Opens an in-memory SQLite database (useful for tests).
+    pub fn open_in_memory() -> Result<Self, CoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, CoreError> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+
+             CREATE TABLE IF NOT EXISTS downloads (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 package_id INTEGER,
+                 category TEXT NOT NULL,
+                 request_json TEXT NOT NULL,
+                 dir TEXT NOT NULL,
+                 threads INTEGER NOT NULL,
+                 chunk_size_override INTEGER,
+                 resolved_url TEXT,
+                 filename TEXT,
+                 final_path TEXT,
+                 part_path TEXT,
+                 size INTEGER,
+                 resumable INTEGER NOT NULL DEFAULT 0,
+                 validator TEXT,
+                 chunk_size INTEGER,
+                 state TEXT NOT NULL,
+                 error_message TEXT,
+                 speed_limit_bps INTEGER NOT NULL DEFAULT 0,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS completed_chunks (
+                 download_id INTEGER NOT NULL
+                     REFERENCES downloads(id) ON DELETE CASCADE,
+                 chunk_index INTEGER NOT NULL,
+                 PRIMARY KEY (download_id, chunk_index)
+             );",
+        )?;
+
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.recover_unclean_shutdown()?;
+        Ok(store)
+    }
+
+    /// Transitions rows left `running` or `probing` after a crash:
+    /// resumable rows with an intact `.ndpart` become `paused`; others become `failed`.
+    fn recover_unclean_shutdown(&self) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, resumable, part_path FROM downloads WHERE state IN ('running', 'probing')",
+        )?;
+        let stale: Vec<(i64, bool, Option<String>)> = stmt
+            .query_map([], |row| {
+                let id: i64 = row.get(0)?;
+                let resumable: i64 = row.get(1)?;
+                let part_path: Option<String> = row.get(2)?;
+                Ok((id, resumable != 0, part_path))
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        let now = now_ms();
+        for (id, resumable, part_path) in stale {
+            let can_resume =
+                resumable && part_path.as_deref().is_some_and(|p| Path::new(p).exists());
+            if can_resume {
+                conn.execute(
+                    "UPDATE downloads SET state = 'paused', error_message = NULL, updated_at_ms = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE downloads SET state = 'failed', error_message = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params!["interrupted by unexpected shutdown", now, id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn insert_download(&self, rec: &NewDownloadRecord) -> Result<DownloadId, CoreError> {
+        let request_json = serde_json::to_string(&rec.request)
+            .map_err(|e| CoreError::Transfer(format!("serialize RequestSpec: {e}")))?;
+        let now = now_ms();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO downloads (
+                 package_id, category, request_json, dir, threads, chunk_size_override,
+                 state, speed_limit_bps, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?8)",
+            params![
+                rec.package_id.map(|p| p.0),
+                rec.category.as_db_str(),
+                request_json,
+                rec.dir.to_string_lossy().as_ref(),
+                rec.threads as i64,
+                rec.chunk_size_override.map(|v| v as i64),
+                rec.speed_limit_bps as i64,
+                now,
+            ],
+        )?;
+        Ok(DownloadId(conn.last_insert_rowid()))
+    }
+
+    pub fn load_all(&self) -> Result<Vec<DownloadRecord>, CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, package_id, category, request_json, dir, threads, chunk_size_override,
+                    resolved_url, filename, final_path, part_path, size, resumable, validator,
+                    chunk_size, state, error_message, speed_limit_bps
+             FROM downloads
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_record)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn load_download(&self, id: DownloadId) -> Result<Option<DownloadRecord>, CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, package_id, category, request_json, dir, threads, chunk_size_override,
+                    resolved_url, filename, final_path, part_path, size, resumable, validator,
+                    chunk_size, state, error_message, speed_limit_bps
+             FROM downloads
+             WHERE id = ?1",
+        )?;
+        Ok(stmt.query_row(params![id.0], row_to_record).optional()?)
+    }
+
+    /// Persists resolved probe metadata and output paths *before* preallocating
+    /// `<filename>.ndpart` on disk.
+    pub fn save_resolved_target(
+        &self,
+        id: DownloadId,
+        target: &DownloadTarget,
+        final_path: &Path,
+        part_path: &Path,
+        chunk_size: Option<u64>,
+        category: Category,
+    ) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE downloads
+             SET resolved_url = ?1,
+                 filename = ?2,
+                 final_path = ?3,
+                 part_path = ?4,
+                 size = ?5,
+                 resumable = ?6,
+                 validator = ?7,
+                 chunk_size = ?8,
+                 category = ?9,
+                 updated_at_ms = ?10
+             WHERE id = ?11",
+            params![
+                target.resolved_url,
+                target.filename,
+                final_path.to_string_lossy().as_ref(),
+                part_path.to_string_lossy().as_ref(),
+                target.size.map(|s| s as i64),
+                i64::from(target.resumable),
+                target.validator,
+                chunk_size.map(|c| c as i64),
+                category.as_db_str(),
+                now_ms(),
+                id.0,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_state(&self, id: DownloadId, state: &DownloadState) -> Result<(), CoreError> {
+        let (tag, err_msg) = encode_state(state);
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE downloads SET state = ?1, error_message = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![tag, err_msg, now_ms(), id.0],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_speed_limit(
+        &self,
+        id: DownloadId,
+        speed_limit_bps: u64,
+    ) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE downloads SET speed_limit_bps = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![speed_limit_bps as i64, now_ms(), id.0],
+        )?;
+        Ok(())
+    }
+
+    /// Records completed chunks atomically in a single SQLite transaction.
+    pub fn mark_chunks_complete(&self, id: DownloadId, indices: &[u32]) -> Result<(), CoreError> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO completed_chunks (download_id, chunk_index) VALUES (?1, ?2)",
+            )?;
+            for &idx in indices {
+                stmt.execute(params![id.0, i64::from(idx)])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_completed_chunks(&self, id: DownloadId) -> Result<HashSet<u32>, CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT chunk_index FROM completed_chunks WHERE download_id = ?1")?;
+        let chunks = stmt
+            .query_map(params![id.0], |row| {
+                let idx: i64 = row.get(0)?;
+                Ok(idx as u32)
+            })?
+            .collect::<Result<HashSet<_>, _>>()?;
+        Ok(chunks)
+    }
+
+    pub fn clear_completed_chunks(&self, id: DownloadId) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "DELETE FROM completed_chunks WHERE download_id = ?1",
+            params![id.0],
+        )?;
+        Ok(())
+    }
+
+    /// Resets target paths and chunk map when retrying an already-completed
+    /// download so the fresh attempt probes again and forks into a new filename.
+    pub fn reset_for_fresh_download(&self, id: DownloadId) -> Result<(), CoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM completed_chunks WHERE download_id = ?1",
+            params![id.0],
+        )?;
+        tx.execute(
+            "UPDATE downloads
+             SET resolved_url = NULL,
+                 filename = NULL,
+                 final_path = NULL,
+                 part_path = NULL,
+                 size = NULL,
+                 resumable = 0,
+                 validator = NULL,
+                 chunk_size = NULL,
+                 state = 'queued',
+                 error_message = NULL,
+                 updated_at_ms = ?1
+             WHERE id = ?2",
+            params![now_ms(), id.0],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_download(&self, id: DownloadId) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![id.0])?;
+        Ok(())
+    }
+}
+
+fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
+    let id = DownloadId(row.get(0)?);
+    let package_id = row.get::<_, Option<i64>>(1)?.map(PackageId);
+    let category = Category::from_db_str(&row.get::<_, String>(2)?);
+    let request_json: String = row.get(3)?;
+    let request: RequestSpec = serde_json::from_str(&request_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let dir = PathBuf::from(row.get::<_, String>(4)?);
+    let threads = row.get::<_, i64>(5)?.max(1) as usize;
+    let chunk_size_override = row.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64);
+
+    let resolved_url: Option<String> = row.get(7)?;
+    let filename: Option<String> = row.get(8)?;
+    let final_path = row.get::<_, Option<String>>(9)?.map(PathBuf::from);
+    let part_path = row.get::<_, Option<String>>(10)?.map(PathBuf::from);
+    let size = row.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64);
+    let resumable = row.get::<_, i64>(12)? != 0;
+    let validator: Option<String> = row.get(13)?;
+    let chunk_size = row.get::<_, Option<i64>>(14)?.map(|v| v.max(0) as u64);
+    let state_str: String = row.get(15)?;
+    let error_message: Option<String> = row.get(16)?;
+    let speed_limit_bps = row.get::<_, i64>(17)?.max(0) as u64;
+
+    let target = match (resolved_url, filename) {
+        (Some(resolved_url), Some(filename)) => Some(DownloadTarget {
+            resolved_url,
+            filename,
+            size,
+            resumable,
+            validator,
+        }),
+        _ => None,
+    };
+
+    Ok(DownloadRecord {
+        id,
+        package_id,
+        category,
+        request,
+        dir,
+        threads,
+        chunk_size_override,
+        target,
+        final_path,
+        part_path,
+        chunk_size,
+        state: decode_state(&state_str, error_message),
+        speed_limit_bps,
+    })
+}
+
+fn encode_state(state: &DownloadState) -> (&'static str, Option<&str>) {
+    match state {
+        DownloadState::Queued => ("queued", None),
+        DownloadState::Probing => ("probing", None),
+        DownloadState::Running => ("running", None),
+        DownloadState::Paused => ("paused", None),
+        DownloadState::Done => ("done", None),
+        DownloadState::Failed { message } => ("failed", Some(message.as_str())),
+        DownloadState::Canceled => ("canceled", None),
+    }
+}
+
+fn decode_state(tag: &str, err: Option<String>) -> DownloadState {
+    match tag {
+        "queued" => DownloadState::Queued,
+        "probing" => DownloadState::Probing,
+        "running" => DownloadState::Running,
+        "paused" => DownloadState::Paused,
+        "done" => DownloadState::Done,
+        "canceled" => DownloadState::Canceled,
+        _ => DownloadState::Failed {
+            message: err.unwrap_or_else(|| "unknown error".to_string()),
+        },
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filename::part_path;
+
+    #[test]
+    fn sqlite_persists_chunks_recovers_crash_and_cascades_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite");
+        let final_r = dir.path().join("resumable.bin");
+        let part_r = part_path(&final_r);
+        fs::write(&part_r, b"partial").unwrap();
+
+        let (id_resumable, id_single);
+        {
+            let store = Store::open(&db_path).unwrap();
+            id_resumable = store
+                .insert_download(&NewDownloadRecord {
+                    package_id: Some(PackageId(7)),
+                    category: Category::Archives,
+                    request: RequestSpec::new("https://example.com/resumable.bin"),
+                    dir: dir.path().to_path_buf(),
+                    threads: 8,
+                    chunk_size_override: Some(262_144),
+                    speed_limit_bps: 500_000,
+                })
+                .unwrap();
+
+            store
+                .save_resolved_target(
+                    id_resumable,
+                    &DownloadTarget {
+                        resolved_url: "https://cdn.example.com/resumable.bin".into(),
+                        filename: "resumable.bin".into(),
+                        size: Some(1_048_576),
+                        resumable: true,
+                        validator: Some("\"v1\"".into()),
+                    },
+                    &final_r,
+                    &part_r,
+                    Some(262_144),
+                    Category::Archives,
+                )
+                .unwrap();
+            store
+                .update_state(id_resumable, &DownloadState::Running)
+                .unwrap();
+            store.mark_chunks_complete(id_resumable, &[0, 2]).unwrap();
+
+            id_single = store
+                .insert_download(&NewDownloadRecord {
+                    package_id: None,
+                    category: Category::General,
+                    request: RequestSpec::new("https://example.com/stream"),
+                    dir: dir.path().to_path_buf(),
+                    threads: 4,
+                    chunk_size_override: None,
+                    speed_limit_bps: 0,
+                })
+                .unwrap();
+            store
+                .update_state(id_single, &DownloadState::Running)
+                .unwrap();
+        }
+
+        // Reopen database as if recovering after a crash.
+        let reopened = Store::open(&db_path).unwrap();
+        let r1 = reopened.load_download(id_resumable).unwrap().unwrap();
+        assert_eq!(r1.state, DownloadState::Paused);
+        assert_eq!(r1.package_id, Some(PackageId(7)));
+        assert_eq!(r1.speed_limit_bps, 500_000);
+        assert_eq!(
+            reopened.load_completed_chunks(id_resumable).unwrap(),
+            HashSet::from([0, 2])
+        );
+
+        let r2 = reopened.load_download(id_single).unwrap().unwrap();
+        assert!(matches!(r2.state, DownloadState::Failed { .. }));
+
+        reopened.delete_download(id_resumable).unwrap();
+        assert!(reopened.load_download(id_resumable).unwrap().is_none());
+        assert!(
+            reopened
+                .load_completed_chunks(id_resumable)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

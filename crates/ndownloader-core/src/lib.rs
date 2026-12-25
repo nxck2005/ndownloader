@@ -4,9 +4,12 @@
 //! LinkGrabber probing. It must never depend on GPUI or any other UI crate.
 
 pub mod client;
+pub mod file;
 pub mod filename;
 pub mod plan;
 pub mod probe;
+pub mod progress;
+pub mod store;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

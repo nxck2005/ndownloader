@@ -940,7 +940,6 @@ mod tests {
     use super::{build_requests_from_dialog, parse_urls, resolve_folder_input};
     use ndownloader_core::store::home_dir;
     use ndownloader_ipc::BrowserCapture;
-    use std::path::PathBuf;
 
     #[test]
     fn parse_urls_accepts_batch_and_rejects_bad_schemes() {

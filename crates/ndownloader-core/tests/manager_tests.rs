@@ -774,3 +774,132 @@ fn store_open_scrubs_cookies_only_from_done_rows_leaving_paused_intact() {
     );
     assert!(paused_rec.part_path.is_some());
 }
+
+#[tokio::test]
+async fn unvalidated_rotating_redirect_restarts_cleanly_under_original_name() {
+    let data = payload(512 * 1024); // 8 chunks
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.etag = None;
+    knob.last_modified = None;
+    knob.delay = Duration::from_millis(25);
+    knob.redirect_from = Some("/archive.bin".into());
+    knob.redirect_to = Some("/signed/archive.bin".into());
+    knob.rotating_redirect = true;
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let m = Manager::new(ManagerOptions::with_store(store.clone())).unwrap();
+
+    let mut opts = add_opts(srv.url("/archive.bin"), dir.path());
+    opts.threads = Some(2);
+    let id = m.add(opts).unwrap();
+
+    let cancel = CancellationToken::new();
+    m.start(cancel.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(row) = m.snapshot().into_iter().find(|r| r.id == id)
+            && !row.progress.completed_chunks.is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    m.pause(id).unwrap();
+    wait_for_state(&m, id, |s| *s == DownloadState::Paused).await;
+
+    let first_resolved = m
+        .snapshot()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap()
+        .target
+        .unwrap()
+        .resolved_url;
+
+    // Resume on same size with a fresh rotating URL and no validator:
+    // restarts cleanly from chunk 0 under the original filename, no leftover `.ndpart`.
+    srv.state.lock().unwrap().delay = Duration::ZERO;
+    m.resume(id).unwrap();
+    wait_for_state(&m, id, |s| *s == DownloadState::Done).await;
+
+    let done_snap = m.snapshot().into_iter().find(|r| r.id == id).unwrap();
+    assert_ne!(done_snap.target.unwrap().resolved_url, first_resolved);
+    let expected_final = dir.path().join("archive.bin");
+    assert_eq!(done_snap.output_path.unwrap(), expected_final);
+    assert_eq!(fs::read(&expected_final).unwrap(), data);
+    let entries: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["archive.bin".to_string()]);
+
+    cancel.cancel();
+    let _ = m.wait().await;
+}
+
+#[tokio::test]
+async fn unvalidated_rotating_redirect_with_changed_size_fails_and_keeps_partial() {
+    let data = payload(512 * 1024); // 8 chunks
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.etag = None;
+    knob.last_modified = None;
+    knob.delay = Duration::from_millis(25);
+    knob.redirect_from = Some("/archive.bin".into());
+    knob.redirect_to = Some("/signed/archive.bin".into());
+    knob.rotating_redirect = true;
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let m = Manager::new(ManagerOptions::with_store(store.clone())).unwrap();
+
+    let mut opts = add_opts(srv.url("/archive.bin"), dir.path());
+    opts.threads = Some(2);
+    let id = m.add(opts).unwrap();
+
+    let cancel = CancellationToken::new();
+    m.start(cancel.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(row) = m.snapshot().into_iter().find(|r| r.id == id)
+            && !row.progress.completed_chunks.is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    m.pause(id).unwrap();
+    wait_for_state(&m, id, |s| *s == DownloadState::Paused).await;
+
+    let planned_final = m
+        .snapshot()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap()
+        .output_path
+        .unwrap();
+    let saved_part = part_path(&planned_final);
+    let saved_chunks = store.load_completed_chunks(id).unwrap();
+    assert!(saved_part.exists());
+    assert!(!saved_chunks.is_empty());
+
+    // Change the remote file size before resuming -> MUST fail with ContentChanged and keep partial.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.delay = Duration::ZERO;
+        st.data = payload(768 * 1024);
+    }
+    m.resume(id).unwrap();
+    wait_for_state(&m, id, |s| matches!(s, DownloadState::Failed { .. })).await;
+
+    assert!(saved_part.exists(), "changed size wiped .ndpart");
+    assert!(!planned_final.exists());
+    assert_eq!(store.load_completed_chunks(id).unwrap(), saved_chunks);
+
+    cancel.cancel();
+    let _ = m.wait().await;
+}

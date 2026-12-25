@@ -300,26 +300,9 @@ pub(crate) fn numbered_path(dir: &Path, name: &str, index: u64) -> PathBuf {
     dir.join(numbered)
 }
 
-/// Returns a path in `dir` that collides with neither an existing final file
-/// nor an active `.ndpart` file.
-pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    for i in 0u64.. {
-        let next = numbered_path(dir, name, i);
-        if !path_taken(&next) {
-            return next;
-        }
-    }
-    unreachable!("u64 counter exhausted")
-}
-
-fn path_taken(final_path: &Path) -> bool {
-    final_path.exists() || part_path(final_path).exists()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn resolve_filename_handles_disposition_traversal_and_fallbacks() {
@@ -408,21 +391,6 @@ mod tests {
                 "unsafe filename {got:?} from {header:?}"
             );
         }
-    }
-
-    #[test]
-    fn unique_path_avoids_both_final_and_ndpart_collisions() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("file.txt");
-        fs::write(&first, b"done").unwrap();
-
-        let p1 = unique_path(dir.path(), "file.txt");
-        assert_eq!(p1, dir.path().join("file (1).txt"));
-
-        // An active .ndpart reserves its final name too.
-        fs::write(part_path(&p1), b"partial").unwrap();
-        let p2 = unique_path(dir.path(), "file.txt");
-        assert_eq!(p2, dir.path().join("file (2).txt"));
     }
 
     #[test]

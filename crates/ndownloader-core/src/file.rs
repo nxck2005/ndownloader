@@ -168,4 +168,25 @@ mod tests {
         assert!(!part.exists());
         assert_eq!(fs::read(&final_path).unwrap(), expected);
     }
+
+    #[test]
+    fn reserve_part_file_avoids_both_final_and_ndpart_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("file.txt");
+        fs::write(&first, b"done").unwrap();
+
+        let (p1, part1, f1) = reserve_part_file(dir.path(), "file.txt").unwrap();
+        assert_eq!(p1, dir.path().join("file (1).txt"));
+        assert_eq!(part1, part_path(&p1));
+        assert!(part1.exists());
+
+        // While `file (1).txt.ndpart` exists, reserving again picks `file (2).txt`.
+        let (p2, part2, f2) = reserve_part_file(dir.path(), "file.txt").unwrap();
+        assert_eq!(p2, dir.path().join("file (2).txt"));
+        assert_eq!(part2, part_path(&p2));
+        assert!(part2.exists());
+
+        drop(f1);
+        drop(f2);
+    }
 }

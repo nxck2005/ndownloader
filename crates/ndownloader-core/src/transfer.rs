@@ -443,12 +443,23 @@ impl Download {
         // Protect an existing resumable partial with saved progress: if the server
         // now answers differently (e.g. captive portal HTML or changed file), fail
         // loudly without wiping `.ndpart`, chunks, or stored target metadata.
+        //
+        // The sole exception is an unvalidated server (no ETag/Last-Modified on
+        // either probe) whose signed redirect URL rotated while staying resumable
+        // with the exact same known size: there is no validator to prove the old
+        // chunks match, so we restart cleanly from chunk 0 under the original name.
+        let restart_unvalidated_rotation = target.resumable
+            && target.size.is_some()
+            && m.target.as_ref().is_some_and(|prev| {
+                prev.validator.is_none() && target.validator.is_none() && prev.size == target.size
+            });
+
         let has_resumable_part = m
             .target
             .as_ref()
             .is_some_and(|prev| prev.resumable && prev.size.is_some())
             && m.part_path.as_ref().is_some_and(|p| p.exists());
-        if has_resumable_part {
+        if has_resumable_part && !restart_unvalidated_rotation {
             let has_saved_chunks = match &self.cfg.store {
                 Some(store) => !store.load_completed_chunks(self.cfg.id)?.is_empty(),
                 None => !m.completed_chunks.is_empty(),

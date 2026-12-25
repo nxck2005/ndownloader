@@ -14,8 +14,9 @@ use gpui_kit::component::{
 use gpui_kit::{
     AppContext as _, Entity, Focusable as _, ParentElement as _, Styled as _, Window, div, px,
 };
-use ndownloader_core::DownloadSnapshot;
+use ndownloader_core::grabber::extract_urls;
 use ndownloader_core::store::AppSettings;
+use ndownloader_core::{DownloadSnapshot, PackageId};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -370,6 +371,7 @@ pub fn open_settings_dialog(
 
     let force_http1 = Rc::new(Cell::new(current.force_http1));
     let minimize_to_tray = Rc::new(Cell::new(current.minimize_to_tray));
+    let clipboard_monitor = Rc::new(Cell::new(current.clipboard_monitor));
     let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
     window.open_dialog(cx, move |dialog, _, cx| {
@@ -385,6 +387,8 @@ pub fn open_settings_dialog(
         let h1_ok = force_http1.clone();
         let tray_cb = minimize_to_tray.clone();
         let tray_ok = minimize_to_tray.clone();
+        let clip_cb = clipboard_monitor.clone();
+        let clip_ok = clipboard_monitor.clone();
         let err_ok = error_msg.clone();
         let shell_ok = shell.clone();
         let current_err = error_msg.borrow().clone();
@@ -462,6 +466,14 @@ pub fn open_settings_dialog(
                             }),
                     )
                     .child(
+                        Checkbox::new("settings-clipboard-monitor")
+                            .label("Watch clipboard and send copied URLs to LinkGrabber")
+                            .checked(clip_cb.get())
+                            .on_click(move |checked, _, _| {
+                                clip_cb.set(*checked);
+                            }),
+                    )
+                    .child(
                         div().text_xs().text_color(muted_fg).child(
                             "Changes to concurrency and HTTP/1.1 take effect on next restart.",
                         ),
@@ -526,8 +538,140 @@ pub fn open_settings_dialog(
                     global_speed_limit_bps: speed_bps,
                     force_http1: h1_ok.get(),
                     minimize_to_tray: tray_ok.get(),
+                    clipboard_monitor: clip_ok.get(),
                 };
                 shell_ok.update(cx, |s, cx| s.save_settings(updated, cx));
+                true
+            })
+    });
+}
+
+/// Opens a modal to paste raw text / URLs into LinkGrabber for batch probing.
+pub fn open_paste_grab_dialog(
+    shell: Entity<AppShell>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    let text_input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("Paste URLs, markdown, or text containing http(s):// links")
+    });
+    let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let initial_focus = Cell::new(true);
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if initial_focus.replace(false) {
+            text_input.focus_handle(cx).focus(window, cx);
+        }
+
+        let theme = cx.theme();
+        let muted_fg = theme.muted_foreground;
+        let danger = theme.danger;
+        let text_ok = text_input.clone();
+        let err_ok = error_msg.clone();
+        let shell_ok = shell.clone();
+        let current_err = error_msg.borrow().clone();
+
+        dialog
+            .title("Grab Links")
+            .w(px(520.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("Links are extracted, grouped into packages, and probed before downloading."),
+                    )
+                    .child(Input::new(&text_input).id("grab-paste-input"))
+                    .children(
+                        current_err
+                            .map(|e| div().text_xs().text_color(danger).child(format!("! {e}"))),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        DialogClose::new().child(Button::new("grab-paste-cancel").ghost().label("Cancel")),
+                    )
+                    .child(
+                        DialogAction::new()
+                            .child(Button::new("grab-paste-confirm").primary().label("Grab")),
+                    ),
+            )
+            .on_ok(move |_, _, cx| {
+                let raw = text_ok.read(cx).value().to_string();
+                let urls = extract_urls(&raw);
+                if urls.is_empty() {
+                    *err_ok.borrow_mut() = Some("No valid http:// or https:// URLs found.".into());
+                    return false;
+                }
+                *err_ok.borrow_mut() = None;
+                shell_ok.update(cx, |s, cx| s.grab_urls(urls, true, cx));
+                true
+            })
+    });
+}
+
+/// Opens a modal to rename a LinkGrabber package and change its save folder.
+pub fn open_edit_package_dialog(
+    shell: Entity<AppShell>,
+    pkg_id: PackageId,
+    current_name: String,
+    current_dir: String,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    let name_input = cx.new(|cx| InputState::new(window, cx).default_value(current_name));
+    let dir_input = cx.new(|cx| InputState::new(window, cx).default_value(current_dir));
+    let initial_focus = Cell::new(true);
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if initial_focus.replace(false) {
+            name_input.focus_handle(cx).focus(window, cx);
+        }
+        let muted_fg = cx.theme().muted_foreground;
+        let name_ok = name_input.clone();
+        let dir_ok = dir_input.clone();
+        let shell_ok = shell.clone();
+
+        dialog
+            .title("Edit Package")
+            .w(px(460.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted_fg).child("Package name"))
+                            .child(Input::new(&name_input).id("edit-pkg-name")),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted_fg).child("Save to folder"))
+                            .child(Input::new(&dir_input).id("edit-pkg-dir")),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        DialogClose::new()
+                            .child(Button::new("edit-pkg-cancel").ghost().label("Cancel")),
+                    )
+                    .child(
+                        DialogAction::new()
+                            .child(Button::new("edit-pkg-save").primary().label("Save")),
+                    ),
+            )
+            .on_ok(move |_, _, cx| {
+                let name = name_ok.read(cx).value().trim().to_string();
+                let dir = dir_ok.read(cx).value().trim().to_string();
+                shell_ok.update(cx, |s, cx| {
+                    s.update_grab_package(pkg_id, name, PathBuf::from(dir), cx);
+                });
                 true
             })
     });

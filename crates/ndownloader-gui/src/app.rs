@@ -6,6 +6,7 @@ use crate::dialogs::{
 use crate::format::{
     RateTracker, display_name, human_bytes, human_eta, human_rate, progress_fraction,
 };
+use crate::grabber_view::{render_grabber_action_bar, render_grabber_body};
 use crate::inspector::render_inspector;
 use crate::tray::{TrayAction, TrayHandle};
 use gpui_kit::base::StyledExt as _;
@@ -22,15 +23,19 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, TestSupportExt as _, Window, div, px, uniform_list,
 };
+use ndownloader_core::grabber::{GrabItemId, GrabPackage, LinkGrabber, extract_urls};
 use ndownloader_core::manager::{AddOptions, Manager};
 use ndownloader_core::store::{AppSettings, Store};
-use ndownloader_core::{Category, DownloadId, DownloadSnapshot, DownloadState, RequestSpec};
+use ndownloader_core::{
+    Category, DownloadId, DownloadSnapshot, DownloadState, PackageId, RequestSpec,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(700);
 const STATUS_LIFE: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +76,8 @@ impl NavSection {
 
 pub struct AppShell {
     manager: Manager,
+    grabber: LinkGrabber,
+    rt_handle: Option<tokio::runtime::Handle>,
     store: Store,
     settings: AppSettings,
     tray: Option<Arc<TrayHandle>>,
@@ -82,6 +89,10 @@ pub struct AppShell {
     search_query: String,
     rows: Vec<DownloadSnapshot>,
     visible_indices: Vec<usize>,
+    grab_packages: Vec<GrabPackage>,
+    grab_category_filter: Option<Category>,
+    last_clipboard_text: Option<String>,
+    last_clipboard_poll: Instant,
     selected_id: Option<DownloadId>,
     inspector_open: bool,
     rates: RateTracker,
@@ -90,8 +101,11 @@ pub struct AppShell {
 }
 
 impl AppShell {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         manager: Manager,
+        grabber: LinkGrabber,
+        rt_handle: Option<tokio::runtime::Handle>,
         store: Store,
         settings: AppSettings,
         tray: Option<Arc<TrayHandle>>,
@@ -125,8 +139,11 @@ impl AppShell {
             }
         });
 
+        let now = Instant::now();
         let mut shell = Self {
             manager,
+            grabber,
+            rt_handle,
             store,
             settings,
             tray,
@@ -138,13 +155,17 @@ impl AppShell {
             search_query: String::new(),
             rows: Vec::new(),
             visible_indices: Vec::new(),
+            grab_packages: Vec::new(),
+            grab_category_filter: None,
+            last_clipboard_text: None,
+            last_clipboard_poll: now.checked_sub(CLIPBOARD_POLL_INTERVAL).unwrap_or(now),
             selected_id: None,
             inspector_open: false,
             rates: RateTracker::default(),
             status_banner: None,
             _subscriptions: vec![search_sub],
         };
-        shell.refresh_snapshot(Instant::now());
+        shell.refresh_snapshot(now);
         shell.start_poll_loop(cx);
         shell
     }
@@ -155,8 +176,10 @@ impl AppShell {
                 cx.background_executor().timer(POLL_INTERVAL).await;
                 let keep_going = this
                     .update(cx, |shell, cx| {
+                        let now = Instant::now();
                         shell.poll_tray_actions(cx);
-                        shell.refresh_snapshot(Instant::now());
+                        shell.poll_clipboard(now, cx);
+                        shell.refresh_snapshot(now);
                         cx.notify();
                     })
                     .is_ok();
@@ -166,6 +189,30 @@ impl AppShell {
             }
         })
         .detach();
+    }
+
+    fn poll_clipboard(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if !self.settings.clipboard_monitor {
+            return;
+        }
+        if now.saturating_duration_since(self.last_clipboard_poll) < CLIPBOARD_POLL_INTERVAL {
+            return;
+        }
+        self.last_clipboard_poll = now;
+
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if self.last_clipboard_text.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.last_clipboard_text = Some(text.clone());
+
+        let urls = extract_urls(&text);
+        if !urls.is_empty() {
+            // Silently add to LinkGrabber without switching tabs or stealing focus.
+            self.grab_urls(urls, false, cx);
+        }
     }
 
     fn poll_tray_actions(&mut self, cx: &mut Context<Self>) {
@@ -198,6 +245,7 @@ impl AppShell {
             self.status_banner = None;
         }
         self.rows = self.manager.snapshot();
+        self.grab_packages = self.grabber.snapshot();
         self.rates.update(&self.rows, now);
         self.rebuild_visible();
     }
@@ -301,6 +349,164 @@ impl AppShell {
 
     pub fn settings(&self) -> &AppSettings {
         &self.settings
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    pub fn grab_packages(&self) -> &[GrabPackage] {
+        &self.grab_packages
+    }
+
+    pub fn grab_category_filter(&self) -> Option<Category> {
+        self.grab_category_filter
+    }
+
+    pub fn grabber_total_count(&self) -> usize {
+        self.grab_packages.iter().map(|p| p.items.len()).sum()
+    }
+
+    pub fn grabber_selected_count(&self) -> usize {
+        self.grab_packages
+            .iter()
+            .map(GrabPackage::selected_count)
+            .sum()
+    }
+
+    pub fn set_grab_category_filter(&mut self, cat: Option<Category>, cx: &mut Context<Self>) {
+        self.grab_category_filter = cat;
+        cx.notify();
+    }
+
+    pub fn toggle_clipboard_monitor(&mut self, cx: &mut Context<Self>) {
+        self.settings.clipboard_monitor = !self.settings.clipboard_monitor;
+        let on = self.settings.clipboard_monitor;
+        if let Err(err) = self.store.save_settings(&self.settings) {
+            self.set_status(format!("Failed to save clipboard setting: {err}"), true, cx);
+            return;
+        }
+        if on {
+            self.set_status("Clipboard watch enabled for LinkGrabber", false, cx);
+        } else {
+            self.set_status("Clipboard watch disabled", false, cx);
+        }
+    }
+
+    pub fn grab_urls(&mut self, urls: Vec<String>, switch_tab: bool, cx: &mut Context<Self>) {
+        let dir = self.settings.default_dir.clone();
+        let added = {
+            let _guard = self.rt_handle.as_ref().map(|h| h.enter());
+            self.grabber.submit_urls(urls, dir)
+        };
+        self.grab_packages = self.grabber.snapshot();
+        if switch_tab {
+            self.section = NavSection::LinkGrabber;
+        }
+        if added > 0 {
+            self.set_status(
+                format!("Grabbed {added} link(s) into LinkGrabber"),
+                false,
+                cx,
+            );
+        } else if switch_tab {
+            self.set_status("All pasted links are already in LinkGrabber", false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn update_grab_package(
+        &mut self,
+        pkg_id: PackageId,
+        name: String,
+        dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if !name.is_empty() {
+            self.grabber.rename_package(pkg_id, name);
+        }
+        if !dir.as_os_str().is_empty() {
+            self.grabber.set_package_dir(pkg_id, dir);
+        }
+        self.grab_packages = self.grabber.snapshot();
+        self.set_status("Updated package", false, cx);
+    }
+
+    pub fn toggle_grab_package_collapsed(&mut self, pkg_id: PackageId, cx: &mut Context<Self>) {
+        self.grabber.toggle_package_collapsed(pkg_id);
+        self.grab_packages = self.grabber.snapshot();
+        cx.notify();
+    }
+
+    pub fn set_grab_package_selected(
+        &mut self,
+        pkg_id: PackageId,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.grabber.set_package_selected(pkg_id, selected);
+        self.grab_packages = self.grabber.snapshot();
+        cx.notify();
+    }
+
+    pub fn toggle_grab_item_selected(&mut self, item_id: GrabItemId, cx: &mut Context<Self>) {
+        self.grabber.toggle_item_selected(item_id);
+        self.grab_packages = self.grabber.snapshot();
+        cx.notify();
+    }
+
+    pub fn remove_grab_item(&mut self, item_id: GrabItemId, cx: &mut Context<Self>) {
+        self.grabber.remove_item(item_id);
+        self.grab_packages = self.grabber.snapshot();
+        cx.notify();
+    }
+
+    pub fn remove_grab_package(&mut self, pkg_id: PackageId, cx: &mut Context<Self>) {
+        self.grabber.remove_package(pkg_id);
+        self.grab_packages = self.grabber.snapshot();
+        cx.notify();
+    }
+
+    pub fn clean_grabber(&mut self, cx: &mut Context<Self>) {
+        let removed = self.grabber.remove_offline_and_duplicates();
+        self.grab_packages = self.grabber.snapshot();
+        if removed > 0 {
+            self.set_status(
+                format!("Removed {removed} offline/duplicate link(s)"),
+                false,
+                cx,
+            );
+        } else {
+            self.set_status("No offline or duplicate links to clean", false, cx);
+        }
+    }
+
+    pub fn clear_grabber(&mut self, cx: &mut Context<Self>) {
+        self.grabber.clear();
+        self.grab_packages.clear();
+        self.set_status("Cleared LinkGrabber", false, cx);
+    }
+
+    pub fn start_grabbed_downloads(&mut self, start_paused: bool, cx: &mut Context<Self>) {
+        match self.grabber.start_selected(start_paused) {
+            Ok(0) => self.set_status("No online selected links to start", false, cx),
+            Ok(n) => {
+                self.section = NavSection::AllDownloads;
+                self.refresh_snapshot(Instant::now());
+                let verb = if start_paused {
+                    "Added paused"
+                } else {
+                    "Started"
+                };
+                self.set_status(
+                    format!("{verb} {n} download(s) from LinkGrabber"),
+                    false,
+                    cx,
+                );
+            }
+            Err(err) => self.set_status(format!("Failed to start links: {err}"), true, cx),
+        }
     }
 
     pub fn global_speed_limit_bps(&self) -> u64 {
@@ -578,7 +784,11 @@ impl AppShell {
                         Some(self.count_section(NavSection::Completed)),
                         cx,
                     ))
-                    .child(self.render_nav_item(NavSection::LinkGrabber, Some(0), cx)),
+                    .child(self.render_nav_item(
+                        NavSection::LinkGrabber,
+                        Some(self.grabber_total_count()),
+                        cx,
+                    )),
             )
             .child(
                 v_flex()
@@ -961,27 +1171,7 @@ impl AppShell {
     fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted_fg = cx.theme().muted_foreground;
         if self.section == NavSection::LinkGrabber {
-            return v_flex()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .gap_2()
-                .child(
-                    div()
-                        .text_base()
-                        .font_medium()
-                        .child("LinkGrabber is empty"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(muted_fg)
-                        .child("Clipboard capture and batch package probing arrive in M3."),
-                )
-                .into_any_element();
+            return render_grabber_body(self, cx).into_any_element();
         }
 
         if self.visible_indices.is_empty() {
@@ -1108,18 +1298,26 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let bg = cx.theme().background;
+        let fg = cx.theme().foreground;
 
-        let selected_for_inspector = if self.inspector_open {
-            self.selected_row().cloned()
+        let selected_for_inspector =
+            if self.inspector_open && self.section != NavSection::LinkGrabber {
+                self.selected_row().cloned()
+            } else {
+                None
+            };
+
+        let action_bar = if self.section == NavSection::LinkGrabber {
+            render_grabber_action_bar(self, cx).into_any_element()
         } else {
-            None
+            self.render_action_bar(cx).into_any_element()
         };
 
         h_flex()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(bg)
+            .text_color(fg)
             .child(self.render_sidebar(cx))
             .child(
                 v_flex()
@@ -1127,7 +1325,7 @@ impl Render for AppShell {
                     .h_full()
                     .min_w_0()
                     .child(self.render_toolbar(cx))
-                    .child(self.render_action_bar(cx))
+                    .child(action_bar)
                     .child(self.render_body(cx))
                     .when_some(selected_for_inspector, |this, row| {
                         let ws = self.rates.worker_speeds_of(row.id).to_vec();
@@ -1154,27 +1352,40 @@ mod tests {
     use gpui_kit::base::Root;
     use gpui_kit::component::ActiveTheme as _;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, Entity, TestAppContext, px, size};
+    use gpui_kit::{AppContext as _, ClipboardItem, Entity, TestAppContext, px, size};
+    use ndownloader_core::grabber::LinkGrabber;
     use ndownloader_core::manager::{AddOptions, Manager, ManagerOptions};
     use ndownloader_core::store::{AppSettings, Store};
     use ndownloader_core::{Category, DownloadState, RequestSpec};
     use std::path::PathBuf;
+    use std::time::Instant;
 
-    fn test_manager() -> (Manager, Store) {
+    fn test_manager() -> (Manager, LinkGrabber, Store) {
         let store = Store::open_in_memory().unwrap();
         let manager = Manager::new(ManagerOptions::with_store(store.clone())).unwrap();
-        (manager, store)
+        let grabber = LinkGrabber::new(manager.clone());
+        (manager, grabber, store)
     }
 
     #[gpui_kit::test]
     fn sidebar_navigation_and_theme_toggle_work(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (manager, store) = test_manager();
+        let (manager, grabber, store) = test_manager();
 
         let mut shell: Option<Entity<AppShell>> = None;
         let window = cx.open_window(size(px(1100.), px(680.)), |window, cx| {
-            let view = cx
-                .new(|cx| AppShell::new(manager, store, AppSettings::default(), None, window, cx));
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -1197,7 +1408,7 @@ mod tests {
     #[gpui_kit::test]
     fn row_selection_filtering_and_queue_controls_mutate_manager(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (manager, store) = test_manager();
+        let (manager, grabber, store) = test_manager();
 
         let mut video = AddOptions::new(
             RequestSpec::new("https://example.com/movie.mkv"),
@@ -1218,8 +1429,18 @@ mod tests {
         let mgr_check = manager.clone();
         let mut shell: Option<Entity<AppShell>> = None;
         let window = cx.open_window(size(px(1100.), px(680.)), |window, cx| {
-            let view = cx
-                .new(|cx| AppShell::new(manager, store, AppSettings::default(), None, window, cx));
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -1267,14 +1488,24 @@ mod tests {
     #[gpui_kit::test]
     fn add_url_speed_cap_and_inspector_workflows(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (manager, store) = test_manager();
+        let (manager, grabber, store) = test_manager();
         let mgr_check = manager.clone();
         let store_check = store.clone();
 
         let mut shell: Option<Entity<AppShell>> = None;
         let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
-            let view = cx
-                .new(|cx| AppShell::new(manager, store, AppSettings::default(), None, window, cx));
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -1320,6 +1551,61 @@ mod tests {
             let persisted = store_check.load_settings().unwrap();
             assert!(!persisted.force_http1);
             assert!(!persisted.minimize_to_tray);
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn linkgrabber_clipboard_package_edit_and_move_to_downloads(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let mgr_check = manager.clone();
+
+        let mut settings = AppSettings::default();
+        settings.clipboard_monitor = true;
+
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
+            let view = cx
+                .new(|cx| AppShell::new(manager, grabber, None, store, settings, None, window, cx));
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            // Clipboard monitor collects URLs silently without switching away from AllDownloads.
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                "Grab https://cdn.example/pack/a.zip and https://cdn.example/pack/b.mkv".into(),
+            ));
+            shell.update(cx, |s, cx| s.poll_clipboard(Instant::now(), cx));
+            assert_eq!(shell.read(cx).section, NavSection::AllDownloads);
+            assert_eq!(shell.read(cx).grabber_total_count(), 2);
+
+            // Navigate to LinkGrabber, rename package via modal, then start paused.
+            window.click("nav-linkgrabber", cx);
+            assert_eq!(shell.read(cx).section, NavSection::LinkGrabber);
+            window.render_frame(cx);
+
+            let pkg_id = shell.read(cx).grab_packages()[0].id;
+            window.click(
+                gpui_kit::ElementId::Name(format!("grab-edit-pkg-{}", pkg_id.0).into()),
+                cx,
+            );
+            window.click("edit-pkg-save", cx);
+
+            window.click("grab-start-paused", cx);
+            assert_eq!(shell.read(cx).section, NavSection::AllDownloads);
+            assert_eq!(shell.read(cx).grabber_total_count(), 0);
+            assert_eq!(mgr_check.snapshot().len(), 2);
+            assert!(
+                mgr_check
+                    .snapshot()
+                    .iter()
+                    .all(|r| r.state == DownloadState::Paused)
+            );
         })
         .expect("window update succeeded");
     }

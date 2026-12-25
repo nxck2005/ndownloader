@@ -65,13 +65,13 @@ LinkGrabber and browser integration.
 - **Verify:** headless `gpui-kit` UI tests plus live desktop check on Linux and
   Windows.
 
-### M3 — LinkGrabber *(next)*
+### M3 — LinkGrabber *(done — see `plans/M3_LINKGRABBER.md`)*
 - Opt-in clipboard monitor without stealing focus.
 - Batch URL probing (size, filename, availability, duplicate detection).
 - Package grouping with bulk edit and one-click move to Downloads.
 - **Verify:** core integration tests and headless GUI tests for LinkGrabber.
 
-### M4 — Browser Integration
+### M4 — Browser Integration *(next)*
 - Local IPC server in `ndownloader-gui` (Unix socket on Linux, Named Pipe on
   Windows) with single-instance handoff.
 - `ndownloader-host` native messaging bridge forwarding captures to the GUI.

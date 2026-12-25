@@ -6,7 +6,7 @@ passing and a commit pushed to `main` via `gh`.
 ## Progress Checklist
 
 - [x] **Slice 1 — Core LinkGrabber (`ndownloader-core`):** `grabber.rs` (URL extractor, concurrent batch probing via shared `Client` + `Limiter`, queue/disk duplicate checks, package grouping, rename/dir/selection edits, `start_selected`), `AppSettings.clipboard_monitor` (opt-in, default `false`), and integration tests.
-- [ ] **Slice 2 — LinkGrabber UI & Clipboard Monitor (`ndownloader-gui`):** `grabber_view.rs` (collapsible packages, bulk edit modal, extension/category filters, offline/duplicate cleanup, `Start Selected`, live sidebar badge), opt-in clipboard polling via GPUI `read_from_clipboard` without stealing focus, and headless GPUI tests.
+- [x] **Slice 2 — LinkGrabber UI & Clipboard Monitor (`ndownloader-gui`):** `grabber_view.rs` (collapsible packages, bulk edit modal, extension/category filters, offline/duplicate cleanup, `Start Selected`, live sidebar badge), opt-in clipboard polling via GPUI `read_from_clipboard` without stealing focus, and headless GPUI tests.
 
 ## Core Design (`crates/ndownloader-core/src/grabber.rs`)
 

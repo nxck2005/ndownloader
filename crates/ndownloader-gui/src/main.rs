@@ -5,6 +5,7 @@ extern crate gpui_kit as gpui;
 mod app;
 mod dialogs;
 mod format;
+mod grabber_view;
 mod inspector;
 mod tray;
 
@@ -14,6 +15,7 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Pixels, TaskExt as _, WindowBounds, WindowOptions, px, size,
 };
 use ndownloader_core::client::{ClientOptions, build_client};
+use ndownloader_core::grabber::LinkGrabber;
 use ndownloader_core::manager::{Manager, ManagerOptions};
 use ndownloader_core::store::{Store, default_data_dir};
 use std::sync::Arc;
@@ -68,6 +70,7 @@ fn main() {
     manager_opts.client = Some(client);
 
     let manager = Manager::new(manager_opts).expect("failed to initialize download manager");
+    let grabber = LinkGrabber::new(manager.clone());
     let queue_cancel = CancellationToken::new();
     {
         let _guard = runtime.enter();
@@ -76,6 +79,8 @@ fn main() {
 
     let tray = TrayHandle::try_spawn().map(Arc::new);
     let manager_gui = manager.clone();
+    let grabber_gui = grabber.clone();
+    let rt_handle_gui = runtime.handle().clone();
     let store_gui = store.clone();
     let settings_gui = settings.clone();
     let tray_gui = tray.clone();
@@ -88,6 +93,8 @@ fn main() {
 
             let bounds = default_window_bounds(cx);
             let manager_win = manager_gui.clone();
+            let grabber_win = grabber_gui.clone();
+            let rt_win = rt_handle_gui.clone();
             let store_win = store_gui.clone();
             let settings_win = settings_gui.clone();
             let tray_win = tray_gui.clone();
@@ -99,15 +106,25 @@ fn main() {
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
-                        AppShell::new(manager_win, store_win, settings_win, tray_win, window, cx)
+                        AppShell::new(
+                            manager_win,
+                            grabber_win,
+                            Some(rt_win),
+                            store_win,
+                            settings_win,
+                            tray_win,
+                            window,
+                            cx,
+                        )
                     })
                 },
             )
             .detach_and_log_err(cx);
         });
 
-    // Clean shutdown: drop tray icon, cancel active transfers, and wait for SQLite/`.ndpart` flush.
+    // Clean shutdown: drop tray icon, stop grabber probes, cancel transfers, and flush SQLite.
     drop(tray);
+    grabber.cancel_probes();
     queue_cancel.cancel();
     let _ = runtime.block_on(manager.wait());
 }

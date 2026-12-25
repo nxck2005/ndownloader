@@ -74,6 +74,7 @@ pub struct ServerKnob {
     pub truncate_single_stream_get_to: Option<usize>,
     pub hang_after: Option<usize>,
     pub content_disposition: Option<String>,
+    pub raw_content_disposition: Option<Vec<u8>>,
     pub redirect_from: Option<String>,
     pub redirect_to: Option<String>,
     pub rotating_redirect: bool,
@@ -106,6 +107,7 @@ impl ServerKnob {
             truncate_single_stream_get_to: None,
             hang_after: None,
             content_disposition: None,
+            raw_content_disposition: None,
             redirect_from: None,
             redirect_to: None,
             rotating_redirect: false,
@@ -305,6 +307,7 @@ async fn handle(
         truncate_single_stream_get_to,
         mut hang_after,
         disposition,
+        raw_disposition,
         redirect,
         shared,
     ) = {
@@ -351,6 +354,7 @@ async fn handle(
             st.truncate_single_stream_get_to,
             st.hang_after,
             st.content_disposition.clone(),
+            st.raw_content_disposition.clone(),
             redirect,
             st.shared_inflight.clone(),
         )
@@ -465,7 +469,12 @@ async fn handle(
     if let Some(lm) = last_modified {
         builder = builder.header(LAST_MODIFIED, lm);
     }
-    if let Some(cd) = disposition {
+    if let Some(raw_cd) = raw_disposition {
+        builder = builder.header(
+            CONTENT_DISPOSITION,
+            hyper::header::HeaderValue::from_bytes(&raw_cd).unwrap(),
+        );
+    } else if let Some(cd) = disposition {
         builder = builder.header(CONTENT_DISPOSITION, cd);
     }
 

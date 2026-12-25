@@ -49,12 +49,14 @@ pub async fn probe(
 
     let resolved_url = res.url().as_str().to_string();
     let validator = validator_of(&res);
+    // Decode raw header bytes lossily so servers sending raw UTF-8 in
+    // Content-Disposition are not silently rejected by ASCII-only `to_str()`.
     let disposition = res
         .headers()
         .get(CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok());
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
     let filename = resolve_filename(
-        disposition,
+        disposition.as_deref(),
         &resolved_url,
         spec.suggested_filename.as_deref(),
     );

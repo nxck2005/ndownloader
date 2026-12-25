@@ -15,7 +15,7 @@ use gpui_kit::{
     AppContext as _, Entity, Focusable as _, ParentElement as _, Styled as _, Window, div, px,
 };
 use ndownloader_core::grabber::extract_urls;
-use ndownloader_core::store::AppSettings;
+use ndownloader_core::store::{AppSettings, home_dir};
 use ndownloader_core::{DownloadSnapshot, PackageId, RequestSpec};
 use ndownloader_ipc::BrowserCapture;
 use ndownloader_ipc::install::{install_manifests, sibling_host_binary};
@@ -43,6 +43,40 @@ pub fn parse_urls(raw: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(tokens)
+}
+
+/// Expands a leading `~` / `~/` to the user's home directory and requires an
+/// absolute path so typing `~/Videos` works and relative paths don't silently
+/// save into an unexpected working directory.
+pub fn resolve_folder_input(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Folder path cannot be empty.".to_string());
+    }
+
+    let path = if trimmed == "~" {
+        home_dir().ok_or_else(|| "Could not determine home directory for '~'.".to_string())?
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        let home =
+            home_dir().ok_or_else(|| "Could not determine home directory for '~'.".to_string())?;
+        if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        }
+    } else if trimmed.starts_with('~') {
+        return Err("Only '~/' (your home folder) is supported.".to_string());
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    if !path.is_absolute() {
+        return Err("Folder path must be absolute (or start with ~/ ).".to_string());
+    }
+    Ok(path)
 }
 
 /// Opens the IDM-style Add URL modal dialog.
@@ -181,7 +215,13 @@ pub fn open_add_url_dialog_with_capture(
                 let dir = if dir_str.trim().is_empty() {
                     shell_ok.read(cx).settings().default_dir.clone()
                 } else {
-                    PathBuf::from(dir_str.trim())
+                    match resolve_folder_input(&dir_str) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            *err_ok.borrow_mut() = Some(msg);
+                            return false;
+                        }
+                    }
                 };
                 let suggested = file_in.read(cx).value().trim().to_string();
                 let suggested_opt = (!suggested.is_empty()).then_some(suggested);
@@ -651,10 +691,13 @@ pub fn open_settings_dialog(
             )
             .on_ok(move |_, _, cx| {
                 let dir_val = dir_ok.read(cx).value().trim().to_string();
-                if dir_val.is_empty() {
-                    *err_ok.borrow_mut() = Some("Default download folder cannot be empty.".into());
-                    return false;
-                }
+                let default_dir = match resolve_folder_input(&dir_val) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        *err_ok.borrow_mut() = Some(msg);
+                        return false;
+                    }
+                };
                 let Ok(max_active) = active_ok.read(cx).value().trim().parse::<usize>() else {
                     *err_ok.borrow_mut() = Some("Max active downloads must be 1–32.".into());
                     return false;
@@ -687,7 +730,7 @@ pub fn open_settings_dialog(
 
                 *err_ok.borrow_mut() = None;
                 let updated = AppSettings {
-                    default_dir: PathBuf::from(dir_val),
+                    default_dir,
                     max_active,
                     threads_per_download: threads,
                     global_speed_limit_bps: speed_bps,
@@ -780,15 +823,20 @@ pub fn open_edit_package_dialog(
 ) {
     let name_input = cx.new(|cx| InputState::new(window, cx).default_value(current_name));
     let dir_input = cx.new(|cx| InputState::new(window, cx).default_value(current_dir));
+    let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let initial_focus = Cell::new(true);
 
     window.open_dialog(cx, move |dialog, window, cx| {
         if initial_focus.replace(false) {
             name_input.focus_handle(cx).focus(window, cx);
         }
-        let muted_fg = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let muted_fg = theme.muted_foreground;
+        let danger = theme.danger;
         let name_ok = name_input.clone();
         let dir_ok = dir_input.clone();
+        let err_ok = error_msg.clone();
+        let current_err = error_msg.borrow().clone();
         let shell_ok = shell.clone();
 
         dialog
@@ -808,6 +856,10 @@ pub fn open_edit_package_dialog(
                             .gap_1()
                             .child(div().text_xs().text_color(muted_fg).child("Save to folder"))
                             .child(Input::new(&dir_input).id("edit-pkg-dir")),
+                    )
+                    .children(
+                        current_err
+                            .map(|e| div().text_xs().text_color(danger).child(format!("! {e}"))),
                     ),
             )
             .footer(
@@ -823,9 +875,17 @@ pub fn open_edit_package_dialog(
             )
             .on_ok(move |_, _, cx| {
                 let name = name_ok.read(cx).value().trim().to_string();
-                let dir = dir_ok.read(cx).value().trim().to_string();
+                let dir_raw = dir_ok.read(cx).value().trim().to_string();
+                let dir = match resolve_folder_input(&dir_raw) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        *err_ok.borrow_mut() = Some(msg);
+                        return false;
+                    }
+                };
+                *err_ok.borrow_mut() = None;
                 shell_ok.update(cx, |s, cx| {
-                    s.update_grab_package(pkg_id, name, PathBuf::from(dir), cx);
+                    s.update_grab_package(pkg_id, name, dir, cx);
                 });
                 true
             })
@@ -834,7 +894,9 @@ pub fn open_edit_package_dialog(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_urls;
+    use super::{parse_urls, resolve_folder_input};
+    use ndownloader_core::store::home_dir;
+    use std::path::PathBuf;
 
     #[test]
     fn parse_urls_accepts_batch_and_rejects_bad_schemes() {
@@ -845,5 +907,23 @@ mod tests {
         );
         assert!(parse_urls("   ").is_err());
         assert!(parse_urls("ftp://nope.example/file").is_err());
+    }
+
+    #[test]
+    fn resolve_folder_input_expands_tilde_and_rejects_relative_paths() {
+        if let Some(home) = home_dir() {
+            assert_eq!(resolve_folder_input("~").unwrap(), home);
+            assert_eq!(
+                resolve_folder_input("~/Videos").unwrap(),
+                home.join("Videos")
+            );
+        }
+        assert_eq!(
+            resolve_folder_input("/tmp/downloads").unwrap(),
+            PathBuf::from("/tmp/downloads")
+        );
+        assert!(resolve_folder_input("relative/dir").is_err());
+        assert!(resolve_folder_input("~other/Videos").is_err());
+        assert!(resolve_folder_input("   ").is_err());
     }
 }

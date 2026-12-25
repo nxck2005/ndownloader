@@ -55,6 +55,11 @@ pub fn default_download_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Current user's home directory, when available from the OS.
+pub fn home_dir() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
 /// Input used when inserting a new download into the database.
 #[derive(Clone, Debug)]
 pub struct NewDownloadRecord {

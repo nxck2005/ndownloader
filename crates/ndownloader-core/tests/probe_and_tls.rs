@@ -207,3 +207,23 @@ async fn hanging_error_body_respects_cancel() {
     ));
     assert!(started.elapsed() < Duration::from_millis(800));
 }
+
+#[tokio::test]
+async fn probe_decodes_raw_utf8_content_disposition_bytes() {
+    let mut knob = ServerKnob::ranged(payload(4096));
+    knob.raw_content_disposition =
+        Some("attachment; filename=\"café;2026.pdf\"".as_bytes().to_vec());
+    let srv = FakeServer::start_http(knob).await;
+    let client = build_client(&ClientOptions::default()).unwrap();
+
+    let target = probe(
+        &client,
+        None,
+        &RequestSpec::new(srv.url("/fallback.bin")),
+        DEFAULT_HEADER_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(target.filename, "café;2026.pdf");
+}

@@ -6,6 +6,10 @@ use url::Url;
 
 pub const PART_SUFFIX: &str = ".ndpart";
 
+/// Maximum byte length of a sanitized filename so `stem + " (n)" + ".ndpart"`
+/// stays within the 255-byte filesystem component limit.
+pub const MAX_FILENAME_BYTES: usize = 232;
+
 /// Appends `.ndpart` to a final file path without dropping its existing extension.
 pub fn part_path(final_path: &Path) -> PathBuf {
     let mut os = final_path.as_os_str().to_os_string();
@@ -47,7 +51,7 @@ fn from_disposition(header: &str) -> Option<String> {
     let mut plain: Option<String> = None;
     let mut extended: Option<String> = None;
 
-    for part in header.split(';').skip(1) {
+    for part in split_disposition_params(header).into_iter().skip(1) {
         let Some((raw_key, raw_val)) = part.split_once('=') else {
             continue;
         };
@@ -68,6 +72,32 @@ fn from_disposition(header: &str) -> Option<String> {
     let raw = extended.or(plain)?;
     let clean = sanitize(&raw);
     if clean.is_empty() { None } else { Some(clean) }
+}
+
+/// Splits a header on `;` while ignoring semicolons inside double-quoted strings.
+fn split_disposition_params(header: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in header.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&header[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&header[start..]);
+    parts
 }
 
 fn unquote_disposition_value(val: &str) -> String {
@@ -134,7 +164,7 @@ fn from_url(raw_url: &str) -> Option<String> {
     if clean.is_empty() { None } else { Some(clean) }
 }
 
-/// Reduces an untrusted name to a single safe filename component.
+/// Reduces an untrusted name to a single safe cross-platform filename component.
 ///
 /// Directory portions are stripped *before* removing control characters so a
 /// traversal payload like `../../../.bashrc` becomes `.bashrc`, never `...bashrc`.
@@ -147,22 +177,109 @@ pub fn sanitize(name: &str) -> String {
 
     let filtered: String = base
         .chars()
-        .filter(|&c| {
+        .filter_map(|c| {
             let code = c as u32;
-            code >= 0x20 && code != 0x7f
+            if code < 0x20 || code == 0x7f {
+                return None;
+            }
+            // Replace characters forbidden on Windows filesystems.
+            if matches!(c, ':' | '?' | '*' | '"' | '<' | '>' | '|') {
+                return Some('_');
+            }
+            Some(c)
         })
         .collect();
-    let trimmed = filtered.trim();
+
+    // Strip leading whitespace and trailing dots/spaces (invalid on Windows).
+    let trimmed = filtered.trim_start().trim_end_matches(['.', ' ']);
 
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return String::new();
     }
 
-    Path::new(trimmed)
+    let mut safe = if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+
+    safe = clamp_filename_bytes(&safe, MAX_FILENAME_BYTES);
+    let safe = safe.trim_end_matches(['.', ' ']);
+    if safe.is_empty() || safe == "." || safe == ".." {
+        return String::new();
+    }
+
+    Path::new(safe)
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::to_string)
         .unwrap_or_default()
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn clamp_filename_bytes(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() + 1 < max_bytes && e.len() <= 32);
+
+    if let Some(ext) = ext {
+        let dot_ext = format!(".{ext}");
+        let stem = name.strip_suffix(&dot_ext).unwrap_or(name);
+        if !stem.is_empty() {
+            let max_stem = max_bytes - dot_ext.len();
+            let cut = truncate_utf8(stem, max_stem).trim_end_matches(['.', ' ']);
+            if !cut.is_empty() {
+                return format!("{cut}{dot_ext}");
+            }
+        }
+    }
+
+    truncate_utf8(name, max_bytes).to_string()
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Builds `dir/name` when `index == 0`, or `dir/stem (index).ext` when `index > 0`.
@@ -306,5 +423,40 @@ mod tests {
         fs::write(part_path(&p1), b"partial").unwrap();
         let p2 = unique_path(dir.path(), "file.txt");
         assert_eq!(p2, dir.path().join("file (2).txt"));
+    }
+
+    #[test]
+    fn disposition_quoted_semicolon_windows_names_and_length_clamp() {
+        // Semicolon inside quoted Content-Disposition filename must not split the name.
+        assert_eq!(
+            resolve_filename(
+                Some(r#"attachment; filename="a;b;c.txt"; size=100"#),
+                "http://x/y",
+                None
+            ),
+            "a;b;c.txt"
+        );
+
+        // Windows-forbidden characters, reserved device names, and trailing dots/spaces.
+        assert_eq!(
+            sanitize(r#"my:file*name?"<>|.pdf"#),
+            "my_file_name_____.pdf"
+        );
+        assert_eq!(sanitize("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize("nul"), "_nul");
+        assert_eq!(sanitize("com1.tar.gz"), "_com1.tar.gz");
+        assert_eq!(sanitize("report.pdf. ."), "report.pdf");
+
+        // Long multi-byte UTF-8 filename is clamped on a char boundary keeping its extension,
+        // so numbered copy + `.ndpart` fits within 255 bytes.
+        let long_utf8 = format!("{}.tar.gz", "é".repeat(200));
+        let clamped = sanitize(&long_utf8);
+        assert!(clamped.len() <= MAX_FILENAME_BYTES);
+        assert!(clamped.ends_with(".gz"));
+        let part_len = part_path(&numbered_path(Path::new("/tmp"), &clamped, 999))
+            .file_name()
+            .unwrap()
+            .len();
+        assert!(part_len <= 255, "part filename too long: {part_len} bytes");
     }
 }

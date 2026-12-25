@@ -44,6 +44,19 @@ async fn wait_for_bytes(m: &Manager, id: DownloadId) {
     panic!("download {id:?} never started transferring bytes");
 }
 
+async fn wait_for_completed_chunk(m: &Manager, id: DownloadId) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(row) = m.snapshot().into_iter().find(|r| r.id == id)
+            && !row.progress.completed_chunks.is_empty()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("download {id:?} never flushed a completed chunk");
+}
+
 #[tokio::test]
 async fn manager_shares_one_limiter_and_enforces_max_active() {
     let data = payload(512 * 1024);
@@ -249,7 +262,7 @@ async fn sqlite_restart_recovers_and_resumes_in_progress_download() {
         let cancel1 = CancellationToken::new();
         m1.start(cancel1.clone());
 
-        wait_for_bytes(&m1, id).await;
+        wait_for_completed_chunk(&m1, id).await;
         m1.pause(id).unwrap();
         wait_for_state(&m1, id, |s| *s == DownloadState::Paused).await;
 
@@ -438,7 +451,7 @@ async fn app_quit_saves_running_resumable_and_probing_as_paused_while_user_cance
         let quit_cancel = CancellationToken::new();
         m1.start(quit_cancel.clone());
 
-        wait_for_bytes(&m1, running_id).await;
+        wait_for_completed_chunk(&m1, running_id).await;
         wait_for_bytes(&m1, canceled_id).await;
         // User explicitly cancels `canceled_id`.
         m1.cancel(canceled_id).unwrap();

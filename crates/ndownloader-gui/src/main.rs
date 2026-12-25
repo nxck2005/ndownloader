@@ -7,6 +7,7 @@ mod dialogs;
 mod format;
 mod grabber_view;
 mod inspector;
+mod ipc_server;
 mod tray;
 
 use app::AppShell;
@@ -14,10 +15,14 @@ use gpui_kit::component::Theme;
 use gpui_kit::{
     App, AppContext as _, Bounds, Pixels, TaskExt as _, WindowBounds, WindowOptions, px, size,
 };
+use ipc_server::start_ipc_server;
 use ndownloader_core::client::{ClientOptions, build_client};
 use ndownloader_core::grabber::LinkGrabber;
 use ndownloader_core::manager::{Manager, ManagerOptions};
 use ndownloader_core::store::{Store, default_data_dir};
+use ndownloader_ipc::IpcRequest;
+use ndownloader_ipc::transport::{IPC_PATH_ENV, local_endpoint, send_local_request};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tray::{SingleInstanceLock, TrayHandle};
@@ -26,13 +31,24 @@ fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
     Bounds::centered(None, size(px(1160.), px(720.)), cx)
 }
 
+fn resolve_ipc_endpoint(data_dir: &std::path::Path) -> PathBuf {
+    if let Some(override_path) = std::env::var_os(IPC_PATH_ENV)
+        && !override_path.is_empty()
+    {
+        return PathBuf::from(override_path);
+    }
+    local_endpoint(data_dir)
+}
+
 fn main() {
     let data_dir = default_data_dir();
+    let ipc_endpoint = resolve_ipc_endpoint(&data_dir);
     let lock_path = data_dir.join("ndownloader.lock");
     let _instance_lock = match SingleInstanceLock::try_acquire(&lock_path) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            eprintln!("ndownloader is already running.");
+            // Focus the already-running instance before exiting.
+            let _ = send_local_request(&ipc_endpoint, &IpcRequest::ShowWindow);
             return;
         }
         Err(err) => {
@@ -72,10 +88,17 @@ fn main() {
     let manager = Manager::new(manager_opts).expect("failed to initialize download manager");
     let grabber = LinkGrabber::new(manager.clone());
     let queue_cancel = CancellationToken::new();
-    {
+    let (ipc_inbox, _ipc_guard) = {
         let _guard = runtime.enter();
         manager.start(queue_cancel.clone());
-    }
+        match start_ipc_server(ipc_endpoint, queue_cancel.clone()) {
+            Ok((inbox, guard)) => (Some(inbox), Some(guard)),
+            Err(err) => {
+                eprintln!("ndownloader: failed to start local IPC server: {err}");
+                (None, None)
+            }
+        }
+    };
 
     let tray = TrayHandle::try_spawn().map(Arc::new);
     let manager_gui = manager.clone();
@@ -84,6 +107,7 @@ fn main() {
     let store_gui = store.clone();
     let settings_gui = settings.clone();
     let tray_gui = tray.clone();
+    let mut ipc_inbox_slot = ipc_inbox;
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -98,6 +122,7 @@ fn main() {
             let store_win = store_gui.clone();
             let settings_win = settings_gui.clone();
             let tray_win = tray_gui.clone();
+            let ipc_win = ipc_inbox_slot.take();
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -113,6 +138,7 @@ fn main() {
                             store_win,
                             settings_win,
                             tray_win,
+                            ipc_win,
                             window,
                             cx,
                         )
@@ -122,8 +148,9 @@ fn main() {
             .detach_and_log_err(cx);
         });
 
-    // Clean shutdown: drop tray icon, stop grabber probes, cancel transfers, and flush SQLite.
+    // Clean shutdown: drop tray icon & IPC socket, stop grabber probes, cancel transfers, flush SQLite.
     drop(tray);
+    drop(_ipc_guard);
     grabber.cancel_probes();
     queue_cancel.cancel();
     let _ = runtime.block_on(manager.wait());

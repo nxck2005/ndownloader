@@ -4719,6 +4719,7 @@ version = "0.3.0-dev"
 dependencies = [
  "gpui-kit",
  "ndownloader-core",
+ "ndownloader-ipc",
  "tempfile",
  "tokio",
  "tokio-util",

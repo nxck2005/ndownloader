@@ -16,7 +16,9 @@ use gpui_kit::{
 };
 use ndownloader_core::grabber::extract_urls;
 use ndownloader_core::store::AppSettings;
-use ndownloader_core::{DownloadSnapshot, PackageId};
+use ndownloader_core::{DownloadSnapshot, PackageId, RequestSpec};
+use ndownloader_ipc::BrowserCapture;
+use ndownloader_ipc::install::{install_manifests, sibling_host_binary};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -50,13 +52,41 @@ pub fn open_add_url_dialog(
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
+    open_add_url_dialog_with_capture(shell, default_dir, None, window, cx);
+}
+
+/// Opens the Add URL modal dialog optionally pre-filled from a browser download
+/// capture (carrying filename, cookies, `Referer`, and `User-Agent`).
+pub fn open_add_url_dialog_with_capture(
+    shell: Entity<AppShell>,
+    default_dir: String,
+    capture: Option<BrowserCapture>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    let initial_url = capture.as_ref().map(|c| c.url.clone()).unwrap_or_default();
+    let initial_filename = capture
+        .as_ref()
+        .and_then(|c| c.suggested_filename.clone())
+        .unwrap_or_default();
+    let capture_note = capture.as_ref().map(browser_capture_summary);
+    let title = if capture.is_some() {
+        "Browser Download"
+    } else {
+        "Add Download"
+    };
+
     let url_input = cx.new(|cx| {
         InputState::new(window, cx)
+            .default_value(initial_url)
             .placeholder("https://example.com/file.iso (space-separated for batch)")
     });
     let dir_input = cx.new(|cx| InputState::new(window, cx).default_value(default_dir));
-    let filename_input =
-        cx.new(|cx| InputState::new(window, cx).placeholder("Auto-detect from server"));
+    let filename_input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(initial_filename)
+            .placeholder("Auto-detect from server")
+    });
     let start_paused = Rc::new(Cell::new(false));
     let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let initial_focus = Cell::new(true);
@@ -78,14 +108,20 @@ pub fn open_add_url_dialog(
         let err_view = error_msg.clone();
         let err_ok = error_msg.clone();
         let shell_ok = shell.clone();
+        let capture_ok = capture.clone();
         let current_err = err_view.borrow().clone();
 
         dialog
-            .title("Add Download")
+            .title(title)
             .w(px(520.))
             .child(
                 v_flex()
                     .gap_3()
+                    .children(
+                        capture_note
+                            .clone()
+                            .map(|note| div().text_xs().text_color(muted_fg).child(note)),
+                    )
                     .child(
                         v_flex()
                             .gap_1()
@@ -150,13 +186,55 @@ pub fn open_add_url_dialog(
                 let suggested = file_in.read(cx).value().trim().to_string();
                 let suggested_opt = (!suggested.is_empty()).then_some(suggested);
 
+                let single = urls.len() == 1;
+                let specs: Vec<RequestSpec> = urls
+                    .into_iter()
+                    .map(|url| {
+                        let mut spec = RequestSpec::new(url);
+                        if single {
+                            spec.suggested_filename = suggested_opt.clone();
+                            if let Some(cap) = &capture_ok {
+                                spec.referer = cap.referer.clone();
+                                spec.user_agent = cap.user_agent.clone();
+                                spec.cookies = cap.cookies.clone();
+                            }
+                        }
+                        spec
+                    })
+                    .collect();
+
                 *err_ok.borrow_mut() = None;
                 shell_ok.update(cx, |s, cx| {
-                    s.enqueue_urls(urls, dir, suggested_opt, paused_ok.get(), cx);
+                    s.enqueue_requests(specs, dir, paused_ok.get(), cx);
                 });
                 true
             })
     });
+}
+
+fn browser_capture_summary(cap: &BrowserCapture) -> String {
+    let mut parts = Vec::new();
+    if let Some(browser) = &cap.browser
+        && !browser.trim().is_empty()
+    {
+        parts.push(format!("Captured from {browser}"));
+    } else {
+        parts.push("Captured from browser".to_string());
+    }
+    let mut extras = Vec::new();
+    if cap.cookies.as_deref().is_some_and(|s| !s.is_empty()) {
+        extras.push("cookies");
+    }
+    if cap.referer.as_deref().is_some_and(|s| !s.is_empty()) {
+        extras.push("Referer");
+    }
+    if cap.user_agent.as_deref().is_some_and(|s| !s.is_empty()) {
+        extras.push("User-Agent");
+    }
+    if !extras.is_empty() {
+        parts.push(format!("{} attached", extras.join(", ")));
+    }
+    parts.join(" · ")
 }
 
 const SPEED_PRESETS: [(&str, &str, u64); 5] = [
@@ -372,11 +450,18 @@ pub fn open_settings_dialog(
     let force_http1 = Rc::new(Cell::new(current.force_http1));
     let minimize_to_tray = Rc::new(Cell::new(current.minimize_to_tray));
     let clipboard_monitor = Rc::new(Cell::new(current.clipboard_monitor));
+    let chromium_id_input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("Chromium extension ID (optional; Firefox needs none)")
+    });
+    let browser_status: Rc<RefCell<Option<(String, bool)>>> = Rc::new(RefCell::new(None));
     let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
     window.open_dialog(cx, move |dialog, _, cx| {
         let theme = cx.theme();
         let muted_fg = theme.muted_foreground;
+        let fg = theme.foreground;
+        let border = theme.border;
         let danger = theme.danger;
 
         let dir_ok = dir_input.clone();
@@ -389,6 +474,9 @@ pub fn open_settings_dialog(
         let tray_ok = minimize_to_tray.clone();
         let clip_cb = clipboard_monitor.clone();
         let clip_ok = clipboard_monitor.clone();
+        let chromium_btn_in = chromium_id_input.clone();
+        let browser_status_btn = browser_status.clone();
+        let current_browser_status = browser_status.borrow().clone();
         let err_ok = error_msg.clone();
         let shell_ok = shell.clone();
         let current_err = error_msg.borrow().clone();
@@ -472,6 +560,73 @@ pub fn open_settings_dialog(
                             .on_click(move |checked, _, _| {
                                 clip_cb.set(*checked);
                             }),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child("Browser Integration (Native Messaging host)"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(
+                                                Input::new(&chromium_id_input)
+                                                    .id("settings-chromium-id")
+                                                    .small(),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("settings-install-browser")
+                                            .ghost()
+                                            .small()
+                                            .label("Install Host")
+                                            .on_click(move |_, _, cx| {
+                                                let raw_id =
+                                                    chromium_btn_in.read(cx).value().to_string();
+                                                let id_opt = (!raw_id.trim().is_empty())
+                                                    .then_some(raw_id.as_str());
+                                                let msg = match sibling_host_binary()
+                                                    .and_then(|bin| install_manifests(&bin, id_opt))
+                                                {
+                                                    Ok(report) if report.skipped_chromium_missing_id => (
+                                                        format!(
+                                                            "Installed Firefox manifest ({}). Enter a Chromium extension ID to also register Chrome/Brave/Edge.",
+                                                            report.installed.len()
+                                                        ),
+                                                        false,
+                                                    ),
+                                                    Ok(report) => (
+                                                        format!(
+                                                            "Installed {} browser manifest(s) for Firefox & Chromium.",
+                                                            report.installed.len()
+                                                        ),
+                                                        false,
+                                                    ),
+                                                    Err(err) => {
+                                                        (format!("Install failed: {err}"), true)
+                                                    }
+                                                };
+                                                *browser_status_btn.borrow_mut() = Some(msg);
+                                            }),
+                                    ),
+                            )
+                            .children(current_browser_status.map(|(text, is_err)| {
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_err { danger } else { fg })
+                                    .child(text)
+                            })),
                     )
                     .child(
                         div().text_xs().text_color(muted_fg).child(

@@ -1,13 +1,15 @@
 //! Main `AppShell` view wired directly to `ndownloader_core::manager::Manager`.
 
 use crate::dialogs::{
-    open_add_url_dialog, open_remove_dialog, open_settings_dialog, open_speed_limit_dialog,
+    open_add_url_dialog, open_add_url_dialog_with_capture, open_remove_dialog,
+    open_settings_dialog, open_speed_limit_dialog,
 };
 use crate::format::{
     RateTracker, display_name, human_bytes, human_eta, human_rate, progress_fraction,
 };
 use crate::grabber_view::{render_grabber_action_bar, render_grabber_body};
 use crate::inspector::render_inspector;
+use crate::ipc_server::IpcInbox;
 use crate::tray::{TrayAction, TrayHandle};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -29,6 +31,7 @@ use ndownloader_core::store::{AppSettings, Store};
 use ndownloader_core::{
     Category, DownloadId, DownloadSnapshot, DownloadState, PackageId, RequestSpec,
 };
+use ndownloader_ipc::IpcRequest;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,6 +84,7 @@ pub struct AppShell {
     store: Store,
     settings: AppSettings,
     tray: Option<Arc<TrayHandle>>,
+    ipc_inbox: Option<IpcInbox>,
     minimize_to_tray: Arc<AtomicBool>,
     force_quit: Arc<AtomicBool>,
     window_handle: AnyWindowHandle,
@@ -109,6 +113,7 @@ impl AppShell {
         store: Store,
         settings: AppSettings,
         tray: Option<Arc<TrayHandle>>,
+        ipc_inbox: Option<IpcInbox>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -147,6 +152,7 @@ impl AppShell {
             store,
             settings,
             tray,
+            ipc_inbox,
             minimize_to_tray,
             force_quit,
             window_handle: window.window_handle(),
@@ -171,24 +177,76 @@ impl AppShell {
     }
 
     fn start_poll_loop(&self, cx: &mut Context<Self>) {
+        let window_handle = self.window_handle;
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
-                let keep_going = this
-                    .update(cx, |shell, cx| {
-                        let now = Instant::now();
-                        shell.poll_tray_actions(cx);
-                        shell.poll_clipboard(now, cx);
-                        shell.refresh_snapshot(now);
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !keep_going {
-                    break;
+                let pending_ipc = match this.update(cx, |shell, cx| {
+                    let now = Instant::now();
+                    shell.poll_tray_actions(cx);
+                    shell.poll_clipboard(now, cx);
+                    shell.refresh_snapshot(now);
+                    cx.notify();
+                    shell.drain_ipc_requests()
+                }) {
+                    Ok(reqs) => reqs,
+                    Err(_) => break,
+                };
+
+                if !pending_ipc.is_empty()
+                    && let Some(entity) = this.upgrade()
+                {
+                    let _ = cx.update_window(window_handle, |_, window, cx| {
+                        for req in pending_ipc {
+                            Self::handle_ipc_request(&entity, req, window, cx);
+                        }
+                    });
                 }
             }
         })
         .detach();
+    }
+
+    fn drain_ipc_requests(&self) -> Vec<IpcRequest> {
+        self.ipc_inbox
+            .as_ref()
+            .map(IpcInbox::drain)
+            .unwrap_or_default()
+    }
+
+    pub fn handle_ipc_request(
+        shell: &Entity<Self>,
+        req: IpcRequest,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        match req {
+            IpcRequest::Ping => {}
+            IpcRequest::ShowWindow => {
+                cx.activate(true);
+                window.activate_window();
+            }
+            IpcRequest::CaptureDownload(capture) => {
+                cx.activate(true);
+                window.activate_window();
+                let default_dir = shell
+                    .read(cx)
+                    .settings()
+                    .default_dir
+                    .to_string_lossy()
+                    .to_string();
+                open_add_url_dialog_with_capture(
+                    shell.clone(),
+                    default_dir,
+                    Some(capture),
+                    window,
+                    cx,
+                );
+            }
+            IpcRequest::GrabLinks { urls } => {
+                shell.update(cx, |s, cx| s.grab_urls(urls, false, cx));
+            }
+        }
     }
 
     fn poll_clipboard(&mut self, now: Instant, cx: &mut Context<Self>) {
@@ -557,23 +615,17 @@ impl AppShell {
         }
     }
 
-    pub fn enqueue_urls(
+    pub fn enqueue_requests(
         &mut self,
-        urls: Vec<String>,
+        requests: Vec<RequestSpec>,
         dir: PathBuf,
-        suggested_filename: Option<String>,
         start_paused: bool,
         cx: &mut Context<Self>,
     ) {
-        let single = urls.len() == 1;
         let mut added = 0usize;
         let mut first_id: Option<DownloadId> = None;
 
-        for url in urls {
-            let mut req = RequestSpec::new(url);
-            if single {
-                req.suggested_filename = suggested_filename.clone();
-            }
+        for req in requests {
             let mut opts = AddOptions::new(req, dir.clone());
             opts.start_paused = start_paused;
             match self.manager.add(opts) {
@@ -1382,6 +1434,7 @@ mod tests {
                     store,
                     AppSettings::default(),
                     None,
+                    None,
                     window,
                     cx,
                 )
@@ -1436,6 +1489,7 @@ mod tests {
                     None,
                     store,
                     AppSettings::default(),
+                    None,
                     None,
                     window,
                     cx,
@@ -1502,6 +1556,7 @@ mod tests {
                     store,
                     AppSettings::default(),
                     None,
+                    None,
                     window,
                     cx,
                 )
@@ -1566,8 +1621,11 @@ mod tests {
 
         let mut shell: Option<Entity<AppShell>> = None;
         let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
-            let view = cx
-                .new(|cx| AppShell::new(manager, grabber, None, store, settings, None, window, cx));
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager, grabber, None, store, settings, None, None, window, cx,
+                )
+            });
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -1606,6 +1664,80 @@ mod tests {
                     .iter()
                     .all(|r| r.state == DownloadState::Paused)
             );
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn browser_capture_opens_prefilled_dialog_and_grab_links_is_silent(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let mgr_check = manager.clone();
+
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            // GrabLinks updates LinkGrabber silently without leaving AllDownloads.
+            AppShell::handle_ipc_request(
+                &shell,
+                ndownloader_ipc::IpcRequest::GrabLinks {
+                    urls: vec!["https://files.example/pack/item1.zip".into()],
+                },
+                window,
+                cx,
+            );
+            assert_eq!(shell.read(cx).section, NavSection::AllDownloads);
+            assert_eq!(shell.read(cx).grabber_total_count(), 1);
+
+            // CaptureDownload pops the pre-filled Add URL modal carrying cookies, Referer, and UA.
+            AppShell::handle_ipc_request(
+                &shell,
+                ndownloader_ipc::IpcRequest::CaptureDownload(ndownloader_ipc::BrowserCapture {
+                    url: "https://cdn.example/private/release.iso".into(),
+                    suggested_filename: Some("release.iso".into()),
+                    referer: Some("https://cdn.example/downloads".into()),
+                    user_agent: Some("Firefox/135.0".into()),
+                    cookies: Some("session=tok123".into()),
+                    mime_type: Some("application/octet-stream".into()),
+                    browser: Some("firefox".into()),
+                }),
+                window,
+                cx,
+            );
+            window.click("add-start-paused", cx);
+            window.click("add-confirm", cx);
+
+            let snaps = mgr_check.snapshot();
+            assert_eq!(snaps.len(), 1);
+            let req = &snaps[0].request;
+            assert_eq!(req.url, "https://cdn.example/private/release.iso");
+            assert_eq!(req.suggested_filename.as_deref(), Some("release.iso"));
+            assert_eq!(
+                req.referer.as_deref(),
+                Some("https://cdn.example/downloads")
+            );
+            assert_eq!(req.user_agent.as_deref(), Some("Firefox/135.0"));
+            assert_eq!(req.cookies.as_deref(), Some("session=tok123"));
         })
         .expect("window update succeeded");
     }

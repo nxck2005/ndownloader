@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 gpui-kit.workspace = true
 ndownloader-core.workspace = true
+ndownloader-ipc.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tray-icon.workspace = true

@@ -1,0 +1,301 @@
+mod common;
+
+use common::{FakeServer, InflightCounter, ServerKnob, payload};
+use ndownloader_core::filename::part_path;
+use ndownloader_core::manager::{AddOptions, Manager, ManagerOptions};
+use ndownloader_core::store::Store;
+use ndownloader_core::{CoreError, DownloadId, DownloadState, RequestSpec};
+use std::fs;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+fn add_opts(url: String, dir: &std::path::Path) -> AddOptions {
+    let mut opts = AddOptions::new(RequestSpec::new(url), dir.to_path_buf());
+    opts.threads = Some(4);
+    opts.chunk_size_override = Some(64 * 1024);
+    opts
+}
+
+async fn wait_for_state(m: &Manager, id: DownloadId, pred: impl Fn(&DownloadState) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(row) = m.snapshot().into_iter().find(|r| r.id == id)
+            && pred(&row.state)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("download {id:?} did not reach expected state");
+}
+
+async fn wait_for_bytes(m: &Manager, id: DownloadId) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(row) = m.snapshot().into_iter().find(|r| r.id == id)
+            && row.output_path.is_some()
+            && row.progress.done > 0
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("download {id:?} never started transferring bytes");
+}
+
+#[tokio::test]
+async fn manager_shares_one_limiter_and_enforces_max_active() {
+    let data = payload(512 * 1024);
+    let shared = InflightCounter::new();
+
+    let mut k1 = ServerKnob::ranged(data.clone());
+    k1.delay = Duration::from_millis(10);
+    k1.shared_inflight = Some(Arc::clone(&shared));
+    let s1 = FakeServer::start_http(k1).await;
+
+    let mut k2 = ServerKnob::ranged(data.clone());
+    k2.delay = Duration::from_millis(10);
+    k2.shared_inflight = Some(Arc::clone(&shared));
+    let s2 = FakeServer::start_http(k2).await;
+
+    let mut opts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+    opts.max_active = 2;
+    opts.max_conns = 3;
+    opts.per_host = 8;
+    let m = Manager::new(opts).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..4 {
+        let srv = if i % 2 == 0 { &s1 } else { &s2 };
+        m.add(add_opts(srv.url(&format!("/f{i}.bin")), dir.path()))
+            .unwrap();
+    }
+
+    let cancel = CancellationToken::new();
+    let m_poll = m.clone();
+    let poll_stop = CancellationToken::new();
+    let poll_stop_bg = poll_stop.clone();
+    let peak_task = tokio::spawn(async move {
+        let mut peak = 0usize;
+        while !poll_stop_bg.is_cancelled() {
+            let active = m_poll
+                .snapshot()
+                .into_iter()
+                .filter(|r| r.state == DownloadState::Running)
+                .count();
+            peak = peak.max(active);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        peak
+    });
+
+    m.start(cancel.clone());
+    m.wait().await.unwrap();
+    poll_stop.cancel();
+    let peak_active = peak_task.await.unwrap();
+    cancel.cancel();
+
+    assert!(peak_active <= 2, "peak active {peak_active} > 2");
+    assert!(shared.peak() <= 3, "global inflight {} > 3", shared.peak());
+    for row in m.snapshot() {
+        assert_eq!(row.state, DownloadState::Done);
+        assert_eq!(fs::read(row.output_path.unwrap()).unwrap(), data);
+    }
+}
+
+#[tokio::test]
+async fn manager_pause_frees_slot_cancel_and_retry_work_and_done_retry_forks() {
+    let data = payload(1024 * 1024);
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(30);
+    let srv = FakeServer::start_http(knob).await;
+
+    let mut opts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+    opts.max_active = 1;
+    let m = Manager::new(opts).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    let first = m.add(add_opts(srv.url("/first.bin"), dir.path())).unwrap();
+    let second = m.add(add_opts(srv.url("/second.bin"), dir.path())).unwrap();
+
+    let cancel = CancellationToken::new();
+    m.start(cancel.clone());
+
+    wait_for_bytes(&m, first).await;
+    m.pause(first).unwrap();
+    wait_for_state(&m, first, |s| *s == DownloadState::Paused).await;
+
+    // Second must acquire the freed slot and complete while first stays paused.
+    srv.state.lock().unwrap().delay = Duration::ZERO;
+    wait_for_state(&m, second, |s| *s == DownloadState::Done).await;
+
+    // Resume first and verify byte-exact completion.
+    m.resume(first).unwrap();
+    wait_for_state(&m, first, |s| *s == DownloadState::Done).await;
+    m.wait().await.unwrap();
+
+    let second_path = m
+        .snapshot()
+        .into_iter()
+        .find(|r| r.id == second)
+        .unwrap()
+        .output_path
+        .unwrap();
+    assert_eq!(fs::read(&second_path).unwrap(), data);
+
+    // Retrying a Done download forks into "second (1).bin" without touching original.
+    m.retry(second).unwrap();
+    wait_for_state(&m, second, |s| *s == DownloadState::Done).await;
+    let forked_path = m
+        .snapshot()
+        .into_iter()
+        .find(|r| r.id == second)
+        .unwrap()
+        .output_path
+        .unwrap();
+    assert_ne!(forked_path, second_path);
+    assert_eq!(forked_path, dir.path().join("second (1).bin"));
+    assert_eq!(fs::read(&second_path).unwrap(), data);
+    assert_eq!(fs::read(&forked_path).unwrap(), data);
+
+    // Cancel a running download, then retry it to completion (no sticky cancel).
+    srv.state.lock().unwrap().delay = Duration::from_millis(30);
+    let third = m.add(add_opts(srv.url("/third.bin"), dir.path())).unwrap();
+    wait_for_bytes(&m, third).await;
+    m.cancel(third).unwrap();
+    wait_for_state(&m, third, |s| *s == DownloadState::Canceled).await;
+
+    srv.state.lock().unwrap().delay = Duration::ZERO;
+    m.retry(third).unwrap();
+    wait_for_state(&m, third, |s| *s == DownloadState::Done).await;
+    let third_path = m
+        .snapshot()
+        .into_iter()
+        .find(|r| r.id == third)
+        .unwrap()
+        .output_path
+        .unwrap();
+    assert_eq!(fs::read(third_path).unwrap(), data);
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn manager_continues_after_failure_removes_files_and_rejects_unknown_id() {
+    let data = payload(256 * 1024);
+    let srv = FakeServer::start_http(ServerKnob::ranged(data.clone())).await;
+
+    let mut opts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+    opts.max_active = 1;
+    opts.max_retries = 0;
+    let m = Manager::new(opts).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    let bad = m
+        .add(add_opts("http://127.0.0.1:1/nope.bin".into(), dir.path()))
+        .unwrap();
+    let good = m.add(add_opts(srv.url("/good.bin"), dir.path())).unwrap();
+
+    let cancel = CancellationToken::new();
+    m.start(cancel.clone());
+    assert!(m.wait().await.is_err());
+
+    let snaps = m.snapshot();
+    let bad_row = snaps.iter().find(|r| r.id == bad).unwrap();
+    let good_row = snaps.iter().find(|r| r.id == good).unwrap();
+    assert!(matches!(bad_row.state, DownloadState::Failed { .. }));
+    assert_eq!(good_row.state, DownloadState::Done);
+    let good_path = good_row.output_path.clone().unwrap();
+    assert_eq!(fs::read(&good_path).unwrap(), data);
+
+    // Remove deletes DB row and file on disk.
+    m.remove(good, true).unwrap();
+    assert!(!good_path.exists());
+    assert!(m.snapshot().iter().all(|r| r.id != good));
+
+    // Unknown ID errors cleanly across controls.
+    let bogus = DownloadId(9999);
+    assert!(matches!(m.pause(bogus), Err(CoreError::NoSuchDownload(_))));
+    assert!(matches!(m.resume(bogus), Err(CoreError::NoSuchDownload(_))));
+    assert!(matches!(m.retry(bogus), Err(CoreError::NoSuchDownload(_))));
+    assert!(matches!(m.cancel(bogus), Err(CoreError::NoSuchDownload(_))));
+    assert!(matches!(
+        m.remove(bogus, false),
+        Err(CoreError::NoSuchDownload(_))
+    ));
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn sqlite_restart_recovers_and_resumes_in_progress_download() {
+    let data = payload(1024 * 1024); // 16 chunks
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(25);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ndownloader.sqlite");
+
+    let id;
+    let partial_final;
+    {
+        let store = Store::open(&db_path).unwrap();
+        let m1 = Manager::new(ManagerOptions::with_store(store)).unwrap();
+        id = m1
+            .add(add_opts(srv.url("/survive.bin"), dir.path()))
+            .unwrap();
+        let cancel1 = CancellationToken::new();
+        m1.start(cancel1.clone());
+
+        wait_for_bytes(&m1, id).await;
+        m1.pause(id).unwrap();
+        wait_for_state(&m1, id, |s| *s == DownloadState::Paused).await;
+
+        let snap = m1.snapshot().into_iter().find(|r| r.id == id).unwrap();
+        partial_final = snap.output_path.unwrap();
+        assert!(part_path(&partial_final).exists());
+        assert!(!partial_final.exists());
+
+        cancel1.cancel();
+        m1.wait().await.unwrap_or(());
+    }
+
+    // Reopen a brand new Manager on the same SQLite DB and resume.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.delay = Duration::ZERO;
+        st.served = 0;
+    }
+    let store2 = Store::open(&db_path).unwrap();
+    let m2 = Manager::new(ManagerOptions::with_store(store2)).unwrap();
+    let restored = m2.snapshot().into_iter().find(|r| r.id == id).unwrap();
+    assert_eq!(restored.state, DownloadState::Paused);
+    assert!(restored.progress.done > 0);
+
+    let cancel2 = CancellationToken::new();
+    m2.start(cancel2.clone());
+    m2.resume(id).unwrap();
+    m2.wait().await.unwrap();
+    cancel2.cancel();
+
+    let final_snap = m2.snapshot().into_iter().find(|r| r.id == id).unwrap();
+    assert_eq!(final_snap.state, DownloadState::Done);
+    assert_eq!(final_snap.output_path.unwrap(), partial_final);
+    assert!(!part_path(&partial_final).exists());
+    assert_eq!(fs::read(&partial_final).unwrap(), data);
+    assert!(
+        srv.state.lock().unwrap().served < 17,
+        "restarted manager refetched already completed chunks"
+    );
+
+    // Live per-download speed limit persists across restarts and global cap updates live.
+    m2.set_global_speed_limit_bps(200_000);
+    assert_eq!(m2.global_speed_limit_bps(), 200_000);
+    m2.set_download_speed_limit_bps(id, 123_456).unwrap();
+    let store3 = Store::open(&db_path).unwrap();
+    let m3 = Manager::new(ManagerOptions::with_store(store3)).unwrap();
+    let reloaded = m3.snapshot().into_iter().find(|r| r.id == id).unwrap();
+    assert_eq!(reloaded.speed_limit_bps, 123_456);
+}

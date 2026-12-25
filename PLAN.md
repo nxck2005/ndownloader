@@ -38,13 +38,13 @@ LinkGrabber and browser integration.
 
 ## Open Beta Milestones
 
-### M0 — Transition and Workspace Scaffold *(current)*
+### M0 — Transition and Workspace Scaffold *(done)*
 - Archive Go codebase on `legacy-go` branch and `v0.2-go` tag.
 - Set up Cargo workspace (`core`, `ipc`, `gui`, `host`) and docs.
 - Build a minimal `gpui-kit` desktop shell with a headless UI test.
 - **Verify:** workspace compiles and tests pass.
 
-### M1 — `ndownloader-core` Engine
+### M1 — `ndownloader-core` Engine *(done — see `plans/M1_ENGINE.md`)*
 - Async HTTP probe (`RequestSpec` headers, cookies, `Referer`, `User-Agent`),
   safe filename sanitization, `UniquePath`, and adaptive chunk planning.
 - Parallel ranged workers (`pwrite`/`seek_write`) and single-stream fallback,
@@ -57,7 +57,7 @@ LinkGrabber and browser integration.
   resume, `.ndpart` rename, speed limits, categories, `Remove`, and HTTP/1.1
   ALPN against TLS HTTP/2.
 
-### M2 — IDM-Style GPUI Desktop App
+### M2 — IDM-Style GPUI Desktop App *(next)*
 - Category sidebar, virtualized download table, toolbar + speed-limit control,
   Add-URL modal, and collapsible segment/worker inspector.
 - Pause/resume/cancel/retry/remove actions, search/filter, dark/light theme,

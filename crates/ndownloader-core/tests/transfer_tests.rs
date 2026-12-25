@@ -654,3 +654,95 @@ async fn stall_watchdog_ignores_limiter_wait_time() {
     assert!(start.elapsed() >= Duration::from_millis(400));
     assert_eq!(fs::read(d.info().1.unwrap()).unwrap(), data);
 }
+
+#[tokio::test]
+async fn cookies_and_auth_are_not_sent_to_different_origin_after_redirect() {
+    let data = payload(256 * 1024);
+    let srv_cdn = FakeServer::start_http(ServerKnob::ranged(data.clone())).await;
+    let srv_cdn_single = FakeServer::start_http(ServerKnob::single_stream(data.clone())).await;
+
+    let mut redir_ranged = ServerKnob::ranged(Vec::new());
+    redir_ranged.redirect_from = Some("/private.bin".into());
+    redir_ranged.redirect_to = Some(srv_cdn.url("/public.bin"));
+    let srv_origin = FakeServer::start_http(redir_ranged).await;
+
+    let mut redir_single = ServerKnob::ranged(Vec::new());
+    redir_single.redirect_from = Some("/private-single.bin".into());
+    redir_single.redirect_to = Some(srv_cdn_single.url("/public-single.bin"));
+    let srv_origin_single = FakeServer::start_http(redir_single).await;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Ranged cross-origin redirect
+    let mut spec = RequestSpec::new(srv_origin.url("/private.bin"));
+    spec.cookies = Some("session=supersecret".into());
+    spec.referer = Some("https://app.example/dl".into());
+    spec.user_agent = Some("ndownloader-test/1.0".into());
+    spec.headers
+        .push(("Authorization".into(), "Bearer tok123".into()));
+    spec.headers
+        .push(("X-Api-Key".into(), "apikey-secret".into()));
+
+    let mut cfg = test_config(1, spec.url.clone(), dir.path());
+    cfg.request = spec;
+    let d = Download::new(cfg);
+    d.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(fs::read(d.info().1.unwrap()).unwrap(), data);
+
+    // Origin received cookies & Authorization on initial request.
+    {
+        let origin_hdrs = &srv_origin.state.lock().unwrap().all_headers;
+        assert!(
+            origin_hdrs[0]
+                .iter()
+                .any(|(k, v)| k == "cookie" && v == "session=supersecret")
+        );
+        assert!(
+            origin_hdrs[0]
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer tok123")
+        );
+    }
+
+    // Different-origin CDN must NEVER receive cookie, authorization, or x-api-key on any worker request!
+    {
+        let cdn_hdrs = &srv_cdn.state.lock().unwrap().all_headers;
+        assert!(
+            cdn_hdrs.len() >= 2,
+            "expected probe + worker requests on CDN"
+        );
+        for (idx, req_hdrs) in cdn_hdrs.iter().enumerate() {
+            assert!(
+                !req_hdrs.iter().any(|(k, _)| k == "cookie"),
+                "CDN request #{idx} leaked Cookie header: {req_hdrs:?}"
+            );
+            assert!(
+                !req_hdrs.iter().any(|(k, _)| k == "authorization"),
+                "CDN request #{idx} leaked Authorization header: {req_hdrs:?}"
+            );
+            if idx > 0 {
+                // Worker requests must also strip custom sensitive headers like X-Api-Key.
+                assert!(
+                    !req_hdrs.iter().any(|(k, _)| k == "x-api-key"),
+                    "CDN worker request #{idx} leaked X-Api-Key header: {req_hdrs:?}"
+                );
+            }
+        }
+    }
+
+    // Single-stream cross-origin redirect must also omit credentials.
+    let mut spec2 = RequestSpec::new(srv_origin_single.url("/private-single.bin"));
+    spec2.cookies = Some("session=single-secret".into());
+    spec2
+        .headers
+        .push(("Authorization".into(), "Bearer single-tok".into()));
+    let mut cfg2 = test_config(2, spec2.url.clone(), dir.path());
+    cfg2.request = spec2;
+    let d2 = Download::new(cfg2);
+    d2.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(fs::read(d2.info().1.unwrap()).unwrap(), data);
+    for req_hdrs in &srv_cdn_single.state.lock().unwrap().all_headers {
+        assert!(!req_hdrs.iter().any(|(k, _)| k == "cookie"));
+        assert!(!req_hdrs.iter().any(|(k, _)| k == "authorization"));
+    }
+}

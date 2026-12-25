@@ -617,6 +617,10 @@ impl ManagerInner {
                         it.user_canceled = None;
                         it.delete_after_run = None;
                         it.state = next_state.clone();
+                        if next_state == DownloadState::Done {
+                            it.request.cookies = None;
+                            download.clear_cookies();
+                        }
                         let _ = inner.store.update_state(id, &next_state);
                         false
                     } else {

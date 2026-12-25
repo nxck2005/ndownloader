@@ -4,8 +4,8 @@ use crate::client::{Limiter, host_of};
 use crate::filename::resolve_filename;
 use crate::{CoreError, DownloadTarget, RequestSpec};
 use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, HeaderName, HeaderValue,
-    IF_RANGE, LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, HeaderName,
+    HeaderValue, IF_RANGE, LAST_MODIFIED, PROXY_AUTHORIZATION, RANGE, REFERER, USER_AGENT,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use std::time::Duration;
@@ -89,7 +89,7 @@ async fn send_probe(
     header_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Response, CoreError> {
-    let mut req = apply_request_headers(client.get(&spec.url), spec);
+    let mut req = apply_request_headers(client.get(&spec.url), spec, &spec.url);
     if ranged {
         req = req.header(RANGE, "bytes=0-0");
     }
@@ -108,14 +108,46 @@ async fn send_probe(
     }
 }
 
+/// Returns `true` only when `a` and `b` share scheme, host, and effective port.
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (Url::parse(a), Url::parse(b)) else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ua.host_str().map(str::to_ascii_lowercase) == ub.host_str().map(str::to_ascii_lowercase)
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+fn is_sensitive_header(name: &HeaderName) -> bool {
+    *name == AUTHORIZATION
+        || *name == PROXY_AUTHORIZATION
+        || *name == COOKIE
+        || matches!(
+            name.as_str(),
+            "cookie2" | "x-api-key" | "x-auth-token" | "x-csrf-token" | "x-xsrf-token"
+        )
+}
+
 /// Applies browser/user headers from `spec` while always enforcing
 /// `Accept-Encoding: identity` so byte ranges are never transparently decoded.
-pub(crate) fn apply_request_headers(mut req: RequestBuilder, spec: &RequestSpec) -> RequestBuilder {
+///
+/// Cookies, `Authorization`, and other sensitive custom headers are attached
+/// only when `target_url` has the same origin (scheme, host, and port) as
+/// `spec.url`, preventing credential leaks after cross-origin redirects.
+pub(crate) fn apply_request_headers(
+    mut req: RequestBuilder,
+    spec: &RequestSpec,
+    target_url: &str,
+) -> RequestBuilder {
+    let allow_credentials = same_origin(&spec.url, target_url);
     for (k, v) in &spec.headers {
         let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
             continue;
         };
         if name == ACCEPT_ENCODING || name == RANGE || name == IF_RANGE {
+            continue;
+        }
+        if !allow_credentials && is_sensitive_header(&name) {
             continue;
         }
         if let Ok(value) = HeaderValue::from_str(v) {
@@ -132,7 +164,8 @@ pub(crate) fn apply_request_headers(mut req: RequestBuilder, spec: &RequestSpec)
     {
         req = req.header(USER_AGENT, val);
     }
-    if let Some(cookies) = &spec.cookies
+    if allow_credentials
+        && let Some(cookies) = &spec.cookies
         && let Ok(val) = HeaderValue::from_str(cookies)
     {
         req = req.header(COOKIE, val);

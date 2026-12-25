@@ -490,3 +490,67 @@ async fn app_quit_saves_running_resumable_and_probing_as_paused_while_user_cance
     cancel2.cancel();
     let _ = m2.wait().await;
 }
+
+#[tokio::test]
+async fn done_download_scrubs_cookies_from_sqlite_and_restricts_db_permissions() {
+    let data = payload(64 * 1024);
+    let srv = FakeServer::start_http(ServerKnob::ranged(data.clone())).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("appdata");
+    let db_path = db_dir.join("ndownloader.sqlite");
+
+    // Pre-create with overly permissive modes on Unix to verify existing files are tightened too.
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::write(&db_path, b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let store = Store::open(&db_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(&db_dir).unwrap().permissions().mode() & 0o777;
+        let db_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "data dir should be owner-only 0700");
+        assert_eq!(db_mode, 0o600, "sqlite file should be owner-only 0600");
+    }
+
+    let m = Manager::new(ManagerOptions::with_store(store.clone())).unwrap();
+    let mut req = RequestSpec::new(srv.url("/secret.bin"));
+    req.cookies = Some("session=keep-until-done".into());
+    let mut opts = AddOptions::new(req, dir.path().to_path_buf());
+    opts.threads = Some(2);
+    let id = m.add(opts).unwrap();
+
+    // While queued, cookie is present in SQLite so resume/restart before completion works.
+    assert_eq!(
+        store
+            .load_download(id)
+            .unwrap()
+            .unwrap()
+            .request
+            .cookies
+            .as_deref(),
+        Some("session=keep-until-done")
+    );
+
+    let cancel = CancellationToken::new();
+    m.start(cancel.clone());
+    m.wait().await.unwrap();
+    cancel.cancel();
+
+    // Once Done, cookies must be removed from both SQLite and in-memory snapshots.
+    assert_eq!(
+        store.load_download(id).unwrap().unwrap().request.cookies,
+        None
+    );
+    let snap = m.snapshot().into_iter().find(|r| r.id == id).unwrap();
+    assert_eq!(snap.state, DownloadState::Done);
+    assert_eq!(snap.request.cookies, None);
+}

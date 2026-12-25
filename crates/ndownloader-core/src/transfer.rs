@@ -91,6 +91,7 @@ pub struct Download {
     prog: Arc<Progress>,
     paused: Arc<AtomicBool>,
     stalled: Arc<AtomicBool>,
+    cookies_cleared: Arc<AtomicBool>,
     meta: Arc<Mutex<TransferMeta>>,
 }
 
@@ -167,8 +168,22 @@ impl Download {
             prog,
             paused: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
+            cookies_cleared: Arc::new(AtomicBool::new(false)),
             meta: Arc::new(Mutex::new(meta)),
         }
+    }
+
+    fn effective_request(&self) -> RequestSpec {
+        let mut req = self.cfg.request.clone();
+        if self.cookies_cleared.load(Ordering::SeqCst) {
+            req.cookies = None;
+        }
+        req
+    }
+
+    /// Drops cached cookies from memory once the download is finished.
+    pub fn clear_cookies(&self) {
+        self.cookies_cleared.store(true, Ordering::SeqCst);
     }
 
     pub fn progress_snapshot(&self) -> DownloadProgress {
@@ -278,10 +293,11 @@ impl Download {
             meta: Arc::clone(&self.meta),
         };
 
+        let req_spec = self.effective_request();
         let target = match probe(
             &self.cfg.client,
             self.cfg.limiter.as_ref(),
-            &self.cfg.request,
+            &req_spec,
             self.cfg.header_timeout,
             &inner_cancel,
         )
@@ -478,8 +494,12 @@ impl Download {
         };
         let _io_guard = ActiveIoGuard::enter(active_io);
 
-        let req =
-            apply_request_headers(self.cfg.client.get(&target.resolved_url), &self.cfg.request);
+        let req_spec = self.effective_request();
+        let req = apply_request_headers(
+            self.cfg.client.get(&target.resolved_url),
+            &req_spec,
+            &target.resolved_url,
+        );
         let mut res = send_with_header_timeout(req, self.cfg.header_timeout, cancel).await?;
         if !res.status().is_success() {
             let status = res.status().as_u16();
@@ -614,6 +634,7 @@ impl Download {
             self.cfg.store.clone(),
         ));
 
+        let req_spec = self.effective_request();
         let mut join_set = JoinSet::new();
         for worker_id in 0..worker_count {
             let ctx = WorkerCtx {
@@ -621,7 +642,7 @@ impl Download {
                 file: Arc::clone(&file),
                 target: target.clone(),
                 target_host: target_host.clone(),
-                request: self.cfg.request.clone(),
+                request: req_spec.clone(),
                 client: self.cfg.client.clone(),
                 limiter: self.cfg.limiter.clone(),
                 global_speed: self.cfg.global_speed.clone(),
@@ -833,8 +854,12 @@ async fn try_chunk(ctx: &WorkerCtx, chunk: Chunk) -> (u64, Result<(), CoreError>
     };
     let _io_guard = ActiveIoGuard::enter(&ctx.active_io);
 
-    let mut req = apply_request_headers(ctx.client.get(&ctx.target.resolved_url), &ctx.request)
-        .header(RANGE, format!("bytes={}-{}", chunk.start, chunk.end));
+    let mut req = apply_request_headers(
+        ctx.client.get(&ctx.target.resolved_url),
+        &ctx.request,
+        &ctx.target.resolved_url,
+    )
+    .header(RANGE, format!("bytes={}-{}", chunk.start, chunk.end));
     if let Some(validator) = &ctx.target.validator {
         // If-Range turns a changed remote entity into 200 OK instead of silently
         // splicing bytes from two versions of the file.

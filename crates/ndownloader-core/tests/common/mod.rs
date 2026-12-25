@@ -86,6 +86,7 @@ pub struct ServerKnob {
     pub accept_encodings: Vec<String>,
     pub http_versions: Vec<Version>,
     pub last_headers: Vec<(String, String)>,
+    pub all_headers: Vec<Vec<(String, String)>>,
 }
 
 impl ServerKnob {
@@ -116,6 +117,7 @@ impl ServerKnob {
             accept_encodings: Vec::new(),
             http_versions: Vec::new(),
             last_headers: Vec::new(),
+            all_headers: Vec::new(),
         }
     }
 
@@ -315,7 +317,8 @@ async fn handle(
         }
         st.accept_encodings.push(ae.clone());
         st.http_versions.push(version);
-        st.last_headers = headers_vec;
+        st.last_headers = headers_vec.clone();
+        st.all_headers.push(headers_vec);
 
         let mut etag = st.etag.clone();
         if st.change_etag_after > 0 && n > st.change_etag_after {

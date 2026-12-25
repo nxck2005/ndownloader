@@ -91,16 +91,20 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens (or creates) a SQLite database at `path`, applies schema, and
-    /// recovers rows left active by an unclean shutdown.
+    /// Opens (or creates) a SQLite database at `path`, restricts directory and
+    /// database permissions to owner-only on Unix, applies schema, and recovers
+    /// rows left active by an unclean shutdown.
     pub fn open(path: &Path) -> Result<Self, CoreError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
+            restrict_dir_permissions(parent);
         }
         let conn = Connection::open(path)?;
-        Self::init(conn)
+        let store = Self::init(conn)?;
+        restrict_db_file_permissions(path);
+        Ok(store)
     }
 
     /// Opens an in-memory SQLite database (useful for tests).
@@ -290,9 +294,34 @@ impl Store {
     pub fn update_state(&self, id: DownloadId, state: &DownloadState) -> Result<(), CoreError> {
         let (tag, err_msg) = encode_state(state);
         let conn = self.conn.lock().expect("store mutex poisoned");
+        let now = now_ms();
+        if *state == DownloadState::Done {
+            // Scrub persisted cookies once a download finishes so session secrets
+            // do not sit in SQLite indefinitely.
+            let raw_req: Option<String> = conn
+                .query_row(
+                    "SELECT request_json FROM downloads WHERE id = ?1",
+                    params![id.0],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = raw_req
+                && let Ok(mut spec) = serde_json::from_str::<RequestSpec>(&raw)
+                && spec.cookies.take().is_some()
+                && let Ok(cleaned) = serde_json::to_string(&spec)
+            {
+                conn.execute(
+                    "UPDATE downloads
+                     SET state = ?1, error_message = ?2, request_json = ?3, updated_at_ms = ?4
+                     WHERE id = ?5",
+                    params![tag, err_msg, cleaned, now, id.0],
+                )?;
+                return Ok(());
+            }
+        }
         conn.execute(
             "UPDATE downloads SET state = ?1, error_message = ?2, updated_at_ms = ?3 WHERE id = ?4",
-            params![tag, err_msg, now_ms(), id.0],
+            params![tag, err_msg, now, id.0],
         )?;
         Ok(())
     }
@@ -507,6 +536,39 @@ fn now_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(unix)]
+fn restrict_dir_permissions(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Never touch shared system directories if a caller puts a DB directly inside them.
+    if dir == Path::new("/") || dir == Path::new("/tmp") || dir == Path::new("/var/tmp") {
+        return;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_dir: &Path) {}
+
+#[cfg(unix)]
+fn restrict_db_file_permissions(db_path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = fs::Permissions::from_mode(0o600);
+    let _ = fs::set_permissions(db_path, mode.clone());
+    for suffix in ["-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let sidecar = PathBuf::from(os);
+        if sidecar.exists() {
+            let _ = fs::set_permissions(&sidecar, mode.clone());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_db_file_permissions(_db_path: &Path) {}
 
 #[cfg(test)]
 mod tests {

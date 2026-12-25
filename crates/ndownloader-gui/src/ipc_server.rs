@@ -32,9 +32,9 @@ pub struct IpcServerGuard {
     socket_path: PathBuf,
 }
 
-#[cfg(unix)]
 impl Drop for IpcServerGuard {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }

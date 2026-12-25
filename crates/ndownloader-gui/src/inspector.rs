@@ -231,8 +231,7 @@ pub fn render_inspector(
         // Two-column compact worker grid so up to 8 workers fit cleanly without scrolling.
         for pair in (0..visible_n).step_by(2) {
             let mut row_el = h_flex().gap_4().w_full();
-            for w_idx in pair..(pair + 2).min(visible_n) {
-                let bytes = workers[w_idx];
+            for (w_idx, &bytes) in workers[..visible_n].iter().enumerate().skip(pair).take(2) {
                 let speed = worker_speeds.get(w_idx).copied().unwrap_or(0.0);
                 let frac = share_fraction(bytes, busiest);
                 let fill_w = (frac * 120.0).round() as f32;

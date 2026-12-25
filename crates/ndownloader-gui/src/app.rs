@@ -1664,8 +1664,10 @@ mod tests {
         let (manager, grabber, store) = test_manager();
         let mgr_check = manager.clone();
 
-        let mut settings = AppSettings::default();
-        settings.clipboard_monitor = true;
+        let settings = AppSettings {
+            clipboard_monitor: true,
+            ..AppSettings::default()
+        };
 
         let mut shell: Option<Entity<AppShell>> = None;
         let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
@@ -1802,8 +1804,10 @@ mod tests {
         let grabber = LinkGrabber::new(manager.clone());
         let mgr_check = manager.clone();
 
-        let mut settings = AppSettings::default();
-        settings.default_dir = dir.path().to_path_buf();
+        let settings = AppSettings {
+            default_dir: dir.path().to_path_buf(),
+            ..AppSettings::default()
+        };
 
         let mut shell: Option<Entity<AppShell>> = None;
         let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {

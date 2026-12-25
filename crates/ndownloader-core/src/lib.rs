@@ -10,6 +10,7 @@ pub mod plan;
 pub mod probe;
 pub mod progress;
 pub mod store;
+pub mod transfer;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

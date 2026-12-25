@@ -4628,6 +4628,7 @@ dependencies = [
 name = "ndownloader-core"
 version = "0.3.0-dev"
 dependencies = [
+ "bytes",
  "flate2",
  "http-body-util",
  "hyper",

@@ -1,0 +1,831 @@
+//! Single-file download transfer engine (parallel ranged + single-stream fallback).
+
+use crate::client::{
+    DEFAULT_HEADER_TIMEOUT, DEFAULT_STALL_TIMEOUT, DEFAULT_THREADS, Limiter, SpeedLimiter, host_of,
+};
+use crate::file::{atomic_finish, open_part_file, preallocate, write_all_at};
+use crate::filename::{part_path, unique_path};
+use crate::plan::{Chunk, adaptive_chunk_size, plan_chunks};
+use crate::probe::{apply_request_headers, probe, read_error_snippet};
+use crate::progress::Progress;
+use crate::store::Store;
+use crate::{Category, CoreError, DownloadId, DownloadProgress, DownloadTarget, RequestSpec};
+use reqwest::header::{IF_RANGE, RANGE};
+use reqwest::{Client, StatusCode};
+use std::collections::{HashSet, VecDeque};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+/// Configuration for a single `Download` transfer.
+#[derive(Clone)]
+pub struct DownloadConfig {
+    pub id: DownloadId,
+    pub request: RequestSpec,
+    pub dir: PathBuf,
+    pub category: Category,
+    pub threads: usize,
+    pub chunk_size_override: Option<u64>,
+    pub max_retries: usize,
+    pub header_timeout: Duration,
+    pub stall_timeout: Duration,
+    pub client: Client,
+    pub limiter: Option<Limiter>,
+    pub global_speed: Option<SpeedLimiter>,
+    pub download_speed: SpeedLimiter,
+    pub store: Option<Store>,
+}
+
+impl DownloadConfig {
+    pub fn new(id: DownloadId, request: RequestSpec, dir: PathBuf, client: Client) -> Self {
+        Self {
+            id,
+            request,
+            dir,
+            category: Category::General,
+            threads: DEFAULT_THREADS,
+            chunk_size_override: None,
+            max_retries: 3,
+            header_timeout: DEFAULT_HEADER_TIMEOUT,
+            stall_timeout: DEFAULT_STALL_TIMEOUT,
+            client,
+            limiter: None,
+            global_speed: None,
+            download_speed: SpeedLimiter::new(0),
+            store: None,
+        }
+    }
+}
+
+/// Seeded resume metadata loaded from SQLite when restoring a download after restart.
+#[derive(Clone, Debug)]
+pub struct RestoredState {
+    pub target: Option<DownloadTarget>,
+    pub final_path: Option<PathBuf>,
+    pub part_path: Option<PathBuf>,
+    pub chunk_size: Option<u64>,
+    pub completed_chunks: HashSet<u32>,
+}
+
+#[derive(Default)]
+struct TransferMeta {
+    target: Option<DownloadTarget>,
+    final_path: Option<PathBuf>,
+    part_path: Option<PathBuf>,
+    chunk_size: Option<u64>,
+    category: Category,
+    completed_chunks: HashSet<u32>,
+    active_cancel: Option<CancellationToken>,
+}
+
+/// Re-runnable single-file transfer controller.
+pub struct Download {
+    cfg: DownloadConfig,
+    prog: Arc<Progress>,
+    paused: Arc<AtomicBool>,
+    stalled: Arc<AtomicBool>,
+    meta: Arc<Mutex<TransferMeta>>,
+}
+
+struct AttemptGuard {
+    prog: Arc<Progress>,
+    meta: Arc<Mutex<TransferMeta>>,
+}
+
+impl Drop for AttemptGuard {
+    fn drop(&mut self) {
+        self.prog.stop();
+        self.meta.lock().expect("meta mutex poisoned").active_cancel = None;
+    }
+}
+
+impl Download {
+    pub fn new(cfg: DownloadConfig) -> Self {
+        Self::with_restored(cfg, None)
+    }
+
+    pub fn with_restored(mut cfg: DownloadConfig, restored: Option<RestoredState>) -> Self {
+        cfg.threads = cfg.threads.max(1);
+        let prog = Arc::new(Progress::new(cfg.threads));
+        let mut meta = TransferMeta {
+            category: cfg.category,
+            ..TransferMeta::default()
+        };
+        if let Some(r) = restored {
+            if let Some(t) = &r.target {
+                prog.set_total(t.size);
+                if let (Some(size), Some(cs)) = (t.size, r.chunk_size) {
+                    let chunks = plan_chunks(size, cs);
+                    let already: u64 = chunks
+                        .iter()
+                        .filter(|c| r.completed_chunks.contains(&c.index))
+                        .map(|c| c.len())
+                        .sum();
+                    prog.add(None, already as i64);
+                }
+            }
+            meta.target = r.target;
+            meta.final_path = r.final_path;
+            meta.part_path = r.part_path;
+            meta.chunk_size = r.chunk_size;
+            meta.completed_chunks = r.completed_chunks;
+        }
+
+        Self {
+            cfg,
+            prog,
+            paused: Arc::new(AtomicBool::new(false)),
+            stalled: Arc::new(AtomicBool::new(false)),
+            meta: Arc::new(Mutex::new(meta)),
+        }
+    }
+
+    pub fn progress_snapshot(&self) -> DownloadProgress {
+        self.prog.snapshot()
+    }
+
+    pub fn info(&self) -> (Option<DownloadTarget>, Option<PathBuf>, Category) {
+        let m = self.meta.lock().expect("meta mutex poisoned");
+        (m.target.clone(), m.final_path.clone(), m.category)
+    }
+
+    pub fn part_path(&self) -> Option<PathBuf> {
+        self.meta
+            .lock()
+            .expect("meta mutex poisoned")
+            .part_path
+            .clone()
+    }
+
+    pub fn set_speed_limit_bps(&self, limit_bps: u64) {
+        self.cfg.download_speed.set_limit_bps(limit_bps);
+    }
+
+    pub fn speed_limit_bps(&self) -> u64 {
+        self.cfg.download_speed.limit_bps()
+    }
+
+    /// Clears resolved paths and completed chunks so retrying an already-finished
+    /// download probes fresh and forks its output filename instead of overwriting.
+    pub fn reset_for_fresh_download(&self) {
+        let mut m = self.meta.lock().expect("meta mutex poisoned");
+        m.target = None;
+        m.final_path = None;
+        m.part_path = None;
+        m.chunk_size = None;
+        m.completed_chunks.clear();
+        self.prog.reset();
+        self.prog.set_total(None);
+    }
+
+    /// Stops an active resumable download cleanly: workers unwind, limiter tokens
+    /// are released, progress is persisted, and `run` returns `CoreError::Paused`.
+    pub fn pause(&self) -> Result<(), CoreError> {
+        let (cancel, target) = {
+            let m = self.meta.lock().expect("meta mutex poisoned");
+            (m.active_cancel.clone(), m.target.clone())
+        };
+
+        let Some(cancel) = cancel else {
+            return Err(CoreError::NotRunning);
+        };
+        let Some(target) = target else {
+            return Err(CoreError::NotRunning);
+        };
+        if !target.resumable || target.size.is_none() {
+            return Err(CoreError::NotResumable);
+        }
+
+        // Set before cancelling so `classify` always observes the pause reason.
+        self.paused.store(true, Ordering::SeqCst);
+        cancel.cancel();
+        Ok(())
+    }
+
+    /// Runs (or resumes) the transfer. Safe to invoke multiple times on the same
+    /// `Download` after a pause, stall, failure, or cancellation.
+    pub async fn run(&self, outer_cancel: CancellationToken) -> Result<(), CoreError> {
+        self.prog.reset();
+        self.paused.store(false, Ordering::SeqCst);
+        self.stalled.store(false, Ordering::SeqCst);
+
+        let _attempt_guard = AttemptGuard {
+            prog: Arc::clone(&self.prog),
+            meta: Arc::clone(&self.meta),
+        };
+
+        let target = probe(
+            &self.cfg.client,
+            self.cfg.limiter.as_ref(),
+            &self.cfg.request,
+            self.cfg.header_timeout,
+            &outer_cancel,
+        )
+        .await?;
+
+        let (final_path, part, chunk_size, completed_chunks) = self.prepare_paths(&target)?;
+
+        // Persist target metadata to SQLite *before* creating or preallocating
+        // `.ndpart`, so an early crash is always recoverable.
+        if let Some(store) = &self.cfg.store {
+            let category = self.meta.lock().expect("meta mutex poisoned").category;
+            store.save_resolved_target(
+                self.cfg.id,
+                &target,
+                &final_path,
+                &part,
+                chunk_size,
+                category,
+            )?;
+        }
+
+        self.prog.set_total(target.size);
+
+        let file = Arc::new(open_part_file(&part)?);
+        let inner_cancel = outer_cancel.child_token();
+        self.meta.lock().expect("meta mutex poisoned").active_cancel = Some(inner_cancel.clone());
+
+        let watchdog_done = CancellationToken::new();
+        let watchdog = spawn_stall_watchdog(
+            Arc::clone(&self.prog),
+            Arc::clone(&self.stalled),
+            inner_cancel.clone(),
+            watchdog_done.clone(),
+            self.cfg.stall_timeout,
+        );
+
+        let result = match (target.resumable, target.size, chunk_size) {
+            (true, Some(size), Some(cs)) => {
+                self.run_parallel(
+                    file,
+                    &target,
+                    size,
+                    cs,
+                    completed_chunks,
+                    &part,
+                    &final_path,
+                    &inner_cancel,
+                )
+                .await
+            }
+            _ => {
+                self.run_single_stream(file, &target, &part, &final_path, &inner_cancel)
+                    .await
+            }
+        };
+
+        watchdog_done.cancel();
+        let _ = watchdog.await;
+
+        self.classify(result, &inner_cancel)
+    }
+
+    fn prepare_paths(
+        &self,
+        target: &DownloadTarget,
+    ) -> Result<(PathBuf, PathBuf, Option<u64>, HashSet<u32>), CoreError> {
+        let mut m = self.meta.lock().expect("meta mutex poisoned");
+
+        let can_reuse = target.resumable
+            && target.size.is_some()
+            && m.target.as_ref().is_some_and(|prev| {
+                prev.resolved_url == target.resolved_url
+                    && prev.size == target.size
+                    && prev.validator == target.validator
+            })
+            && m.part_path.as_ref().is_some_and(|p| p.exists())
+            && m.final_path.is_some()
+            && m.chunk_size.is_some();
+
+        if can_reuse {
+            let final_path = m.final_path.clone().unwrap();
+            let part = m.part_path.clone().unwrap();
+            let cs = m.chunk_size;
+            let completed = match &self.cfg.store {
+                Some(store) => store.load_completed_chunks(self.cfg.id)?,
+                None => m.completed_chunks.clone(),
+            };
+            m.completed_chunks = completed.clone();
+            m.target = Some(target.clone());
+            return Ok((final_path, part, cs, completed));
+        }
+
+        // Fresh download (or remote entity changed between attempts): clear stale chunk map.
+        m.completed_chunks.clear();
+        if let Some(store) = &self.cfg.store {
+            store.clear_completed_chunks(self.cfg.id)?;
+        }
+
+        let final_path = unique_path(&self.cfg.dir, &target.filename);
+        let part = part_path(&final_path);
+        let cs = if target.resumable {
+            target.size.map(|size| {
+                self.cfg
+                    .chunk_size_override
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| adaptive_chunk_size(size, self.cfg.threads))
+            })
+        } else {
+            None
+        };
+
+        if m.category == Category::General {
+            m.category = Category::from_filename(&target.filename);
+        }
+        m.target = Some(target.clone());
+        m.final_path = Some(final_path.clone());
+        m.part_path = Some(part.clone());
+        m.chunk_size = cs;
+
+        Ok((final_path, part, cs, HashSet::new()))
+    }
+
+    fn classify(
+        &self,
+        res: Result<(), CoreError>,
+        inner_cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        let Err(err) = res else {
+            return Ok(());
+        };
+        let is_cancel = matches!(err, CoreError::Canceled) || inner_cancel.is_cancelled();
+        if !is_cancel {
+            return Err(err);
+        }
+        if self.paused.load(Ordering::SeqCst) {
+            return Err(CoreError::Paused);
+        }
+        if self.stalled.load(Ordering::SeqCst) {
+            return Err(CoreError::Stalled(self.cfg.stall_timeout));
+        }
+        Err(CoreError::Canceled)
+    }
+
+    async fn run_single_stream(
+        &self,
+        file: Arc<File>,
+        target: &DownloadTarget,
+        part: &Path,
+        final_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        let host = host_of(&target.resolved_url);
+        let _permit = match &self.cfg.limiter {
+            Some(l) => Some(l.acquire(&host, cancel).await?),
+            None => None,
+        };
+
+        let req =
+            apply_request_headers(self.cfg.client.get(&target.resolved_url), &self.cfg.request);
+        let mut res = send_with_header_timeout(req, self.cfg.header_timeout, cancel).await?;
+        if !res.status().is_success() {
+            let status = res.status().as_u16();
+            let detail = read_error_snippet(res).await;
+            return Err(CoreError::HttpStatus { status, detail });
+        }
+
+        let mut offset = 0u64;
+        while let Some(bytes) = next_chunk_cancellable(&mut res, cancel).await? {
+            let n = bytes.len() as u64;
+            throttle(
+                self.cfg.global_speed.as_ref(),
+                &self.cfg.download_speed,
+                n,
+                cancel,
+            )
+            .await?;
+
+            let f = Arc::clone(&file);
+            let write_off = offset;
+            tokio::task::spawn_blocking(move || write_all_at(&f, &bytes, write_off))
+                .await
+                .map_err(|e| CoreError::Transfer(format!("file write task failed: {e}")))??;
+
+            offset += n;
+            self.prog.add(Some(0), n as i64);
+        }
+
+        // Truncate in case a pre-existing partial was longer, flush, close, rename.
+        let f_sync = Arc::clone(&file);
+        tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
+            f_sync.set_len(offset)?;
+            f_sync.sync_all()
+        })
+        .await
+        .map_err(|e| CoreError::Transfer(format!("file sync task failed: {e}")))??;
+
+        drop(file);
+        atomic_finish(part, final_path)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_parallel(
+        &self,
+        file: Arc<File>,
+        target: &DownloadTarget,
+        size: u64,
+        chunk_size: u64,
+        completed_chunks: HashSet<u32>,
+        part: &Path,
+        final_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        let chunks = plan_chunks(size, chunk_size);
+
+        let f_prealloc = Arc::clone(&file);
+        tokio::task::spawn_blocking(move || preallocate(&f_prealloc, size))
+            .await
+            .map_err(|e| CoreError::Transfer(format!("preallocate task failed: {e}")))??;
+
+        let resumed_bytes: u64 = chunks
+            .iter()
+            .filter(|c| completed_chunks.contains(&c.index))
+            .map(|c| c.len())
+            .sum();
+        if resumed_bytes > 0 {
+            self.prog.add(None, resumed_bytes as i64);
+        }
+
+        let pending: VecDeque<Chunk> = chunks
+            .into_iter()
+            .filter(|c| !completed_chunks.contains(&c.index))
+            .collect();
+
+        if !pending.is_empty() {
+            self.run_workers(Arc::clone(&file), target, pending, cancel)
+                .await?;
+        }
+
+        let got = self.prog.done();
+        if got != size {
+            return Err(CoreError::Transfer(format!(
+                "size mismatch: wrote {got} bytes, expected {size}"
+            )));
+        }
+
+        let f_sync = Arc::clone(&file);
+        tokio::task::spawn_blocking(move || f_sync.sync_all())
+            .await
+            .map_err(|e| CoreError::Transfer(format!("sync task failed: {e}")))??;
+
+        drop(file);
+        atomic_finish(part, final_path)?;
+
+        if let Some(store) = &self.cfg.store {
+            store.clear_completed_chunks(self.cfg.id)?;
+        }
+        self.meta
+            .lock()
+            .expect("meta mutex poisoned")
+            .completed_chunks
+            .clear();
+        Ok(())
+    }
+
+    async fn run_workers(
+        &self,
+        file: Arc<File>,
+        target: &DownloadTarget,
+        pending: VecDeque<Chunk>,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        let worker_count = self.cfg.threads.min(pending.len());
+        let queue = Arc::new(Mutex::new(pending));
+        let worker_cancel = cancel.child_token();
+        let target_host = host_of(&target.resolved_url);
+
+        let mut join_set = JoinSet::new();
+        for worker_id in 0..worker_count {
+            let ctx = WorkerCtx {
+                id: self.cfg.id,
+                worker_id,
+                file: Arc::clone(&file),
+                target: target.clone(),
+                target_host: target_host.clone(),
+                request: self.cfg.request.clone(),
+                client: self.cfg.client.clone(),
+                limiter: self.cfg.limiter.clone(),
+                global_speed: self.cfg.global_speed.clone(),
+                download_speed: self.cfg.download_speed.clone(),
+                prog: Arc::clone(&self.prog),
+                meta: Arc::clone(&self.meta),
+                store: self.cfg.store.clone(),
+                max_retries: self.cfg.max_retries,
+                header_timeout: self.cfg.header_timeout,
+                queue: Arc::clone(&queue),
+                cancel: worker_cancel.clone(),
+            };
+            join_set.spawn(run_one_worker(ctx));
+        }
+
+        // Wait for every worker to unwind so all limiter permits and file Arcs drop.
+        let mut first_err: Option<CoreError> = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    worker_cancel.cancel();
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err =
+                            Some(CoreError::Transfer(format!("worker panicked: {join_err}")));
+                    }
+                    worker_cancel.cancel();
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if cancel.is_cancelled() {
+            return Err(CoreError::Canceled);
+        }
+        Ok(())
+    }
+}
+
+struct WorkerCtx {
+    id: DownloadId,
+    worker_id: usize,
+    file: Arc<File>,
+    target: DownloadTarget,
+    target_host: String,
+    request: RequestSpec,
+    client: Client,
+    limiter: Option<Limiter>,
+    global_speed: Option<SpeedLimiter>,
+    download_speed: SpeedLimiter,
+    prog: Arc<Progress>,
+    meta: Arc<Mutex<TransferMeta>>,
+    store: Option<Store>,
+    max_retries: usize,
+    header_timeout: Duration,
+    queue: Arc<Mutex<VecDeque<Chunk>>>,
+    cancel: CancellationToken,
+}
+
+async fn run_one_worker(ctx: WorkerCtx) -> Result<(), CoreError> {
+    loop {
+        if ctx.cancel.is_cancelled() {
+            return Err(CoreError::Canceled);
+        }
+        let next = ctx
+            .queue
+            .lock()
+            .expect("chunk queue mutex poisoned")
+            .pop_front();
+        let Some(chunk) = next else {
+            return Ok(());
+        };
+
+        fetch_chunk(&ctx, chunk).await?;
+
+        ctx.meta
+            .lock()
+            .expect("meta mutex poisoned")
+            .completed_chunks
+            .insert(chunk.index);
+        if let Some(store) = &ctx.store {
+            store.mark_chunks_complete(ctx.id, &[chunk.index])?;
+        }
+    }
+}
+
+async fn fetch_chunk(ctx: &WorkerCtx, chunk: Chunk) -> Result<(), CoreError> {
+    let mut last_err: Option<CoreError> = None;
+    for attempt in 0..=ctx.max_retries {
+        if attempt > 0 {
+            let delay = backoff(attempt);
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return Err(CoreError::Canceled),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+
+        let (written, result) = try_chunk(ctx, chunk).await;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if written > 0 {
+                    ctx.prog.add(Some(ctx.worker_id), -(written as i64));
+                }
+                if ctx.cancel.is_cancelled() {
+                    return Err(CoreError::Canceled);
+                }
+                if !is_retryable(&err) {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::Transfer(format!("chunk {} failed", chunk.index))))
+}
+
+async fn try_chunk(ctx: &WorkerCtx, chunk: Chunk) -> (u64, Result<(), CoreError>) {
+    let _permit = match &ctx.limiter {
+        Some(l) => match l.acquire(&ctx.target_host, &ctx.cancel).await {
+            Ok(p) => Some(p),
+            Err(e) => return (0, Err(e)),
+        },
+        None => None,
+    };
+
+    let mut req = apply_request_headers(ctx.client.get(&ctx.target.resolved_url), &ctx.request)
+        .header(RANGE, format!("bytes={}-{}", chunk.start, chunk.end));
+    if let Some(validator) = &ctx.target.validator {
+        // If-Range turns a changed remote entity into 200 OK instead of silently
+        // splicing bytes from two versions of the file.
+        req = req.header(IF_RANGE, validator);
+    }
+
+    let mut res = match send_with_header_timeout(req, ctx.header_timeout, &ctx.cancel).await {
+        Ok(r) => r,
+        Err(e) => return (0, Err(e)),
+    };
+
+    match res.status() {
+        StatusCode::PARTIAL_CONTENT => {}
+        StatusCode::OK => return (0, Err(CoreError::ContentChanged)),
+        status => {
+            let code = status.as_u16();
+            let detail = read_error_snippet(res).await;
+            return (
+                0,
+                Err(CoreError::HttpStatus {
+                    status: code,
+                    detail,
+                }),
+            );
+        }
+    }
+
+    let want = chunk.len();
+    let mut written = 0u64;
+    while written < want {
+        let next = match next_chunk_cancellable(&mut res, &ctx.cancel).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(e) => return (written, Err(e)),
+        };
+
+        let remaining = (want - written) as usize;
+        let slice = if next.len() > remaining {
+            next.slice(..remaining)
+        } else {
+            next
+        };
+        let n = slice.len() as u64;
+        if n == 0 {
+            continue;
+        }
+
+        if let Err(e) = throttle(
+            ctx.global_speed.as_ref(),
+            &ctx.download_speed,
+            n,
+            &ctx.cancel,
+        )
+        .await
+        {
+            return (written, Err(e));
+        }
+
+        let f = Arc::clone(&ctx.file);
+        let write_off = chunk.start + written;
+        let write_res =
+            tokio::task::spawn_blocking(move || write_all_at(&f, &slice, write_off)).await;
+        match write_res {
+            Ok(Ok(())) => {
+                written += n;
+                ctx.prog.add(Some(ctx.worker_id), n as i64);
+            }
+            Ok(Err(io_err)) => return (written, Err(CoreError::Io(io_err))),
+            Err(join_err) => {
+                return (
+                    written,
+                    Err(CoreError::Transfer(format!(
+                        "write task failed: {join_err}"
+                    ))),
+                );
+            }
+        }
+    }
+
+    if written != want {
+        return (
+            written,
+            Err(CoreError::Transfer(format!(
+                "short chunk {}: got {written} bytes, want {want}",
+                chunk.index
+            ))),
+        );
+    }
+    (written, Ok(()))
+}
+
+async fn send_with_header_timeout(
+    req: reqwest::RequestBuilder,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, CoreError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(CoreError::Canceled),
+        res = tokio::time::timeout(timeout, req.send()) => match res {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(err)) => Err(CoreError::Http(err)),
+            Err(_) => Err(CoreError::HeaderTimeout(timeout)),
+        },
+    }
+}
+
+async fn next_chunk_cancellable(
+    res: &mut reqwest::Response,
+    cancel: &CancellationToken,
+) -> Result<Option<bytes::Bytes>, CoreError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(CoreError::Canceled),
+        chunk = res.chunk() => chunk.map_err(CoreError::Http),
+    }
+}
+
+async fn throttle(
+    global: Option<&SpeedLimiter>,
+    per_download: &SpeedLimiter,
+    bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<(), CoreError> {
+    if let Some(g) = global {
+        g.consume(bytes, cancel).await?;
+    }
+    per_download.consume(bytes, cancel).await
+}
+
+fn is_retryable(err: &CoreError) -> bool {
+    match err {
+        CoreError::ContentChanged
+        | CoreError::Canceled
+        | CoreError::Paused
+        | CoreError::Stalled(_) => false,
+        CoreError::HttpStatus { status, .. } => *status >= 500 || *status == 429,
+        _ => true,
+    }
+}
+
+fn backoff(attempt: usize) -> Duration {
+    let shift = (attempt.saturating_sub(1)).min(4) as u32;
+    let ms = 500u64.saturating_mul(1u64 << shift);
+    Duration::from_millis(ms).min(Duration::from_secs(8))
+}
+
+fn spawn_stall_watchdog(
+    prog: Arc<Progress>,
+    stalled: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    done: CancellationToken,
+    stall_timeout: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let tick_dur = (stall_timeout / 4)
+        .max(Duration::from_millis(50))
+        .min(Duration::from_secs(1));
+
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(tick_dur);
+        interval.tick().await; // consume immediate first tick
+        let mut last_done = prog.done();
+        let mut last_change = Instant::now();
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = done.cancelled() => return,
+                _ = interval.tick() => {
+                    let now_done = prog.done();
+                    if now_done != last_done {
+                        last_done = now_done;
+                        last_change = Instant::now();
+                        continue;
+                    }
+                    if last_change.elapsed() >= stall_timeout {
+                        stalled.store(true, Ordering::SeqCst);
+                        cancel.cancel();
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}

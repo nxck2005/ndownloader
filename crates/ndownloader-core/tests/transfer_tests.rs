@@ -1,0 +1,360 @@
+mod common;
+
+use common::{FakeServer, InflightCounter, ServerKnob, payload};
+use ndownloader_core::client::{ClientOptions, Limiter, SpeedLimiter, build_client};
+use ndownloader_core::filename::part_path;
+use ndownloader_core::store::{NewDownloadRecord, Store};
+use ndownloader_core::transfer::{Download, DownloadConfig};
+use ndownloader_core::{Category, CoreError, DownloadId, RequestSpec};
+use std::fs;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+fn test_config(id: i64, url: String, dir: &std::path::Path) -> DownloadConfig {
+    let client = build_client(&ClientOptions::default()).unwrap();
+    let mut cfg = DownloadConfig::new(
+        DownloadId(id),
+        RequestSpec::new(url),
+        dir.to_path_buf(),
+        client,
+    );
+    cfg.threads = 8;
+    cfg.chunk_size_override = Some(64 * 1024);
+    cfg.max_retries = 1;
+    cfg
+}
+
+#[tokio::test]
+async fn parallel_ranged_download_is_byte_exact_and_removes_ndpart() {
+    let data = payload(1024 * 1024); // 16 chunks of 64 KiB
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(10);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = Download::new(test_config(1, srv.url("/big.bin"), dir.path()));
+    d.run(CancellationToken::new()).await.unwrap();
+
+    let (target, final_path, _) = d.info();
+    let target = target.unwrap();
+    let final_path = final_path.unwrap();
+    assert!(target.resumable);
+    assert_eq!(target.size, Some(data.len() as u64));
+    assert!(!part_path(&final_path).exists());
+    assert_eq!(fs::read(&final_path).unwrap(), data);
+
+    let st = srv.state.lock().unwrap();
+    assert!(st.max_inflight > 1, "workers did not run in parallel");
+    assert!(st.served >= 17);
+}
+
+#[tokio::test]
+async fn single_stream_fallback_and_no_transparent_gzip() {
+    let data = payload(256 * 1024);
+
+    // Single-stream fallback
+    let srv_single = FakeServer::start_http(ServerKnob::single_stream(data.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = Download::new(test_config(1, srv_single.url("/plain.bin"), dir.path()));
+    d.run(CancellationToken::new()).await.unwrap();
+    let (target, path, _) = d.info();
+    assert!(!target.unwrap().resumable);
+    assert_eq!(fs::read(path.unwrap()).unwrap(), data);
+
+    // Opportunistic gzip server must never get gzip offered
+    let mut gz_knob = ServerKnob::ranged(data.clone());
+    gz_knob.gzip_if_offered = true;
+    let srv_gz = FakeServer::start_http(gz_knob).await;
+    let d_gz = Download::new(test_config(2, srv_gz.url("/maybe-gz.bin"), dir.path()));
+    d_gz.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(fs::read(d_gz.info().1.unwrap()).unwrap(), data);
+    let st = srv_gz.state.lock().unwrap();
+    assert!(st.accept_encodings.iter().all(|ae| ae == "identity"));
+}
+
+#[tokio::test]
+async fn content_changed_mid_download_fails_loudly() {
+    let mut knob = ServerKnob::ranged(payload(1024 * 1024));
+    knob.delay = Duration::from_millis(5);
+    knob.change_etag_after = 3;
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = Download::new(test_config(1, srv.url("/moving.bin"), dir.path()));
+    let err = d.run(CancellationToken::new()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::ContentChanged),
+        "expected ContentChanged, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_after_failure_does_not_double_count_or_refetch_all_chunks() {
+    let data = payload(1024 * 1024); // 16 chunks
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.fail_from = 5;
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let url = srv.url("/resume.bin");
+    let id = store
+        .insert_download(&NewDownloadRecord {
+            package_id: None,
+            category: Category::General,
+            request: RequestSpec::new(&url),
+            dir: dir.path().to_path_buf(),
+            threads: 8,
+            chunk_size_override: Some(64 * 1024),
+            speed_limit_bps: 0,
+        })
+        .unwrap();
+
+    let mut cfg = test_config(id.0, url, dir.path());
+    cfg.store = Some(store.clone());
+    let d = Download::new(cfg);
+
+    assert!(d.run(CancellationToken::new()).await.is_err());
+    let first_path = d.info().1.unwrap();
+    assert!(part_path(&first_path).exists());
+    assert!(!first_path.exists());
+    assert!(d.progress_snapshot().done > 0);
+
+    // Heal server and resume the same Download object.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.fail_from = 0;
+        st.served = 0;
+    }
+    d.run(CancellationToken::new()).await.unwrap();
+
+    assert_eq!(d.info().1.unwrap(), first_path);
+    assert!(!part_path(&first_path).exists());
+    assert_eq!(fs::read(&first_path).unwrap(), data);
+    assert_eq!(d.progress_snapshot().done, data.len() as u64);
+    assert!(store.load_completed_chunks(id).unwrap().is_empty());
+
+    let served = srv.state.lock().unwrap().served;
+    assert!(
+        served < 17,
+        "resumed attempt made {served} requests and refetched completed chunks"
+    );
+}
+
+#[tokio::test]
+async fn interrupt_before_any_chunk_completes_persists_state_and_resumes_same_file() {
+    let data = payload(512 * 1024);
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_secs(2);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let url = srv.url("/slow.bin");
+    let id = store
+        .insert_download(&NewDownloadRecord {
+            package_id: None,
+            category: Category::General,
+            request: RequestSpec::new(&url),
+            dir: dir.path().to_path_buf(),
+            threads: 4,
+            chunk_size_override: Some(512 * 1024), // 1 chunk, guaranteed unfinished
+            speed_limit_bps: 0,
+        })
+        .unwrap();
+
+    let mut cfg = test_config(id.0, url, dir.path());
+    cfg.chunk_size_override = Some(512 * 1024);
+    cfg.store = Some(store.clone());
+    let d = Download::new(cfg);
+
+    let cancel = CancellationToken::new();
+    let cancel_soon = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cancel_soon.cancel();
+    });
+
+    let err = d.run(cancel).await.unwrap_err();
+    assert!(matches!(err, CoreError::Canceled));
+
+    let rec = store.load_download(id).unwrap().unwrap();
+    assert!(rec.part_path.as_ref().unwrap().exists());
+    assert!(!rec.final_path.as_ref().unwrap().exists());
+    let original_final = rec.final_path.unwrap();
+
+    srv.state.lock().unwrap().delay = Duration::ZERO;
+    d.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(d.info().1.unwrap(), original_final);
+    assert_eq!(fs::read(&original_final).unwrap(), data);
+}
+
+#[tokio::test]
+async fn stall_watchdog_fires_on_parallel_and_single_stream_distinct_from_user_cancel() {
+    // Single-stream stall
+    let mut single_knob = ServerKnob::single_stream(payload(512 * 1024));
+    single_knob.hang_after = Some(8 * 1024);
+    let srv_s = FakeServer::start_http(single_knob).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut cfg_s = test_config(1, srv_s.url("/hang-single.bin"), dir.path());
+    cfg_s.stall_timeout = Duration::from_millis(300);
+    let d_s = Download::new(cfg_s);
+    let err_s = tokio::time::timeout(Duration::from_secs(5), d_s.run(CancellationToken::new()))
+        .await
+        .expect("single-stream stall watchdog did not fire")
+        .unwrap_err();
+    assert!(matches!(err_s, CoreError::Stalled(_)), "got {err_s:?}");
+
+    // Parallel stall
+    let mut par_knob = ServerKnob::ranged(payload(512 * 1024));
+    par_knob.hang_after = Some(4 * 1024);
+    let srv_p = FakeServer::start_http(par_knob).await;
+    let mut cfg_p = test_config(2, srv_p.url("/hang-parallel.bin"), dir.path());
+    cfg_p.stall_timeout = Duration::from_millis(300);
+    let d_p = Download::new(cfg_p);
+    let err_p = tokio::time::timeout(Duration::from_secs(5), d_p.run(CancellationToken::new()))
+        .await
+        .expect("parallel stall watchdog did not fire")
+        .unwrap_err();
+    assert!(matches!(err_p, CoreError::Stalled(_)), "got {err_p:?}");
+    assert!(part_path(&d_p.info().1.unwrap()).exists());
+
+    // User cancel must NOT report Stalled
+    let mut slow_knob = ServerKnob::ranged(payload(512 * 1024));
+    slow_knob.delay = Duration::from_secs(2);
+    let srv_c = FakeServer::start_http(slow_knob).await;
+    let mut cfg_c = test_config(3, srv_c.url("/cancel.bin"), dir.path());
+    cfg_c.stall_timeout = Duration::from_secs(60);
+    let d_c = Download::new(cfg_c);
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel_bg.cancel();
+    });
+    let err_c = d_c.run(cancel).await.unwrap_err();
+    assert!(matches!(err_c, CoreError::Canceled), "got {err_c:?}");
+}
+
+#[tokio::test]
+async fn pause_unwinds_releases_limiter_resumes_exact_and_refuses_single_stream() {
+    let data = payload(1024 * 1024);
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(30);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let limiter = Limiter::new(2, 2);
+
+    let mut cfg1 = test_config(1, srv.url("/first.bin"), dir.path());
+    cfg1.threads = 2;
+    cfg1.limiter = Some(limiter.clone());
+    let d1 = Arc::new(Download::new(cfg1));
+
+    let d1_pauser = Arc::clone(&d1);
+    let pause_task = tokio::spawn(async move {
+        loop {
+            if d1_pauser.info().1.is_some() && d1_pauser.progress_snapshot().done > 0 {
+                return d1_pauser.pause();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    let err = d1.run(CancellationToken::new()).await.unwrap_err();
+    pause_task.await.unwrap().unwrap();
+    assert!(matches!(err, CoreError::Paused), "got {err:?}");
+
+    // Paused download must hold zero limiter tokens: d2 completes with budget=2.
+    srv.state.lock().unwrap().delay = Duration::ZERO;
+    let mut cfg2 = test_config(2, srv.url("/second.bin"), dir.path());
+    cfg2.threads = 2;
+    cfg2.limiter = Some(limiter);
+    let d2 = Download::new(cfg2);
+    tokio::time::timeout(Duration::from_secs(10), d2.run(CancellationToken::new()))
+        .await
+        .expect("paused download leaked limiter tokens")
+        .unwrap();
+    assert_eq!(fs::read(d2.info().1.unwrap()).unwrap(), data);
+
+    // Resuming d1 finishes byte-exact into the same file.
+    d1.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(fs::read(d1.info().1.unwrap()).unwrap(), data);
+
+    // Single-stream refuses pause without disturbing the transfer.
+    let mut single_knob = ServerKnob::single_stream(payload(256 * 1024));
+    single_knob.delay = Duration::from_millis(30);
+    let srv_single = FakeServer::start_http(single_knob).await;
+    let d_single = Arc::new(Download::new(test_config(
+        3,
+        srv_single.url("/plain.bin"),
+        dir.path(),
+    )));
+    let ds_ref = Arc::clone(&d_single);
+    let refuse_task = tokio::spawn(async move {
+        loop {
+            if ds_ref.info().1.is_some() {
+                return ds_ref.pause();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    d_single.run(CancellationToken::new()).await.unwrap();
+    assert!(matches!(
+        refuse_task.await.unwrap(),
+        Err(CoreError::NotResumable)
+    ));
+}
+
+#[tokio::test]
+async fn limiter_caps_per_host_and_global_across_downloads_and_speed_limiter_paces() {
+    let data = payload(512 * 1024); // 8 chunks
+    let shared = InflightCounter::new();
+
+    let mut k1 = ServerKnob::ranged(data.clone());
+    k1.delay = Duration::from_millis(10);
+    k1.shared_inflight = Some(Arc::clone(&shared));
+    let s1 = FakeServer::start_http(k1).await;
+
+    let mut k2 = ServerKnob::ranged(data.clone());
+    k2.delay = Duration::from_millis(10);
+    k2.shared_inflight = Some(Arc::clone(&shared));
+    let s2 = FakeServer::start_http(k2).await;
+
+    let limiter = Limiter::new(3, 2);
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut c1 = test_config(1, s1.url("/a.bin"), dir.path());
+    c1.limiter = Some(limiter.clone());
+    let mut c2 = test_config(2, s2.url("/b.bin"), dir.path());
+    c2.limiter = Some(limiter);
+
+    let d1 = Download::new(c1);
+    let d2 = Download::new(c2);
+    let (r1, r2) = tokio::join!(
+        d1.run(CancellationToken::new()),
+        d2.run(CancellationToken::new()),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    assert!(shared.peak() <= 3, "global peak {} > 3", shared.peak());
+    assert!(s1.state.lock().unwrap().max_inflight <= 2);
+    assert!(s2.state.lock().unwrap().max_inflight <= 2);
+
+    // Speed limiter paces a 128 KiB download at 256 KiB/s (~>= 350ms).
+    let srv_speed = FakeServer::start_http(ServerKnob::ranged(payload(128 * 1024))).await;
+    let mut c_speed = test_config(3, srv_speed.url("/paced.bin"), dir.path());
+    c_speed.download_speed = SpeedLimiter::new(256 * 1024);
+    let start = Instant::now();
+    Download::new(c_speed)
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() >= Duration::from_millis(300),
+        "expected speed pacing, elapsed {:?}",
+        start.elapsed()
+    );
+}

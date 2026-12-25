@@ -9,7 +9,7 @@ Consult `AGENTS.md` for all invariants and coding rules before editing.
 
 - [x] **Slice 1 — Foundations:** `filename.rs`, `plan.rs`, `client.rs` (HTTP client + `Limiter` + `SpeedLimiter`), `probe.rs`, and unit + TLS HTTP/2 ALPN tests.
 - [x] **Slice 2 — Storage & Progress:** `file.rs` (cross-platform `write_all_at`, `.ndpart`, atomic rename), `store.rs` (SQLite schema + restart recovery), `progress.rs` (lock-free atomic counters + elapsed stop/reset), and unit tests.
-- [ ] **Slice 3 — Transfer Engine:** `transfer.rs` (re-runnable `Download`, parallel dynamic chunk queue, single-stream fallback, `If-Range`, backoff retries with progress rollback, stall watchdog covering both paths, unwind-on-pause) and integration tests.
+- [x] **Slice 3 — Transfer Engine:** `transfer.rs` (re-runnable `Download`, parallel dynamic chunk queue, single-stream fallback, `If-Range`, backoff retries with progress rollback, stall watchdog covering both paths, unwind-on-pause) and integration tests.
 - [ ] **Slice 4 — Queue Manager:** `manager.rs` (`Add`, `Start`, `Pause`, `Resume`, `Retry`, `Cancel`, `Remove`, `SetGlobalSpeedLimit`, `SetDownloadSpeedLimit`, `Wait`, `Snapshot`, SQLite restart recovery) and full M1 regression suite.
 
 ## Module Map (`crates/ndownloader-core/src/`)

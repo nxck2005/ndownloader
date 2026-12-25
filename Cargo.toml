@@ -16,6 +16,7 @@ repository = "https://github.com/nxck2005/ndownloader"
 [workspace.dependencies]
 ndownloader-core = { path = "crates/ndownloader-core" }
 ndownloader-ipc = { path = "crates/ndownloader-ipc" }
+bytes = "1"
 gpui-kit = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy", "stream"] }
 rusqlite = { version = "0.44", features = ["bundled"] }

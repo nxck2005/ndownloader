@@ -153,34 +153,80 @@ pub(crate) async fn read_error_snippet(mut res: Response) -> String {
 }
 
 fn validator_of(res: &Response) -> Option<String> {
+    // RFC 9110 §13.1.5 forbids weak ETags (W/"...") in `If-Range`; strict
+    // servers respond 200 OK to them. Fall back to Last-Modified or none.
     if let Some(etag) = res
         .headers()
         .get(ETAG)
         .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("W/") && !s.starts_with("w/"))
     {
         return Some(etag.to_string());
     }
     res.headers()
         .get(LAST_MODIFIED)
         .and_then(|v| v.to_str().ok())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// Parses `bytes <start>-<end>/<total_or_star>` into `(start, end, total)`.
+pub fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = value.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))
+        .or_else(|| {
+            let (unit, after) = trimmed.split_once(char::is_whitespace)?;
+            unit.eq_ignore_ascii_case("bytes").then_some(after.trim())
+        })?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
+    let total_s = total_part.trim();
+    let total = if total_s == "*" {
+        None
+    } else {
+        let t = total_s.parse::<u64>().ok()?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some((start, end, total))
 }
 
 /// Parses `N` out of `bytes 0-0/N`. Rejects `*` because an unknown total cannot
 /// be planned into chunks.
 pub fn parse_content_range_total(value: &str) -> Option<u64> {
-    let (_, after) = value.split_once('/')?;
-    after.trim().parse::<u64>().ok()
+    parse_content_range(value).and_then(|(_, _, total)| total)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_content_range_total;
+    use super::{parse_content_range, parse_content_range_total};
 
     #[test]
-    fn parse_content_range_total_handles_valid_and_unknown() {
+    fn parse_content_range_handles_valid_star_and_invalid() {
+        assert_eq!(
+            parse_content_range("bytes 0-0/1234"),
+            Some((0, 0, Some(1234)))
+        );
+        assert_eq!(
+            parse_content_range("BYTES 10-99/100"),
+            Some((10, 99, Some(100)))
+        );
+        assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, 0, None)));
+        assert_eq!(parse_content_range("bytes 50-10/100"), None);
+        assert_eq!(parse_content_range("bytes 0-100/100"), None);
+        assert_eq!(parse_content_range("items 0-0/10"), None);
+
         assert_eq!(parse_content_range_total("bytes 0-0/1234"), Some(1234));
         assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
         assert_eq!(parse_content_range_total(""), None);

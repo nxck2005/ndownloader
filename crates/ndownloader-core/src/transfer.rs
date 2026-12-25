@@ -7,11 +7,11 @@ use crate::file::{
     atomic_finish_unique, open_part_file, preallocate, reserve_part_file, write_all_at,
 };
 use crate::plan::{Chunk, adaptive_chunk_size, plan_chunks};
-use crate::probe::{apply_request_headers, probe, read_error_snippet};
+use crate::probe::{apply_request_headers, parse_content_range, probe, read_error_snippet};
 use crate::progress::Progress;
 use crate::store::Store;
 use crate::{Category, CoreError, DownloadId, DownloadProgress, DownloadTarget, RequestSpec};
-use reqwest::header::{IF_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
@@ -458,6 +458,14 @@ impl Download {
             self.prog.add(Some(0), n as i64);
         }
 
+        if let Some(expected) = target.size
+            && offset != expected
+        {
+            return Err(CoreError::Transfer(format!(
+                "size mismatch: wrote {offset} bytes, expected {expected}"
+            )));
+        }
+
         // Truncate in case a pre-existing partial was longer, flush, close, rename.
         let f_sync = Arc::clone(&file);
         tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
@@ -547,11 +555,16 @@ impl Download {
         let queue = Arc::new(Mutex::new(pending));
         let worker_cancel = cancel.child_token();
         let target_host = host_of(&target.resolved_url);
+        let flusher = Arc::new(ChunkFlusher::new(
+            self.cfg.id,
+            Arc::clone(&file),
+            Arc::clone(&self.meta),
+            self.cfg.store.clone(),
+        ));
 
         let mut join_set = JoinSet::new();
         for worker_id in 0..worker_count {
             let ctx = WorkerCtx {
-                id: self.cfg.id,
                 worker_id,
                 file: Arc::clone(&file),
                 target: target.clone(),
@@ -562,8 +575,7 @@ impl Download {
                 global_speed: self.cfg.global_speed.clone(),
                 download_speed: self.cfg.download_speed.clone(),
                 prog: Arc::clone(&self.prog),
-                meta: Arc::clone(&self.meta),
-                store: self.cfg.store.clone(),
+                flusher: Arc::clone(&flusher),
                 max_retries: self.cfg.max_retries,
                 header_timeout: self.cfg.header_timeout,
                 queue: Arc::clone(&queue),
@@ -593,9 +605,14 @@ impl Download {
             }
         }
 
+        // Always sync `.ndpart` and save finished chunks to SQLite on exit,
+        // including on pause, cancel, or failure.
+        let flush_res = flusher.flush_all().await;
+
         if let Some(err) = first_err {
             return Err(err);
         }
+        flush_res?;
         if cancel.is_cancelled() {
             return Err(CoreError::Canceled);
         }
@@ -603,8 +620,87 @@ impl Download {
     }
 }
 
-struct WorkerCtx {
+const CHUNK_SYNC_BATCH: usize = 4;
+const CHUNK_SYNC_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Batches completed chunk indices, syncing `.ndpart` data to disk *before*
+/// recording those chunks as complete in SQLite.
+struct ChunkFlusher {
     id: DownloadId,
+    file: Arc<File>,
+    meta: Arc<Mutex<TransferMeta>>,
+    store: Option<Store>,
+    pending: Mutex<(Vec<u32>, Instant)>,
+    flush_lock: tokio::sync::Mutex<()>,
+}
+
+impl ChunkFlusher {
+    fn new(
+        id: DownloadId,
+        file: Arc<File>,
+        meta: Arc<Mutex<TransferMeta>>,
+        store: Option<Store>,
+    ) -> Self {
+        Self {
+            id,
+            file,
+            meta,
+            store,
+            pending: Mutex::new((Vec::new(), Instant::now())),
+            flush_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    async fn record(&self, chunk_index: u32) -> Result<(), CoreError> {
+        let should_flush = {
+            let mut p = self.pending.lock().expect("chunk flush mutex poisoned");
+            p.0.push(chunk_index);
+            p.0.len() >= CHUNK_SYNC_BATCH || p.1.elapsed() >= CHUNK_SYNC_INTERVAL
+        };
+        if should_flush {
+            self.flush_all().await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_all(&self) -> Result<(), CoreError> {
+        let _guard = self.flush_lock.lock().await;
+        let batch: Vec<u32> = {
+            let mut p = self.pending.lock().expect("chunk flush mutex poisoned");
+            if p.0.is_empty() {
+                return Ok(());
+            }
+            p.1 = Instant::now();
+            std::mem::take(&mut p.0)
+        };
+
+        let f = Arc::clone(&self.file);
+        if let Err(err) = tokio::task::spawn_blocking(move || f.sync_data())
+            .await
+            .map_err(|e| CoreError::Transfer(format!("chunk sync task failed: {e}")))?
+        {
+            // Keep unsynced indices queued so a retry/final flush can try again.
+            self.pending
+                .lock()
+                .expect("chunk flush mutex poisoned")
+                .0
+                .extend(batch);
+            return Err(CoreError::Io(err));
+        }
+
+        if let Some(store) = &self.store {
+            store.mark_chunks_complete(self.id, &batch)?;
+        }
+        self.meta
+            .lock()
+            .expect("meta mutex poisoned")
+            .completed_chunks
+            .extend(batch);
+        Ok(())
+    }
+}
+
+struct WorkerCtx {
     worker_id: usize,
     file: Arc<File>,
     target: DownloadTarget,
@@ -615,8 +711,7 @@ struct WorkerCtx {
     global_speed: Option<SpeedLimiter>,
     download_speed: SpeedLimiter,
     prog: Arc<Progress>,
-    meta: Arc<Mutex<TransferMeta>>,
-    store: Option<Store>,
+    flusher: Arc<ChunkFlusher>,
     max_retries: usize,
     header_timeout: Duration,
     queue: Arc<Mutex<VecDeque<Chunk>>>,
@@ -638,15 +733,7 @@ async fn run_one_worker(ctx: WorkerCtx) -> Result<(), CoreError> {
         };
 
         fetch_chunk(&ctx, chunk).await?;
-
-        ctx.meta
-            .lock()
-            .expect("meta mutex poisoned")
-            .completed_chunks
-            .insert(chunk.index);
-        if let Some(store) = &ctx.store {
-            store.mark_chunks_complete(ctx.id, &[chunk.index])?;
-        }
+        ctx.flusher.record(chunk.index).await?;
     }
 }
 
@@ -705,7 +792,33 @@ async fn try_chunk(ctx: &WorkerCtx, chunk: Chunk) -> (u64, Result<(), CoreError>
     };
 
     match res.status() {
-        StatusCode::PARTIAL_CONTENT => {}
+        StatusCode::PARTIAL_CONTENT => {
+            let hdr = res
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let Some((start, _end, total)) = parse_content_range(hdr) else {
+                return (
+                    0,
+                    Err(CoreError::Transfer(format!(
+                        "invalid Content-Range on 206 response: {hdr:?}"
+                    ))),
+                );
+            };
+            if total != ctx.target.size {
+                return (0, Err(CoreError::ContentChanged));
+            }
+            if start != chunk.start {
+                return (
+                    0,
+                    Err(CoreError::Transfer(format!(
+                        "unexpected Content-Range start {start}, expected {}",
+                        chunk.start
+                    ))),
+                );
+            }
+        }
         StatusCode::OK => return (0, Err(CoreError::ContentChanged)),
         status => {
             let code = status.as_u16();

@@ -131,3 +131,39 @@ async fn probe_follows_redirect_forwards_headers_and_handles_empty_416() {
     assert_eq!(empty_target.size, Some(0));
     assert!(!empty_target.resumable);
 }
+
+#[tokio::test]
+async fn weak_etag_is_not_used_as_validator_and_falls_back_to_last_modified() {
+    let mut knob = ServerKnob::ranged(payload(4096));
+    knob.etag = Some("W/\"weak-1\"".into());
+    knob.last_modified = Some("Wed, 21 Oct 2015 07:28:00 GMT".into());
+    let srv = FakeServer::start_http(knob).await;
+    let client = build_client(&ClientOptions::default()).unwrap();
+
+    let target = probe(
+        &client,
+        None,
+        &RequestSpec::new(srv.url("/weak-with-lm.bin")),
+        DEFAULT_HEADER_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        target.validator.as_deref(),
+        Some("Wed, 21 Oct 2015 07:28:00 GMT")
+    );
+
+    // Without Last-Modified, a weak ETag yields no validator at all.
+    srv.state.lock().unwrap().last_modified = None;
+    let target_none = probe(
+        &client,
+        None,
+        &RequestSpec::new(srv.url("/weak-only.bin")),
+        DEFAULT_HEADER_TIMEOUT,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(target_none.validator, None);
+}

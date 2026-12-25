@@ -7,7 +7,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH,
-    CONTENT_RANGE, ETAG, IF_RANGE, LOCATION, RANGE,
+    CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE,
 };
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Version};
@@ -62,11 +62,14 @@ impl InflightCounter {
 pub struct ServerKnob {
     pub data: Vec<u8>,
     pub etag: Option<String>,
+    pub last_modified: Option<String>,
     pub accept_ranges: bool,
     pub gzip_if_offered: bool,
     pub delay: Duration,
     pub fail_from: usize,
     pub change_etag_after: usize,
+    pub corrupt_content_range_after: usize,
+    pub truncate_single_stream_get_to: Option<usize>,
     pub hang_after: Option<usize>,
     pub content_disposition: Option<String>,
     pub redirect_from: Option<String>,
@@ -88,11 +91,14 @@ impl ServerKnob {
         Self {
             data,
             etag: Some("\"v1\"".to_string()),
+            last_modified: None,
             accept_ranges: true,
             gzip_if_offered: false,
             delay: Duration::ZERO,
             fail_from: 0,
             change_etag_after: 0,
+            corrupt_content_range_after: 0,
+            truncate_single_stream_get_to: None,
             hang_after: None,
             content_disposition: None,
             redirect_from: None,
@@ -282,10 +288,13 @@ async fn handle(
         n,
         data,
         etag,
+        last_modified,
         accept_ranges,
         gzip_if_offered,
         delay,
         fail_from,
+        corrupt_content_range_after,
+        truncate_single_stream_get_to,
         mut hang_after,
         disposition,
         redirect,
@@ -322,10 +331,13 @@ async fn handle(
             n,
             st.data.clone(),
             etag,
+            st.last_modified.clone(),
             st.accept_ranges,
             st.gzip_if_offered,
             st.delay,
             st.fail_from,
+            st.corrupt_content_range_after,
+            st.truncate_single_stream_get_to,
             st.hang_after,
             st.content_disposition.clone(),
             redirect,
@@ -361,6 +373,20 @@ async fn handle(
     }
 
     if !accept_ranges {
+        if n > 1
+            && let Some(trunc) = truncate_single_stream_get_to
+        {
+            // Serve shorter body without Content-Length (chunked) so hyper does
+            // not treat it as an EOF error and the engine's size check must catch it.
+            let body = OneChunkStream {
+                bytes: Some(Bytes::copy_from_slice(&data[..trunc.min(data.len())])),
+            }
+            .boxed();
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(body)
+                .unwrap());
+        }
         return Ok(serve_whole(
             &data,
             &ae,
@@ -380,16 +406,20 @@ async fn handle(
         ));
     };
 
-    if let (Some(ir), Some(current_etag)) = (&if_range_hdr, &etag)
-        && ir != current_etag
-    {
-        return Ok(serve_whole(
-            &data,
-            &ae,
-            gzip_if_offered,
-            hang_after,
-            disposition,
-        ));
+    if let Some(ir) = &if_range_hdr {
+        // Strict RFC 9110 §13.1.5 behavior: weak ETags never match If-Range.
+        let weak = ir.starts_with("W/") || ir.starts_with("w/");
+        let matches_etag = etag.as_deref() == Some(ir.as_str());
+        let matches_lm = last_modified.as_deref() == Some(ir.as_str());
+        if weak || (!matches_etag && !matches_lm) {
+            return Ok(serve_whole(
+                &data,
+                &ae,
+                gzip_if_offered,
+                hang_after,
+                disposition,
+            ));
+        }
     }
 
     let Some((start, end)) = parse_range(&range_str, data.len() as u64) else {
@@ -400,13 +430,21 @@ async fn handle(
     };
 
     let slice = data[start as usize..=end as usize].to_vec();
+    let cr_header = if corrupt_content_range_after > 0 && n > corrupt_content_range_after {
+        format!("bytes 0-{}/{}", end.saturating_sub(start), data.len())
+    } else {
+        format!("bytes {start}-{end}/{}", data.len())
+    };
     let mut builder = Response::builder()
         .status(StatusCode::PARTIAL_CONTENT)
         .header(ACCEPT_RANGES, "bytes")
-        .header(CONTENT_RANGE, format!("bytes {start}-{end}/{}", data.len()))
+        .header(CONTENT_RANGE, cr_header)
         .header(CONTENT_LENGTH, slice.len().to_string());
     if let Some(et) = etag {
         builder = builder.header(ETAG, et);
+    }
+    if let Some(lm) = last_modified {
+        builder = builder.header(LAST_MODIFIED, lm);
     }
     if let Some(cd) = disposition {
         builder = builder.header(CONTENT_DISPOSITION, cd);
@@ -474,6 +512,25 @@ impl hyper::body::Body for PendingAfter {
             std::task::Poll::Ready(Some(Ok(Frame::data(bytes))))
         } else {
             std::task::Poll::Pending
+        }
+    }
+}
+
+struct OneChunkStream {
+    bytes: Option<Bytes>,
+}
+
+impl hyper::body::Body for OneChunkStream {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.bytes.take() {
+            Some(b) => std::task::Poll::Ready(Some(Ok(Frame::data(b)))),
+            None => std::task::Poll::Ready(None),
         }
     }
 }

@@ -546,3 +546,44 @@ async fn retrying_single_stream_reuses_original_name_and_leaves_no_orphan_part()
         .collect();
     assert_eq!(entries, vec!["stream.bin".to_string()]);
 }
+
+#[tokio::test]
+async fn weak_etag_downloads_cleanly_and_bad_content_range_and_short_single_stream_fail() {
+    let data = payload(256 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Server with weak ETag + strict If-Range succeeds using Last-Modified (or no If-Range).
+    let mut weak_knob = ServerKnob::ranged(data.clone());
+    weak_knob.etag = Some("W/\"weak-etag\"".into());
+    weak_knob.last_modified = Some("Wed, 21 Oct 2015 07:28:00 GMT".into());
+    let srv_weak = FakeServer::start_http(weak_knob).await;
+    let d_weak = Download::new(test_config(1, srv_weak.url("/weak.bin"), dir.path()));
+    d_weak.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(fs::read(d_weak.info().1.unwrap()).unwrap(), data);
+
+    // 2. Mismatched Content-Range start on 206 fails loudly instead of corrupting the file.
+    let mut bad_cr_knob = ServerKnob::ranged(data.clone());
+    bad_cr_knob.corrupt_content_range_after = 2; // probe + chunk 0 succeed; later chunks have start=0
+    let srv_cr = FakeServer::start_http(bad_cr_knob).await;
+    let mut cfg_cr = test_config(2, srv_cr.url("/bad-cr.bin"), dir.path());
+    cfg_cr.max_retries = 0;
+    let d_cr = Download::new(cfg_cr);
+    let err_cr = d_cr.run(CancellationToken::new()).await.unwrap_err();
+    assert!(
+        matches!(err_cr, CoreError::Transfer(_)),
+        "expected Transfer error on mismatched Content-Range, got {err_cr:?}"
+    );
+    assert!(!dir.path().join("bad-cr.bin").exists());
+
+    // 3. Single-stream response shorter than probed Content-Length fails instead of renaming.
+    let mut short_knob = ServerKnob::single_stream(data.clone());
+    short_knob.truncate_single_stream_get_to = Some(32 * 1024);
+    let srv_short = FakeServer::start_http(short_knob).await;
+    let d_short = Download::new(test_config(3, srv_short.url("/short.bin"), dir.path()));
+    let err_short = d_short.run(CancellationToken::new()).await.unwrap_err();
+    assert!(
+        matches!(err_short, CoreError::Transfer(_)),
+        "expected size mismatch error on truncated single stream, got {err_short:?}"
+    );
+    assert!(!dir.path().join("short.bin").exists());
+}

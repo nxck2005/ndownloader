@@ -1,0 +1,9 @@
+[package]
+name = "ndownloader-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ndownloader-ipc.workspace = true

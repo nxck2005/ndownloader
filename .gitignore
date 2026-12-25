@@ -1,2 +1,9 @@
-/ndownloader
+/target
+**/*.rs.bk
+*.ndpart
 *.ndl
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store
+Thumbs.db

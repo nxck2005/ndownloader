@@ -1,144 +1,165 @@
 # AGENTS.md
 
-Instructions for coding agents working in this repository. This is the canonical
-file; `CLAUDE.md` imports it so Claude Code reads the same content.
+## Think Before Coding
 
-Roadmap, design rationale, known gaps, and open questions live in `PLAN.md` —
-read it before starting new work, but it is not needed for routine changes.
+Do not make hidden assumptions.
 
-## Project
+- Understand the requested outcome before implementing.
+- Surface material ambiguity or tradeoffs when they affect the solution.
+- Check the surrounding code before changing it.
+- If there is a substantially simpler solution, prefer it.
 
-ndownloader is a download manager in the spirit of IDM: one goroutine per download, fanning out to N workers that pull byte ranges in parallel. Milestone 1 (engine + line-based CLI progress) and Milestone 2 (queue, pause, Bubble Tea TUI) are both complete.
+## Simplicity First
 
-**The engine is pure standard library and must stay that way.** Dependencies are permitted only in `internal/ui`, and only for the TUI: `bubbletea` and `lipgloss`, nothing else. Both are in the module cache, so `GOPROXY=off go build ./...` must keep working — treat that as a gate, not a nicety.
+Write the minimum code necessary to solve the current problem.
 
-## Commands
+- No speculative features.
+- No abstractions for single-use logic.
+- No configurability or extension points that were not requested.
+- No defensive machinery for impossible or purely hypothetical states.
+- Prefer straightforward code over clever architecture.
+- Prefer a small amount of obvious duplication over a premature abstraction.
+- Abstract only when duplication represents the same stable concept, not merely similar-looking code.
+- Keep related logic together. Do not split simple behavior across additional files, classes, modules, or layers without a concrete reason.
+- Keep control flow shallow and easy to trace.
+- Prefer simple control flow and early returns over unnecessary nesting.
+- Avoid accumulating special cases, fallback paths, defensive branches, and compatibility paths without a concrete requirement.
+- If the implementation is becoming much larger than the problem, simplify it.
+- Prefer to never use subagents as they're expensive but if they provide a very substantial benefit, ask me before using them.
 
-```sh
-go build ./...
-go test -race ./...          # -race is mandatory: shared file handle + atomics
-go test -race -run TestResumeAfterFailure ./internal/download
-go vet ./... && gofmt -l .
-go run ./cmd/ndownloader -n 8 -chunk 4M <url>
-go run ./cmd/ndownloader -per-host 2 <url>   # exercise the limiter's host cap
-```
+## Complexity Budget
+
+Complexity metrics are warning signals, not goals.
+
+- For new or substantially changed functions, treat cyclomatic complexity above 10 as a prompt to reconsider the implementation.
+- Treat cognitive complexity above 15 similarly when the repository tooling supports that metric.
+- These are review thresholds, not automatic refactoring requirements.
+- A coherent function may exceed a threshold when splitting it would make the code harder to understand.
+- Do not split logic into arbitrary helper functions merely to lower a complexity score.
+- Do not introduce interfaces, classes, modules, or abstractions merely to move complexity elsewhere.
+- If the repository already defines complexity limits, follow the repository's existing limits instead.
+- Do not add a dependency, linter, analysis service, or repository-wide scan solely to enforce these thresholds.
+
+## Surgical Changes
+
+Touch only what the task requires.
+
+- Do not refactor unrelated code.
+- Do not reformat unrelated files.
+- Do not rename or reorganize things opportunistically.
+- Do not upgrade dependencies as part of an unrelated change.
+- Preserve existing patterns and architecture unless changing them is necessary for the task.
+- Every changed line should be traceable to the requested outcome.
+
+## Goal-Driven Execution
+
+Determine what observable result would prove the task is complete, then verify that result.
+
+Verification must be proportional to the change and optimized for useful signal per unit of time.
+
+- Start with the narrowest relevant check.
+- Run the specific affected test before a package or repository-wide suite.
+- If a specific package or module changed, scope linting, typechecking, builds, and tests to it when the tooling supports that.
+- Prefer an existing relevant test over creating a new test harness.
+- Prefer one high-signal regression test to many low-value tests.
+- Do not add tests merely because code changed.
+- Do not create generic "smoke tests" when a direct behavioral check exists.
+- Do not run the full test suite, full workspace build, broad integration suite, coverage suite, benchmark suite, or end-to-end suite by default.
+- Do not launch a validation command reasonably expected to take several minutes unless it directly exercises the changed behavior, the user requests broad validation, or repository instructions explicitly require it.
+- Let CI perform broad validation when targeted local verification is sufficient.
+
+Never claim a test or command passed unless you actually ran it.
+
+## Testing Value
+
+Tests should protect meaningful observable behavior.
+
+Avoid tests that merely verify:
+
+- constants or static data;
+- trivial accessors;
+- framework or library behavior;
+- static wiring with no meaningful behavior;
+- implementation details;
+- types already enforced by the type system;
+- behavior adequately exercised by a more direct existing test;
+- coverage percentage rather than useful behavior.
+
+When fixing a bug, add a focused regression test when practical and when it meaningfully protects against recurrence.
+
+Do not weaken, delete, skip, or relax tests or checks merely to make them pass.
 
 ## Architecture
 
-`internal/download` is the engine and knows nothing about any UI. `internal/ui` polls it. That direction is load-bearing — do not let the engine import the UI or push events to it.
+Match the architecture already present.
 
-Flow: `Probe` (`probe.go`) issues a one-byte ranged GET to learn size, filename, validator, and the final post-redirect URL → `Download.Run` (`download.go`) opens and preallocates the file → `parallel` fills a chunk queue → workers (`worker.go`) fetch ranges and `WriteAt` into the shared handle.
+- Do not redesign working systems while implementing an unrelated feature or fix.
+- Reuse existing code and patterns before introducing new infrastructure.
+- Before creating a helper, module, service, interface, adapter, factory, registry, wrapper, or abstraction, check whether an appropriate one already exists.
+- New indirection should make the current problem simpler, not merely make hypothetical future changes easier.
+- Do not optimize for imagined future scale, extensibility, or reuse without a current requirement.
 
-Progress is **sampled, not pushed**: workers bump `atomic.Int64` counters (`progress.go`) and the renderer polls `Snapshot()` on a ticker. A channel send per chunk write would flood the render loop and add contention to the hot path.
+## Dependencies
 
-The chunk queue is a pre-filled, closed channel. Workers self-balance by pulling from it, which is why there is no static N-way range split and no work-stealing logic.
+- Do not add a dependency when the standard library or an existing dependency solves the problem reasonably.
+- Do not replace libraries or frameworks as part of an unrelated task.
+- Do not add tooling solely to satisfy process when the same confidence can be obtained with existing tools.
 
-`Manager` (`manager.go`) sits above that: it owns the queue, the one shared
-`Limiter`, the one `*http.Client`, and the cap on how many downloads run at
-once. `Start` launches the scheduler and returns; `Wait` blocks until the queue
-settles. Splitting them is what lets the CLI drain and exit while a TUI keeps the
-same `Manager` alive across an idle queue. It is polled through `Snapshot()` like
-everything else here.
+## Comments and Documentation
 
-`internal/ui` holds both front-ends. `progress.go` is the stdlib line renderer
-for pipes; `model.go`/`view.go`/`keys.go`/`bars.go`/`styles.go` are the Bubble
-Tea one. They share `rate`, `humanBytes`, `nameOf`, and the rest — one package
-rather than two precisely so those cannot drift into two copies that get fixed
-once.
+Code should usually explain itself.
 
-`Run` also starts the stall watchdog, which is what makes it cover the single-stream path as well as the parallel one. The `Limiter` is owned by the *caller*, not by `Download` — that is the only arrangement in which its caps bind across more than one download.
+- Comments should explain non-obvious constraints, invariants, or reasons, not narrate obvious code.
+- Do not add large explanatory comments, architecture documents, READMEs, migration guides, or examples unless the change requires them or the user asks for them.
+- Do not document speculative behavior or hypothetical extension points.
 
-## Invariants that are easy to break
+## Communication
 
-These each correspond to a regression test; if you touch the relevant code, run it.
+- Always use simple english when talking to the user.
 
-- **Every request must send `Accept-Encoding: identity`,** and the Transport sets `DisableCompression`. Byte ranges apply to the *encoded* entity, so Go's transparent gzip would desynchronise chunk offsets from written bytes and produce a valid-looking, wrong file. (`TestNoTransparentGzip`)
-- **Forcing HTTP/1.1 requires narrowing the TLS ALPN list too,** not just `Transport.Protocols`. Otherwise the server selects h2 and the HTTP/1 path reads h2 frames as a malformed response — this broke against real servers. (`TestForceHTTP1AgainstHTTP2Server`)
-- **The resume sidecar must be written before `Truncate` preallocates.** Truncate gives the file its final size instantly, so an interrupt with no sidecar leaves something indistinguishable from a completed download, and the next run skips it as a name collision. (`TestInterruptBeforeAnyChunkCompletes`)
-- **Workers use `Target.URL`, the resolved post-redirect URL.** Redirects commonly land on expiring signed URLs (GitHub releases do); per-worker redirect chains could hand workers bytes from different files.
-- **`If-Range` on every chunk.** A `200` where `206` was expected means the file changed and is a fatal, non-retryable error — never splice two versions.
-- **The output file must not be opened `O_APPEND`;** `WriteAt` errors on append-mode files.
-- **Never `http.Client.Timeout`.** It caps total transfer time and kills long downloads. Cancellation is `context.Context` plus the stall watchdog in `watchStall`.
-- **`watchStall` is started in `Run`, not in `runWorkers`.** It has to cover the single-stream path too: that path has no `Client.Timeout` to save it, and `ResponseHeaderTimeout` guards headers, not a body that goes quiet mid-transfer. A stall is relabelled `ErrStalled` so it does not read as a user interrupt. (`TestStallTimeoutSingleStream`, `TestUserCancelIsNotReportedAsStall`)
-- **Every request goes through the shared `Limiter` — probe, single-stream, and each chunk.** It is only meaningful when one instance is shared across downloads; a per-`Download` limiter caps at that download's own worker count and never binds, which is what the old `applyDefaults` did. Acquisition is always **host token first, then global**: the other order lets one busy host hold the whole global budget while its workers queue on the host cap, starving every other host. (`TestLimiterPerHostCap`, `TestLimiterGlobalCapAcrossHosts`)
-- **`Manager.Add` overwrites `Options.Limiter` and `Options.Client`,** it does
-  not fill them in only when unset. Honouring a caller-supplied limiter would
-  reintroduce the per-download limiter that caps at that download's own worker
-  count and never binds. `MaxActive` bounds *downloads* and the limiter bounds
-  *requests*; they are separate dimensions and both are needed.
-  (`TestManagerSharesOneLimiterAcrossDownloads`, `TestManagerMaxActive`)
-- **`Manager.Retry` must clear the item's sticky `canceled` flag.** `startLocked`
-  classifies a finished attempt with `it.canceled || errors.Is(err, context.Canceled)`
-  *before* it looks at the error, so a retried-after-cancel download that
-  transfers every byte correctly is still recorded as `Canceled`. Full file,
-  wrong label — exactly the class of bug this repo keeps producing.
-  (`TestManagerRetryClearsTheCanceledFlag`)
-- **Retrying a `Done` download forks the filename.** A completed download has no
-  sidecar, so `UniquePath` returns `name (1).ext` rather than continuing into the
-  finished file. That is the safe direction — it cannot destroy good data — but
-  callers must say so rather than let it surprise anyone.
-  (`TestManagerRetryOfDoneForksTheFilename`)
-- **A paused download occupies no scheduler slot.** Counting one as active lets a
-  paused queue deadlock: nothing running, nothing able to start.
-  (`TestManagerPauseFreesASlot`)
-- **Pause unwinds the workers, it does not park them.** A parked worker still
-  holds its `Limiter` tokens, so a paused download would throttle every download
-  still running — the same starvation the acquire ordering exists to prevent.
-  Pause flushes the sidecar, closes the file, and returns `ErrPaused`; `Run` is
-  re-runnable and continues from the sidecar. (`TestPausedDownloadReleasesLimiterTokens`,
-  `TestPauseThenResumeIsByteExact`)
-- **`Run` resets per-attempt state at entry.** A resumed attempt re-adds the
-  chunks the sidecar records as complete, so without zeroing the counters those
-  bytes are counted by both attempts and `Done` overshoots `Total`.
-  (`TestResumeDoesNotDoubleCountProgress`)
-- **Pause is refused for a non-resumable target.** Single-stream downloads write
-  no sidecar, so "resuming" one restarts from zero into a forked `name (1).ext`.
-  `Pause` returns `ErrNotResumable`; cancel is the only honest option there, and
-  `ui.Final` must branch on `Target.Resumable` before offering a resume hint.
-  (`TestPauseRejectedForNonResumable`)
-- **`clampFraction` is the only place NaN is handled, and it tests for the valid
-  range rather than against the invalid one.** NaN compares false against every
-  bound, so the natural-looking `if f < 0` lets it through; `int(NaN)` is a large
-  negative number, and `strings.Repeat` panics on it — inside `View`, inside the
-  alt screen, leaving the terminal in raw mode. Resist adding a second guard
-  elsewhere "to be safe": an earlier version had three, which meant no single
-  inversion could make the test fail. (`TestShareBarWithNoBusiestWorker`)
-- **`pollCmd` is a free function, not a method.** A method with a value receiver
-  still closes over the model's maps — they are reference types — so the command
-  goroutine would alias `m.rates` while `Update` mutates it. It is also why
-  `Snapshot()` is called inside the command rather than in `Update`, which keeps
-  the render loop off the `Manager` mutex.
-- **`Manager.Wait` is only ever called after the queue context is cancelled.** It
-  blocks until nothing is queued, running, or paused, so an all-paused queue
-  would never satisfy it. Once the scheduler is stopped it returns regardless and
-  then reaps the item goroutines, which is the guarantee wanted on the way out.
-- **The TUI prints `ui.Summary`, never `ui.Final`.** `Final` emits cursor-ups to
-  erase the block the *line renderer* left on screen; after the alt screen is
-  gone those walk back over the user's own shell scrollback and overwrite it.
-- **Nothing in the TUI may be conveyed by colour alone.** Under `NO_COLOR`,
-  `TERM=dumb`, or a redirected stdout the profile degrades and every style
-  silently disappears, so states are spelled out, the selection carries a marker,
-  and errors carry a prefix. Styles come from a renderer held on the model, not
-  from package-level lipgloss globals, or the tests would depend on whether the
-  suite ran attached to a terminal. Use `lipgloss.Width`, never `len`, for
-  alignment. (`TestViewIsReadableWithoutColour`, `TestViewFitsTheTerminalExactly`)
-- **Never `log.Fatal` off the main path** — errors propagate through the error channel so resume state still flushes.
-- **`Content-Disposition` filenames are attacker-controlled.** `sanitize` in `filename.go` strips the directory portion *before* removing separators; doing it the other way turns `../../x` into `...x`.
+## Before Finishing
 
-## Testing approach
+Inspect the diff.
 
-`net/http/httptest` with a configurable `fakeServer` (`download_test.go`) covering range support or its absence, opportunistic gzip, ETag rotation mid-download, injected 500s, HTTP/2, and a body that goes quiet mid-transfer (`hangAfter`). The server never delays *or* hangs on request 1, so tests reach the download phase without stalling the probe. `hangBody` blocks on the request context rather than sleeping, so a cancelled download actually reaps the handler instead of leaking it past the test.
+- Remove complexity introduced by your own change that is unnecessary.
+- Remove unused helpers, abstractions, fallback paths, configuration, and comments introduced during implementation.
+- Do not clean up unrelated pre-existing code.
+- Confirm that the resulting patch is easy to understand from the diff alone.
 
-Concurrency caps are asserted, not assumed: `fakeServer.maxInflight` is a per-server high-water mark, and an optional shared `*inflight` lets two servers on different ports be watched as one global budget.
+Report:
 
-Fixes to bugs of this kind pass a green suite trivially, so check that a new test *fails* against the bug — invert the fix, watch it fail, put it back.
+- what changed;
+- what was actually verified;
+- any broader checks intentionally not run.
 
-For real-world checks, compare against `curl -o` with `sha256sum`; interrupt with `timeout -s INT <n>` and rerun to exercise resume.
+## Project Context
 
-The TUI cannot be checked that way — it needs a real pty, and two things bite.
-A pty starts at 0×0, which renders as "terminal too small" and looks like a
-hang; set the size with `TIOCSWINSZ` first. And bubbletea asks the terminal for
-its cursor position (`ESC[6n`) on startup and **delivers no keys until something
-answers**, so a driver that never replies looks exactly like broken key
-handling. `script` alone does neither; a short `pty.fork` driver in Python does
-both. Model tests cover the key map itself — the pty is for the wiring.
+Keep project context brief.
+
+Reference existing documentation where relevant rather than duplicating it here.
+
+Provide only the context needed to direct the agent to the relevant source of truth. Do not require the agent to read every project document before every task.
+
+- Consult `README.md` for build and test commands, and `PLAN.md` for the milestone roadmap and locked design decisions.
+- `CLAUDE.md` imports this file (`@AGENTS.md`).
+- The archived Go CLI/TUI release lives on branch `legacy-go` and tag `v0.2-go`.
+
+### Crate boundaries
+
+- `crates/ndownloader-core`: UI-agnostic download engine, SQLite persistence, and LinkGrabber. Never depend on GPUI or any UI crate.
+- `crates/ndownloader-ipc`: Shared IPC types and native-messaging framing. Keep dependencies minimal so `ndownloader-host` stays small.
+- `crates/ndownloader-gui`: GPUI desktop app using `gpui-kit` as its single GPUI facade.
+- `crates/ndownloader-host`: Browser Native Messaging bridge binary.
+
+### Engine and UI invariants (do not break)
+
+- Send `Accept-Encoding: identity` on every HTTP request and disable automatic decompression.
+- Forcing HTTP/1.1 must narrow TLS ALPN to `http/1.1`; verify against a local TLS HTTP/2 server.
+- Write incomplete files to `<filename>.ndpart` and record state in SQLite before preallocating; atomically rename to `<filename>` only after verifying size and syncing.
+- Workers fetch from the resolved post-redirect URL and send `If-Range` on every chunk (`200` where `206` was expected is a fatal content-changed error).
+- Never open output files in append mode; positioned writes (`pwrite` / `seek_write`) require non-append handles.
+- Never set a total-transfer HTTP timeout; cancel dead connections via a stall watchdog covering both parallel and single-stream paths, distinct from user cancel.
+- Every request passes through the shared connection limiter, acquiring host slot first and global slot second (releasing host if cancelled while waiting on global).
+- Pause unwinds workers, flushes state, closes the file, frees queue and limiter slots, and is refused for non-resumable downloads.
+- `Content-Disposition` filenames are untrusted: strip directory portions before removing control characters or separators.
+- Guard every UI fraction against `NaN` and `<= 0` totals, and never convey state by colour alone.

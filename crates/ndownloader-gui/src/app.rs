@@ -838,8 +838,9 @@ impl AppShell {
             _ => progress_fraction(row.progress.done, row.progress.total),
         };
 
-        let size_text = match row.progress.total {
-            Some(total) if total > 0 => {
+        let size_text = match (&row.state, row.progress.total) {
+            (DownloadState::Done, Some(total)) if total > 0 => human_bytes(total),
+            (_, Some(total)) if total > 0 => {
                 format!(
                     "{} / {}",
                     human_bytes(row.progress.done),
@@ -898,6 +899,7 @@ impl AppShell {
                     .min_w(px(160.))
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .text_ellipsis()
                     .child(format!("{marker}{name}")),
             )
             .child(
@@ -910,6 +912,7 @@ impl AppShell {
                             .text_color(status_color)
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .text_ellipsis()
                             .child(status_line),
                     )
                     .when_some(frac, move |el, f| {

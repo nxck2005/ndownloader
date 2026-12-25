@@ -494,6 +494,7 @@ impl ManagerInner {
                 part_path: rec.part_path,
                 chunk_size: rec.chunk_size,
                 completed_chunks,
+                is_done: rec.state == DownloadState::Done,
             };
             let download = Arc::new(Download::with_restored(cfg, Some(restored)));
             st.order.push(rec.id);

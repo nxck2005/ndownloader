@@ -69,6 +69,7 @@ pub struct RestoredState {
     pub part_path: Option<PathBuf>,
     pub chunk_size: Option<u64>,
     pub completed_chunks: HashSet<u32>,
+    pub is_done: bool,
 }
 
 #[derive(Default)]
@@ -118,7 +119,12 @@ impl Download {
         if let Some(r) = restored {
             if let Some(t) = &r.target {
                 prog.set_total(t.size);
-                if let (Some(size), Some(cs)) = (t.size, r.chunk_size) {
+                if r.is_done {
+                    if let Some(size) = t.size {
+                        prog.add(None, size as i64);
+                    }
+                    prog.stop();
+                } else if let (Some(size), Some(cs)) = (t.size, r.chunk_size) {
                     let chunks = plan_chunks(size, cs);
                     let already: u64 = chunks
                         .iter()

@@ -113,14 +113,15 @@ pub fn render_inspector(
     };
 
     let mut panel = v_flex()
-        .h(px(236.))
         .w_full()
+        .max_h(px(300.))
+        .overflow_hidden()
         .flex_shrink_0()
         .bg(bg)
         .border_t_1()
         .border_color(border)
         .px_4()
-        .py_2p5()
+        .py_3()
         .gap_2()
         .text_color(fg)
         .child(

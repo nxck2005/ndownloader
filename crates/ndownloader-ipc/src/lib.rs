@@ -1,9 +1,13 @@
-//! Shared IPC protocol types and browser Native Messaging framing.
+//! Shared IPC protocol types, browser Native Messaging framing, local IPC
+//! transport, and Native Messaging manifest installation.
 //!
 //! Kept intentionally dependency-light so `ndownloader-host` compiles quickly
 //! and stays a tiny standalone bridge binary.
 
-use serde::{Deserialize, Serialize};
+pub mod install;
+pub mod transport;
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 use thiserror::Error;
 
@@ -51,12 +55,14 @@ pub enum IpcError {
     MessageTooLarge(usize),
     #[error("unexpected end of stream while reading native message")]
     UnexpectedEof,
+    #[error("invalid manifest configuration: {0}")]
+    InvalidConfig(String),
 }
 
-/// Reads one length-prefixed (u32 little-endian) JSON native message.
+/// Reads one length-prefixed (u32 little-endian) JSON frame.
 ///
 /// Returns `Ok(None)` on a clean EOF before any header bytes are read.
-pub fn read_native_message<R: Read>(mut reader: R) -> Result<Option<IpcRequest>, IpcError> {
+pub fn read_frame<R: Read, T: DeserializeOwned>(mut reader: R) -> Result<Option<T>, IpcError> {
     let mut len_buf = [0u8; 4];
     match read_exact_or_clean_eof(&mut reader, &mut len_buf)? {
         ReadOutcome::CleanEof => return Ok(None),
@@ -83,12 +89,9 @@ pub fn read_native_message<R: Read>(mut reader: R) -> Result<Option<IpcRequest>,
     Ok(Some(serde_json::from_slice(&payload)?))
 }
 
-/// Writes one length-prefixed (u32 little-endian) JSON native message and flushes.
-pub fn write_native_message<W: Write>(
-    mut writer: W,
-    response: &IpcResponse,
-) -> Result<(), IpcError> {
-    let payload = serde_json::to_vec(response)?;
+/// Writes one length-prefixed (u32 little-endian) JSON frame and flushes.
+pub fn write_frame<W: Write, T: Serialize>(mut writer: W, value: &T) -> Result<(), IpcError> {
+    let payload = serde_json::to_vec(value)?;
     if payload.len() > MAX_NATIVE_MESSAGE_BYTES {
         return Err(IpcError::MessageTooLarge(payload.len()));
     }
@@ -98,6 +101,16 @@ pub fn write_native_message<W: Write>(
     writer.write_all(&payload)?;
     writer.flush()?;
     Ok(())
+}
+
+/// Reads one browser Native Messaging request from `reader`.
+pub fn read_native_message<R: Read>(reader: R) -> Result<Option<IpcRequest>, IpcError> {
+    read_frame(reader)
+}
+
+/// Writes one browser Native Messaging response to `writer` and flushes.
+pub fn write_native_message<W: Write>(writer: W, response: &IpcResponse) -> Result<(), IpcError> {
+    write_frame(writer, response)
 }
 
 enum ReadOutcome {

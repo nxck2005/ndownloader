@@ -8,6 +8,8 @@ repository.workspace = true
 [dependencies]
 gpui-kit.workspace = true
 ndownloader-core.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

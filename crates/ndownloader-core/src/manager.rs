@@ -14,6 +14,7 @@ use reqwest::Client;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -87,6 +88,7 @@ struct QueueItem {
     download: Arc<Download>,
     state: DownloadState,
     run_cancel: Option<CancellationToken>,
+    delete_after_run: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Default)]
@@ -191,6 +193,7 @@ impl Manager {
                     download,
                     state: initial_state,
                     run_cancel: None,
+                    delete_after_run: None,
                 },
             );
             st.order.push(id);
@@ -316,19 +319,28 @@ impl Manager {
     }
 
     /// Removes a download from the queue and SQLite, optionally deleting its
-    /// `.ndpart` and finished output file from disk.
+    /// `.ndpart` and (only if completed) finished output file from disk.
+    ///
+    /// Safe to call from any thread, including outside a Tokio runtime.
     pub fn remove(&self, id: DownloadId, delete_files: bool) -> Result<(), CoreError> {
-        let (was_running, cancel_token, part, final_path) = {
+        let (was_running, was_done, cancel_token, part, final_path) = {
             let mut st = self.inner.state.lock().expect("queue mutex poisoned");
             let Some(item) = st.items.remove(&id) else {
                 return Err(CoreError::NoSuchDownload(id));
             };
             st.order.retain(|&x| x != id);
             let was_running = item.state == DownloadState::Running;
+            let was_done = item.state == DownloadState::Done;
+            if was_running
+                && delete_files
+                && let Some(flag) = &item.delete_after_run
+            {
+                flag.store(true, Ordering::SeqCst);
+            }
             let cancel_token = item.run_cancel;
             let part = item.download.part_path();
             let (_, final_path, _) = item.download.info();
-            (was_running, cancel_token, part, final_path)
+            (was_running, was_done, cancel_token, part, final_path)
         };
 
         self.inner.store.delete_download(id)?;
@@ -337,17 +349,9 @@ impl Manager {
             tok.cancel();
         }
 
-        if delete_files {
-            if was_running {
-                // Clean up files once the active task finishes unwinding and closes its handle.
-                let inner = Arc::clone(&self.inner);
-                tokio::spawn(async move {
-                    inner.wait_for_no_active_tasks().await;
-                    remove_files(part.as_deref(), final_path.as_deref());
-                });
-            } else {
-                remove_files(part.as_deref(), final_path.as_deref());
-            }
+        if delete_files && !was_running {
+            let completed_path = was_done.then_some(final_path).flatten();
+            remove_files(part.as_deref(), completed_path.as_deref());
         }
 
         self.inner.wakeup.notify_waiters();
@@ -519,6 +523,7 @@ impl ManagerInner {
                     download,
                     state: rec.state,
                     run_cancel: None,
+                    delete_after_run: None,
                 },
             );
         }
@@ -563,7 +568,9 @@ impl ManagerInner {
             }
             item.state = DownloadState::Running;
             let item_cancel = cancel.child_token();
+            let delete_after_run = Arc::new(AtomicBool::new(false));
             item.run_cancel = Some(item_cancel.clone());
+            item.delete_after_run = Some(Arc::clone(&delete_after_run));
             let download = Arc::clone(&item.download);
             st.active_tasks += 1;
             active += 1;
@@ -573,6 +580,7 @@ impl ManagerInner {
             let inner = Arc::clone(self);
             tokio::spawn(async move {
                 let outcome = download.run(item_cancel).await;
+                let completed = outcome.is_ok();
                 let next_state = match outcome {
                     Ok(()) => DownloadState::Done,
                     Err(CoreError::Paused) => DownloadState::Paused,
@@ -582,32 +590,33 @@ impl ManagerInner {
                     },
                 };
 
+                let should_delete = {
+                    let mut st = inner.state.lock().expect("queue mutex poisoned");
+                    if let Some(it) = st.items.get_mut(&id) {
+                        it.run_cancel = None;
+                        it.delete_after_run = None;
+                        it.state = next_state.clone();
+                        let _ = inner.store.update_state(id, &next_state);
+                        false
+                    } else {
+                        delete_after_run.load(Ordering::SeqCst)
+                    }
+                };
+
+                if should_delete {
+                    // Read paths after `download.run` has unwound and closed handles.
+                    // Delete `final_path` only if this download actually finished.
+                    let part = download.part_path();
+                    let final_path = completed.then(|| download.info().1).flatten();
+                    remove_files(part.as_deref(), final_path.as_deref());
+                }
+
                 {
                     let mut st = inner.state.lock().expect("queue mutex poisoned");
                     st.active_tasks = st.active_tasks.saturating_sub(1);
-                    if let Some(it) = st.items.get_mut(&id) {
-                        it.run_cancel = None;
-                        it.state = next_state.clone();
-                        let _ = inner.store.update_state(id, &next_state);
-                    }
                 }
                 inner.wakeup.notify_waiters();
             });
-        }
-    }
-
-    async fn wait_for_no_active_tasks(&self) {
-        loop {
-            let notified = self.wakeup.notified();
-            tokio::pin!(notified);
-            {
-                let st = self.state.lock().expect("queue mutex poisoned");
-                if st.active_tasks == 0 {
-                    return;
-                }
-                notified.as_mut().enable();
-            }
-            notified.await;
         }
     }
 }

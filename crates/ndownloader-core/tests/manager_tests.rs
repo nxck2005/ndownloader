@@ -301,3 +301,103 @@ async fn sqlite_restart_recovers_and_resumes_in_progress_download() {
     let reloaded = m3.snapshot().into_iter().find(|r| r.id == id).unwrap();
     assert_eq!(reloaded.speed_limit_bps, 123_456);
 }
+
+#[tokio::test]
+async fn remove_running_from_outside_tokio_cleans_only_its_own_files_without_clobbering_user_file()
+{
+    let data = payload(512 * 1024);
+    let mut doomed_knob = ServerKnob::ranged(data.clone());
+    doomed_knob.delay = Duration::from_millis(80);
+    let srv_doomed = FakeServer::start_http(doomed_knob).await;
+
+    let mut slow_knob = ServerKnob::ranged(data.clone());
+    slow_knob.delay = Duration::from_millis(250);
+    let srv_slow = FakeServer::start_http(slow_knob).await;
+
+    let mut opts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+    opts.max_active = 2;
+    let m = Manager::new(opts).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    let doomed = m
+        .add(add_opts(srv_doomed.url("/doomed.bin"), dir.path()))
+        .unwrap();
+    let slow = m
+        .add(add_opts(srv_slow.url("/slow.bin"), dir.path()))
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    m.start(cancel.clone());
+
+    wait_for_bytes(&m, doomed).await;
+    let doomed_final = m
+        .snapshot()
+        .into_iter()
+        .find(|r| r.id == doomed)
+        .unwrap()
+        .output_path
+        .unwrap();
+    let doomed_part = part_path(&doomed_final);
+    assert!(doomed_part.exists());
+
+    // Place a user-owned file at the unfinished download's planned final path.
+    fs::write(&doomed_final, b"user-owned content").unwrap();
+
+    // Call `remove(doomed, true)` from a plain OS thread (no Tokio runtime!).
+    let m_thread = m.clone();
+    std::thread::spawn(move || m_thread.remove(doomed, true).unwrap())
+        .join()
+        .expect("remove from non-Tokio thread panicked");
+
+    // Doomed `.ndpart` must disappear promptly even while `slow` is still running.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while doomed_part.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !doomed_part.exists(),
+        "removed download's .ndpart was not cleaned up while peer stayed active"
+    );
+    assert_eq!(
+        fs::read(&doomed_final).unwrap(),
+        b"user-owned content",
+        "unfinished download deleted user's file at final_path"
+    );
+
+    // Let `slow` finish cleanly and verify byte-exactness.
+    srv_slow.state.lock().unwrap().delay = Duration::ZERO;
+    m.wait().await.unwrap();
+    let slow_path = m
+        .snapshot()
+        .into_iter()
+        .find(|r| r.id == slow)
+        .unwrap()
+        .output_path
+        .unwrap();
+    assert_eq!(fs::read(&slow_path).unwrap(), data);
+
+    // Also verify removing a paused unfinished download does not delete a file at final_path.
+    srv_doomed.state.lock().unwrap().delay = Duration::from_millis(50);
+    let paused_id = m
+        .add(add_opts(srv_doomed.url("/paused.bin"), dir.path()))
+        .unwrap();
+    wait_for_bytes(&m, paused_id).await;
+    m.pause(paused_id).unwrap();
+    wait_for_state(&m, paused_id, |s| *s == DownloadState::Paused).await;
+    let paused_final = m
+        .snapshot()
+        .into_iter()
+        .find(|r| r.id == paused_id)
+        .unwrap()
+        .output_path
+        .unwrap();
+    let paused_part = part_path(&paused_final);
+    assert!(paused_part.exists());
+    fs::write(&paused_final, b"keep me").unwrap();
+
+    m.remove(paused_id, true).unwrap();
+    assert!(!paused_part.exists());
+    assert_eq!(fs::read(&paused_final).unwrap(), b"keep me");
+
+    cancel.cancel();
+}

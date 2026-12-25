@@ -87,6 +87,8 @@ impl Progress {
                 .map(|w| w.load(Ordering::Relaxed))
                 .collect(),
             elapsed_ms: end.saturating_sub(started),
+            chunk_count: 0,
+            completed_chunks: Vec::new(),
         }
     }
 }

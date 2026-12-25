@@ -1,14 +1,56 @@
 //! SQLite persistence for downloads, completed chunk indices, and crash recovery.
 
+use crate::client::DEFAULT_THREADS;
+use crate::manager::DEFAULT_MAX_ACTIVE;
 use crate::{
     Category, CoreError, DownloadId, DownloadState, DownloadTarget, PackageId, RequestSpec,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Persisted application settings stored in SQLite.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub default_dir: PathBuf,
+    pub max_active: usize,
+    pub threads_per_download: usize,
+    pub global_speed_limit_bps: u64,
+    pub force_http1: bool,
+    pub minimize_to_tray: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            default_dir: default_download_dir(),
+            max_active: DEFAULT_MAX_ACTIVE,
+            threads_per_download: DEFAULT_THREADS,
+            global_speed_limit_bps: 0,
+            force_http1: true,
+            minimize_to_tray: true,
+        }
+    }
+}
+
+/// Standard OS app-data directory (`~/.local/share/ndownloader` on Linux,
+/// `%APPDATA%\ndownloader` on Windows).
+pub fn default_data_dir() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ndownloader")
+}
+
+/// Standard OS downloads directory, falling back to home or `.`.
+pub fn default_download_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
 
 /// Input used when inserting a new download into the database.
 #[derive(Clone, Debug)]
@@ -98,6 +140,11 @@ impl Store {
                      REFERENCES downloads(id) ON DELETE CASCADE,
                  chunk_index INTEGER NOT NULL,
                  PRIMARY KEY (download_id, chunk_index)
+             );
+
+             CREATE TABLE IF NOT EXISTS settings (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
              );",
         )?;
 
@@ -335,6 +382,33 @@ impl Store {
         conn.execute("DELETE FROM downloads WHERE id = ?1", params![id.0])?;
         Ok(())
     }
+
+    pub fn load_settings(&self) -> Result<AppSettings, CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'app_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
+        let json = serde_json::to_string(settings)
+            .map_err(|e| CoreError::Transfer(format!("serialize AppSettings: {e}")))?;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
 }
 
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
@@ -509,5 +583,16 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        let custom = AppSettings {
+            default_dir: dir.path().join("custom"),
+            max_active: 6,
+            threads_per_download: 12,
+            global_speed_limit_bps: 2_500_000,
+            force_http1: false,
+            minimize_to_tray: false,
+        };
+        reopened.save_settings(&custom).unwrap();
+        assert_eq!(reopened.load_settings().unwrap(), custom);
     }
 }

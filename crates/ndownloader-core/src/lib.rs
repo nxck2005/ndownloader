@@ -179,6 +179,10 @@ pub struct DownloadProgress {
     pub done: u64,
     pub worker_bytes: Vec<u64>,
     pub elapsed_ms: u64,
+    /// Total planned chunks for ranged downloads (`0` for single-stream or before probe).
+    pub chunk_count: u32,
+    /// Indices of verified completed chunks (for resume and segment-map display).
+    pub completed_chunks: Vec<u32>,
 }
 
 /// Consistent-enough snapshot of a queue row for rendering.

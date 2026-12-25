@@ -273,6 +273,8 @@ async fn sqlite_restart_recovers_and_resumes_in_progress_download() {
     let restored = m2.snapshot().into_iter().find(|r| r.id == id).unwrap();
     assert_eq!(restored.state, DownloadState::Paused);
     assert!(restored.progress.done > 0);
+    assert_eq!(restored.progress.chunk_count, 16);
+    assert!(!restored.progress.completed_chunks.is_empty());
 
     let cancel2 = CancellationToken::new();
     m2.start(cancel2.clone());

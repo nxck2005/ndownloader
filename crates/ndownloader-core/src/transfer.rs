@@ -145,7 +145,19 @@ impl Download {
     }
 
     pub fn progress_snapshot(&self) -> DownloadProgress {
-        self.prog.snapshot()
+        let mut snap = self.prog.snapshot();
+        let m = self.meta.lock().expect("meta mutex poisoned");
+        if let (Some(target), Some(cs)) = (&m.target, m.chunk_size)
+            && target.resumable
+            && let Some(size) = target.size
+            && cs > 0
+        {
+            snap.chunk_count = size.div_ceil(cs) as u32;
+            let mut completed: Vec<u32> = m.completed_chunks.iter().copied().collect();
+            completed.sort_unstable();
+            snap.completed_chunks = completed;
+        }
+        snap
     }
 
     pub fn info(&self) -> (Option<DownloadTarget>, Option<PathBuf>, Category) {

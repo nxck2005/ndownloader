@@ -114,6 +114,15 @@ api.webRequest?.onBeforeRequest.addListener(
   { urls: ["http://*/*", "https://*/*"] }
 );
 
+// Also record in onHeadersReceived (just before downloads.onCreated) so slow
+// POST responses (>30s) or MV3 service-worker restarts do not lose the method.
+api.webRequest?.onHeadersReceived.addListener(
+  (details) => {
+    recordRequestMethod(details.url, details.method);
+  },
+  { urls: ["http://*/*", "https://*/*"] }
+);
+
 api.downloads.onCreated.addListener(async (item) => {
   const targetUrl = item.finalUrl || item.url;
   if (!isHttpUrl(targetUrl)) return;

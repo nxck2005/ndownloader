@@ -1,0 +1,482 @@
+//! Shared local HTTP/1.1 and TLS HTTP/2 test server for `ndownloader-core` tests.
+#![allow(dead_code)]
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Frame, Incoming};
+use hyper::header::{
+    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH,
+    CONTENT_RANGE, ETAG, IF_RANGE, LOCATION, RANGE,
+};
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode, Version};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use std::convert::Infallible;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+
+type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+
+/// Deterministic, non-repeating payload that catches spliced or misaligned writes.
+pub fn payload(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i.wrapping_mul(7)).wrapping_add(i / 251)) as u8)
+        .collect()
+}
+
+#[derive(Default)]
+pub struct InflightCounter {
+    inner: Mutex<(usize, usize)>,
+}
+
+impl InflightCounter {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn enter(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.0 += 1;
+        if guard.0 > guard.1 {
+            guard.1 = guard.0;
+        }
+    }
+
+    fn leave(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.0 = guard.0.saturating_sub(1);
+    }
+
+    pub fn peak(&self) -> usize {
+        self.inner.lock().unwrap().1
+    }
+}
+
+pub struct ServerKnob {
+    pub data: Vec<u8>,
+    pub etag: Option<String>,
+    pub accept_ranges: bool,
+    pub gzip_if_offered: bool,
+    pub delay: Duration,
+    pub fail_from: usize,
+    pub change_etag_after: usize,
+    pub hang_after: Option<usize>,
+    pub content_disposition: Option<String>,
+    pub redirect_from: Option<String>,
+    pub redirect_to: Option<String>,
+    pub shared_inflight: Option<Arc<InflightCounter>>,
+
+    pub served: usize,
+    pub inflight: usize,
+    pub max_inflight: usize,
+    pub accept_encodings: Vec<String>,
+    pub http_versions: Vec<Version>,
+    pub last_headers: Vec<(String, String)>,
+}
+
+impl ServerKnob {
+    pub fn ranged(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            etag: Some("\"v1\"".to_string()),
+            accept_ranges: true,
+            gzip_if_offered: false,
+            delay: Duration::ZERO,
+            fail_from: 0,
+            change_etag_after: 0,
+            hang_after: None,
+            content_disposition: None,
+            redirect_from: None,
+            redirect_to: None,
+            shared_inflight: None,
+            served: 0,
+            inflight: 0,
+            max_inflight: 0,
+            accept_encodings: Vec::new(),
+            http_versions: Vec::new(),
+            last_headers: Vec::new(),
+        }
+    }
+
+    pub fn single_stream(data: Vec<u8>) -> Self {
+        let mut s = Self::ranged(data);
+        s.etag = None;
+        s.accept_ranges = false;
+        s
+    }
+}
+
+pub struct FakeServer {
+    pub addr: SocketAddr,
+    pub scheme: &'static str,
+    pub state: Arc<Mutex<ServerKnob>>,
+    pub cert_der: Option<Vec<u8>>,
+    shutdown: CancellationToken,
+}
+
+impl FakeServer {
+    pub fn url(&self, path: &str) -> String {
+        format!("{}://127.0.0.1:{}{}", self.scheme, self.addr.port(), path)
+    }
+
+    pub async fn start_http(knob: ServerKnob) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(knob));
+        let shutdown = CancellationToken::new();
+
+        let state_bg = Arc::clone(&state);
+        let shutdown_bg = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_bg.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let st = Arc::clone(&state_bg);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req| handle(req, Arc::clone(&st)));
+                            let _ = AutoBuilder::new(TokioExecutor::new())
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            scheme: "http",
+            state,
+            cert_der: None,
+            shutdown,
+        }
+    }
+
+    /// Starts a local TLS server advertising both `h2` and `http/1.1` over ALPN.
+    pub async fn start_tls_h2(knob: ServerKnob) -> Self {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+        ])
+        .unwrap();
+        let cert_der = certified.cert.der().to_vec();
+        let key_der = certified.signing_key.serialize_der();
+
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert_der.clone())],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key_der),
+                ),
+            )
+            .unwrap();
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(knob));
+        let shutdown = CancellationToken::new();
+
+        let state_bg = Arc::clone(&state);
+        let shutdown_bg = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_bg.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let acceptor = acceptor.clone();
+                        let st = Arc::clone(&state_bg);
+                        tokio::spawn(async move {
+                            let Ok(tls_stream) = acceptor.accept(stream).await else { return };
+                            let io = TokioIo::new(tls_stream);
+                            let svc = service_fn(move |req| handle(req, Arc::clone(&st)));
+                            let _ = AutoBuilder::new(TokioExecutor::new())
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            scheme: "https",
+            state,
+            cert_der: Some(cert_der),
+            shutdown,
+        }
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+struct InflightGuard {
+    state: Arc<Mutex<ServerKnob>>,
+    shared: Option<Arc<InflightCounter>>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.shared {
+            shared.leave();
+        }
+        let mut st = self.state.lock().unwrap();
+        st.inflight = st.inflight.saturating_sub(1);
+    }
+}
+
+async fn handle(
+    req: Request<Incoming>,
+    state: Arc<Mutex<ServerKnob>>,
+) -> Result<Response<BoxBody>, Infallible> {
+    let path = req.uri().path().to_string();
+    let version = req.version();
+    let ae = req
+        .headers()
+        .get(ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let range_hdr = req
+        .headers()
+        .get(RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let if_range_hdr = req
+        .headers()
+        .get(IF_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let headers_vec: Vec<(String, String)> = req
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+        .collect();
+
+    let (
+        n,
+        data,
+        etag,
+        accept_ranges,
+        gzip_if_offered,
+        delay,
+        fail_from,
+        mut hang_after,
+        disposition,
+        redirect,
+        shared,
+    ) = {
+        let mut st = state.lock().unwrap();
+        st.served += 1;
+        let n = st.served;
+        st.inflight += 1;
+        if st.inflight > st.max_inflight {
+            st.max_inflight = st.inflight;
+        }
+        st.accept_encodings.push(ae.clone());
+        st.http_versions.push(version);
+        st.last_headers = headers_vec;
+
+        let mut etag = st.etag.clone();
+        if st.change_etag_after > 0 && n > st.change_etag_after {
+            etag = Some("\"rotated\"".to_string());
+        }
+        let redirect = match (&st.redirect_from, &st.redirect_to) {
+            (Some(from), Some(to)) if from == &path => Some(to.clone()),
+            _ => None,
+        };
+        (
+            n,
+            st.data.clone(),
+            etag,
+            st.accept_ranges,
+            st.gzip_if_offered,
+            st.delay,
+            st.fail_from,
+            st.hang_after,
+            st.content_disposition.clone(),
+            redirect,
+            st.shared_inflight.clone(),
+        )
+    };
+
+    if let Some(shared_ref) = &shared {
+        shared_ref.enter();
+    }
+    let _guard = InflightGuard { state, shared };
+
+    if let Some(target) = redirect {
+        let res = Response::builder()
+            .status(StatusCode::FOUND)
+            .header(LOCATION, target)
+            .body(full_body(Bytes::new()))
+            .unwrap();
+        return Ok(res);
+    }
+
+    if !delay.is_zero() && n > 1 {
+        tokio::time::sleep(delay).await;
+    }
+    if fail_from > 0 && n > fail_from {
+        return Ok(Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(full_body(Bytes::from_static(b"injected 500")))
+            .unwrap());
+    }
+    if n <= 1 {
+        hang_after = None;
+    }
+
+    if !accept_ranges {
+        return Ok(serve_whole(
+            &data,
+            &ae,
+            gzip_if_offered,
+            hang_after,
+            disposition,
+        ));
+    }
+
+    let Some(range_str) = range_hdr else {
+        return Ok(serve_whole(
+            &data,
+            &ae,
+            gzip_if_offered,
+            hang_after,
+            disposition,
+        ));
+    };
+
+    if let (Some(ir), Some(current_etag)) = (&if_range_hdr, &etag)
+        && ir != current_etag
+    {
+        return Ok(serve_whole(
+            &data,
+            &ae,
+            gzip_if_offered,
+            hang_after,
+            disposition,
+        ));
+    }
+
+    let Some((start, end)) = parse_range(&range_str, data.len() as u64) else {
+        return Ok(Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .body(full_body(Bytes::new()))
+            .unwrap());
+    };
+
+    let slice = data[start as usize..=end as usize].to_vec();
+    let mut builder = Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(ACCEPT_RANGES, "bytes")
+        .header(CONTENT_RANGE, format!("bytes {start}-{end}/{}", data.len()))
+        .header(CONTENT_LENGTH, slice.len().to_string());
+    if let Some(et) = etag {
+        builder = builder.header(ETAG, et);
+    }
+    if let Some(cd) = disposition {
+        builder = builder.header(CONTENT_DISPOSITION, cd);
+    }
+
+    let body = match hang_after {
+        Some(prefix) => hanging_body(slice, prefix),
+        None => full_body(Bytes::from(slice)),
+    };
+    Ok(builder.body(body).unwrap())
+}
+
+fn serve_whole(
+    data: &[u8],
+    accept_encoding: &str,
+    gzip_if_offered: bool,
+    hang_after: Option<usize>,
+    disposition: Option<String>,
+) -> Response<BoxBody> {
+    let mut builder = Response::builder().status(StatusCode::OK);
+    if let Some(cd) = disposition {
+        builder = builder.header(CONTENT_DISPOSITION, cd);
+    }
+
+    if gzip_if_offered && accept_encoding.contains("gzip") {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(data).unwrap();
+        let compressed = enc.finish().unwrap();
+        return builder
+            .header(CONTENT_ENCODING, "gzip")
+            .body(full_body(Bytes::from(compressed)))
+            .unwrap();
+    }
+
+    builder = builder.header(CONTENT_LENGTH, data.len().to_string());
+    let body = match hang_after {
+        Some(prefix) => hanging_body(data.to_vec(), prefix),
+        None => full_body(Bytes::copy_from_slice(data)),
+    };
+    builder.body(body).unwrap()
+}
+
+fn full_body(bytes: Bytes) -> BoxBody {
+    Full::new(bytes).boxed()
+}
+
+fn hanging_body(data: Vec<u8>, prefix: usize) -> BoxBody {
+    let send = Bytes::from(data[..prefix.min(data.len())].to_vec());
+    PendingAfter { first: Some(send) }.boxed()
+}
+
+struct PendingAfter {
+    first: Option<Bytes>,
+}
+
+impl hyper::body::Body for PendingAfter {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(bytes) = self.first.take() {
+            std::task::Poll::Ready(Some(Ok(Frame::data(bytes))))
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+}
+
+fn parse_range(header: &str, size: u64) -> Option<(u64, u64)> {
+    let spec = header.strip_prefix("bytes=")?;
+    let (lo, hi) = spec.split_once('-')?;
+    let start: u64 = lo.parse().ok()?;
+    if start >= size {
+        return None;
+    }
+    let end = if hi.is_empty() {
+        size - 1
+    } else {
+        hi.parse::<u64>().ok()?.min(size - 1)
+    };
+    (start <= end).then_some((start, end))
+}

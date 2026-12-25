@@ -1,0 +1,189 @@
+//! Initial 1-byte ranged GET probe to learn size, filename, validator, and final URL.
+
+use crate::client::{Limiter, host_of};
+use crate::filename::resolve_filename;
+use crate::{CoreError, DownloadTarget, RequestSpec};
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, HeaderName, HeaderValue,
+    IF_RANGE, LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
+};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+/// Probes `spec.url` with a 1-byte ranged GET (`Range: bytes=0-0`).
+///
+/// `HEAD` is avoided because many servers misreport length or range support on it.
+/// On `416 Range Not Satisfiable` (typically a 0-byte resource), retries once
+/// without `Range`.
+pub async fn probe(
+    client: &Client,
+    limiter: Option<&Limiter>,
+    spec: &RequestSpec,
+    header_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<DownloadTarget, CoreError> {
+    Url::parse(&spec.url).map_err(|e| CoreError::InvalidUrl(spec.url.clone(), e.to_string()))?;
+
+    let probe_host = host_of(&spec.url);
+    let _permit = match limiter {
+        Some(l) => Some(l.acquire(&probe_host, cancel).await?),
+        None => None,
+    };
+
+    let mut res = send_probe(client, spec, true, header_timeout, cancel).await?;
+    if res.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        drop(res);
+        res = send_probe(client, spec, false, header_timeout, cancel).await?;
+    }
+
+    if !res.status().is_success() {
+        let status = res.status().as_u16();
+        let snippet = read_error_snippet(res).await;
+        return Err(CoreError::HttpStatus {
+            status,
+            detail: snippet,
+        });
+    }
+
+    let resolved_url = res.url().as_str().to_string();
+    let validator = validator_of(&res);
+    let disposition = res
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok());
+    let filename = resolve_filename(
+        disposition,
+        &resolved_url,
+        spec.suggested_filename.as_deref(),
+    );
+
+    let (size, resumable) = if res.status() == StatusCode::PARTIAL_CONTENT {
+        let content_range = res
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        match parse_content_range_total(content_range) {
+            Some(total) => (Some(total), true),
+            None => (None, false),
+        }
+    } else {
+        (res.content_length(), false)
+    };
+
+    Ok(DownloadTarget {
+        resolved_url,
+        filename,
+        size,
+        resumable,
+        validator,
+    })
+}
+
+async fn send_probe(
+    client: &Client,
+    spec: &RequestSpec,
+    ranged: bool,
+    header_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Response, CoreError> {
+    let mut req = apply_request_headers(client.get(&spec.url), spec);
+    if ranged {
+        req = req.header(RANGE, "bytes=0-0");
+    }
+
+    let send_fut = req.send();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(CoreError::Canceled),
+        res = tokio::time::timeout(header_timeout, send_fut) => {
+            match res {
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(err)) => Err(CoreError::Http(err)),
+                Err(_) => Err(CoreError::HeaderTimeout(header_timeout)),
+            }
+        }
+    }
+}
+
+/// Applies browser/user headers from `spec` while always enforcing
+/// `Accept-Encoding: identity` so byte ranges are never transparently decoded.
+pub(crate) fn apply_request_headers(mut req: RequestBuilder, spec: &RequestSpec) -> RequestBuilder {
+    for (k, v) in &spec.headers {
+        let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
+            continue;
+        };
+        if name == ACCEPT_ENCODING || name == RANGE || name == IF_RANGE {
+            continue;
+        }
+        if let Ok(value) = HeaderValue::from_str(v) {
+            req = req.header(name, value);
+        }
+    }
+    if let Some(referer) = &spec.referer
+        && let Ok(val) = HeaderValue::from_str(referer)
+    {
+        req = req.header(REFERER, val);
+    }
+    if let Some(ua) = &spec.user_agent
+        && let Ok(val) = HeaderValue::from_str(ua)
+    {
+        req = req.header(USER_AGENT, val);
+    }
+    if let Some(cookies) = &spec.cookies
+        && let Ok(val) = HeaderValue::from_str(cookies)
+    {
+        req = req.header(COOKIE, val);
+    }
+    req.header(ACCEPT_ENCODING, "identity")
+}
+
+pub(crate) async fn read_error_snippet(mut res: Response) -> String {
+    let mut buf = Vec::with_capacity(512);
+    while let Ok(Some(chunk)) = res.chunk().await {
+        let take = (512 - buf.len()).min(chunk.len());
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= 512 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).trim().to_string()
+}
+
+fn validator_of(res: &Response) -> Option<String> {
+    if let Some(etag) = res
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(etag.to_string());
+    }
+    res.headers()
+        .get(LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Parses `N` out of `bytes 0-0/N`. Rejects `*` because an unknown total cannot
+/// be planned into chunks.
+pub fn parse_content_range_total(value: &str) -> Option<u64> {
+    let (_, after) = value.split_once('/')?;
+    after.trim().parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_content_range_total;
+
+    #[test]
+    fn parse_content_range_total_handles_valid_and_unknown() {
+        assert_eq!(parse_content_range_total("bytes 0-0/1234"), Some(1234));
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+        assert_eq!(parse_content_range_total(""), None);
+        assert_eq!(parse_content_range_total("garbage"), None);
+    }
+}

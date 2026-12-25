@@ -140,13 +140,44 @@ fn spawn_sibling_gui() -> Result<(), String> {
     }
     // Critical: detach stdio to null so the child GUI never inherits the
     // browser's Native Messaging stdout pipe.
-    Command::new(&gui_bin)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        // Firefox on Windows runs Native Messaging hosts in a Job Object that
+        // terminates child processes when the host exits unless they break away.
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+        let breakaway = Command::new(&gui_bin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS)
+            .spawn();
+        if breakaway.is_ok() {
+            return Ok(());
+        }
+        // Fallback if the current Job Object disallows breakaway.
+        Command::new(&gui_bin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(&gui_bin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 #[cfg(all(test, unix))]

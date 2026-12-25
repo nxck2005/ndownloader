@@ -4,6 +4,42 @@ const api = globalThis.browser ?? globalThis.chrome;
 const HOST_NAME = "com.ndownloader.host";
 const BROWSER_NAME = typeof globalThis.browser !== "undefined" ? "firefox" : "chromium";
 const DEFAULT_SETTINGS = { enabled: true, minSizeKb: 0 };
+const METHOD_TTL_MS = 30_000;
+
+// Maps recent request URLs to their latest HTTP method so POST-triggered
+// downloads are left to the browser while POST -> 302/303 -> GET redirects
+// remain capturable.
+const recentRequestMethods = new Map();
+
+function pruneRequestMethods(now) {
+  for (const [url, entry] of recentRequestMethods) {
+    if (now - entry.at > METHOD_TTL_MS) {
+      recentRequestMethods.delete(url);
+    }
+  }
+}
+
+function recordRequestMethod(url, method) {
+  if (!isHttpUrl(url) || !method) return;
+  const now = Date.now();
+  if (recentRequestMethods.size > 100) {
+    pruneRequestMethods(now);
+  }
+  recentRequestMethods.set(url, {
+    method: String(method).toUpperCase(),
+    at: now,
+  });
+}
+
+function isNonGetDownload(item) {
+  const now = Date.now();
+  const targetUrl = item.finalUrl || item.url;
+  const entry = recentRequestMethods.get(targetUrl);
+  if (!entry || now - entry.at > METHOD_TTL_MS) {
+    return false;
+  }
+  return entry.method !== "GET";
+}
 
 function isHttpUrl(url) {
   return typeof url === "string" && /^https?:\/\//i.test(url);
@@ -71,9 +107,17 @@ function setupContextMenus() {
 api.runtime.onInstalled.addListener(setupContextMenus);
 api.runtime.onStartup?.addListener(setupContextMenus);
 
+api.webRequest?.onBeforeRequest.addListener(
+  (details) => {
+    recordRequestMethod(details.url, details.method);
+  },
+  { urls: ["http://*/*", "https://*/*"] }
+);
+
 api.downloads.onCreated.addListener(async (item) => {
   const targetUrl = item.finalUrl || item.url;
   if (!isHttpUrl(targetUrl)) return;
+  if (isNonGetDownload(item)) return;
 
   const settings = await getSettings();
   if (!settings.enabled) return;

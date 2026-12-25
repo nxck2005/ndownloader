@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ndownloader</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+    }
+    body {
+      margin: 0;
+      padding: 12px;
+      width: 270px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+    }
+    .status {
+      font-size: 12px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: color-mix(in srgb, currentColor 8%, transparent);
+    }
+    label.row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    input[type="number"] {
+      width: 78px;
+      padding: 3px 6px;
+    }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    button {
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+      cursor: pointer;
+      font: inherit;
+    }
+    .note {
+      font-size: 12px;
+      opacity: 0.8;
+      min-height: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <span>ndownloader</span>
+  </div>
+  <div id="status" class="status">Checking native host…</div>
+  <label class="row">
+    <span>Intercept downloads</span>
+    <input id="enabled" type="checkbox" />
+  </label>
+  <label class="row">
+    <span>Min size (KiB, 0 = all)</span>
+    <input id="minSizeKb" type="number" min="0" step="64" value="0" />
+  </label>
+  <div class="actions">
+    <button id="grabPage" type="button">Grab links on this page</button>
+    <button id="openApp" type="button">Open ndownloader</button>
+  </div>
+  <div id="note" class="note"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

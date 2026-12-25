@@ -7,7 +7,7 @@ passing and a commit pushed to `main` via `gh`.
 
 - [x] **Slice 1 — Local IPC Transport, Manifest Installer & Native Host (`ndownloader-ipc`, `ndownloader-host`):** Length-prefixed local Unix socket / Windows Named Pipe client transport, Native Messaging host manifest generator & installer for Firefox and Chromium-family browsers, and `ndownloader-host` forwarding + detached GUI launch with round-trip tests.
 - [x] **Slice 2 — GUI IPC Server, Single-Instance Handoff & Capture Dialog (`ndownloader-gui`):** Background async IPC listener (`UnixListener` / Windows Named Pipe), single-instance `ShowWindow` handoff on second launch, pre-filled Add-URL modal carrying browser cookies/`Referer`/`User-Agent`, silent `GrabLinks` routing into LinkGrabber, Settings browser-integration installer button, and headless GPUI tests.
-- [ ] **Slice 3 — Shared MV3 Browser Extension & Beta Verification (`extensions/browser/`):** Chromium + Firefox MV3 manifests, download interception + context menus in `background.js`, status/toggle popup UI, load instructions, and full workspace verification.
+- [x] **Slice 3 — Shared MV3 Browser Extension & Beta Verification (`extensions/browser/`):** Chromium + Firefox MV3 manifests, download interception + context menus in `background.js`, status/toggle popup UI, load instructions, and full workspace verification.
 
 ## Architecture Notes
 

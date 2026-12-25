@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "ndownloader",
+  "version": "0.3.0",
+  "description": "Intercept downloads and send links to the ndownloader desktop app.",
+  "permissions": [
+    "downloads",
+    "cookies",
+    "contextMenus",
+    "nativeMessaging",
+    "storage",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "ndownloader",
+    "default_popup": "popup.html"
+  }
+}

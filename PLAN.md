@@ -71,7 +71,7 @@ LinkGrabber and browser integration.
 - Package grouping with bulk edit and one-click move to Downloads.
 - **Verify:** core integration tests and headless GUI tests for LinkGrabber.
 
-### M4 — Browser Integration *(next)*
+### M4 — Browser Integration *(done — see `plans/M4_BROWSER.md`)*
 - Local IPC server in `ndownloader-gui` (Unix socket on Linux, Named Pipe on
   Windows) with single-instance handoff.
 - `ndownloader-host` native messaging bridge forwarding captures to the GUI.

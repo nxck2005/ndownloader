@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "ndownloader",
+  "version": "0.3.0",
+  "description": "Intercept downloads and send links to the ndownloader desktop app.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "ndownloader@nxck2005.github.io",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "downloads",
+    "cookies",
+    "contextMenus",
+    "nativeMessaging",
+    "storage",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "action": {
+    "default_title": "ndownloader",
+    "default_popup": "popup.html"
+  }
+}

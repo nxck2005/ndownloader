@@ -5,6 +5,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod browsers;
 mod dialogs;
 mod downloads_view;
 mod format;
@@ -73,6 +74,14 @@ fn main() {
     let db_path = data_dir.join("ndownloader.sqlite");
     let store = Store::open(&db_path).expect("failed to open SQLite store");
     let settings = store.load_settings().unwrap_or_default();
+    if settings.firefox_connected || settings.chromium_connected {
+        // The app may have been updated or moved since the browser was set up.
+        std::thread::spawn(|| {
+            if let Err(err) = browsers::register_and_unpack() {
+                eprintln!("ndownloader: {err}");
+            }
+        });
+    }
 
     let client = build_client(&ClientOptions {
         force_http1: settings.force_http1,

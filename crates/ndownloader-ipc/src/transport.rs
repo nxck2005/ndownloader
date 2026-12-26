@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn missing_socket_reports_not_running() {
         let missing = PathBuf::from("/tmp/ndownloader-definitely-missing-ipc.sock");
-        let err = send_local_request(&missing, &IpcRequest::Ping).unwrap_err();
+        let err = send_local_request(&missing, &IpcRequest::Ping { browser: None }).unwrap_err();
         assert!(is_not_running(&err), "unexpected error: {err:?}");
     }
 }

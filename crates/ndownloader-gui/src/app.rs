@@ -1,7 +1,9 @@
 //! Main `AppShell` view wired directly to `ndownloader_core::manager::Manager`.
 
+use crate::browsers::{self, Browser};
 use crate::dialogs::{
-    open_add_dialog, open_capture_dialog, open_paste_grab_dialog, open_speed_limit_dialog,
+    open_add_dialog, open_browser_dialog, open_capture_dialog, open_paste_grab_dialog,
+    open_speed_limit_dialog,
 };
 use crate::downloads_view::render_downloads;
 use crate::format::{RateTracker, count_of, display_name, human_rate, name_from_url};
@@ -35,8 +37,7 @@ use ndownloader_core::store::{AppSettings, Store};
 use ndownloader_core::{
     Category, CoreError, DownloadId, DownloadSnapshot, DownloadState, PackageId, RequestSpec,
 };
-use ndownloader_ipc::IpcRequest;
-use ndownloader_ipc::install::{install_manifests, sibling_host_binary};
+use ndownloader_ipc::{BrowserCapture, IpcRequest};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,9 +116,6 @@ pub struct AppShell {
     settings: AppSettings,
     /// Settings the engine was started with; some changes only apply on restart.
     started_with: AppSettings,
-    chromium_id_input: Entity<InputState>,
-    firefox_ready: bool,
-    chromium_ready: bool,
     tray: Option<Arc<TrayHandle>>,
     ipc_inbox: Option<IpcInbox>,
     minimize_to_tray: Arc<AtomicBool>,
@@ -178,9 +176,6 @@ impl AppShell {
             }
         });
 
-        let chromium_id_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("32 letters, a to p"));
-
         Self::bind_shortcuts(window, cx);
 
         let now = Instant::now();
@@ -191,9 +186,6 @@ impl AppShell {
             store,
             started_with: settings.clone(),
             settings,
-            chromium_id_input,
-            firefox_ready: false,
-            chromium_ready: false,
             tray,
             ipc_inbox,
             minimize_to_tray,
@@ -329,8 +321,18 @@ impl AppShell {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let IpcRequest::Ping {
+            browser: Some(name),
+        }
+        | IpcRequest::CaptureDownload(BrowserCapture {
+            browser: Some(name),
+            ..
+        }) = &req
+        {
+            shell.update(cx, |s, cx| s.heard_from_browser(name, cx));
+        }
         match req {
-            IpcRequest::Ping => {}
+            IpcRequest::Ping { .. } => {}
             IpcRequest::ShowWindow => {
                 cx.activate(true);
                 window.activate_window();
@@ -558,51 +560,50 @@ impl AppShell {
             || now.force_http1 != then.force_http1
     }
 
-    pub fn chromium_id_input(&self) -> &Entity<InputState> {
-        &self.chromium_id_input
+    pub fn browser_connected(&self, browser: Browser) -> bool {
+        match browser {
+            Browser::Firefox => self.settings.firefox_connected,
+            Browser::Chromium => self.settings.chromium_connected,
+        }
     }
 
-    /// Whether Firefox and the Chromium browsers were set up in this session.
-    pub fn browsers_ready(&self) -> (bool, bool) {
-        (self.firefox_ready, self.chromium_ready)
-    }
-
-    pub fn set_up_firefox(&mut self, cx: &mut Context<Self>) {
-        self.firefox_ready = self.install_browser_host(None, cx);
-    }
-
-    pub fn set_up_chromium(&mut self, cx: &mut Context<Self>) {
-        let id = self.chromium_id_input.read(cx).value().trim().to_string();
-        if id.is_empty() {
-            self.set_status("Enter the extension ID first", true, cx);
+    fn set_browser_connected(&mut self, browser: Browser, on: bool, cx: &mut Context<Self>) {
+        if self.browser_connected(browser) == on {
             return;
         }
-        self.chromium_ready = self.install_browser_host(Some(&id), cx);
+        self.update_settings(
+            |s| match browser {
+                Browser::Firefox => s.firefox_connected = on,
+                Browser::Chromium => s.chromium_connected = on,
+            },
+            cx,
+        );
     }
 
-    fn install_browser_host(&mut self, chromium_id: Option<&str>, cx: &mut Context<Self>) -> bool {
-        let result = sibling_host_binary().and_then(|bin| {
-            if bin.is_file() {
-                install_manifests(&bin, chromium_id).map(|_| None)
-            } else {
-                Ok(Some(bin))
+    /// Does what the app can do to set up `browser`, then shows what is left.
+    pub fn set_up_browser(
+        shell: Entity<Self>,
+        browser: Browser,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match browsers::set_up(browser) {
+            Ok(steps) => {
+                shell.update(cx, |s, cx| s.set_browser_connected(browser, false, cx));
+                open_browser_dialog(shell, browser, steps, window, cx);
             }
-        });
-        match result {
-            Ok(None) => {
-                cx.notify();
-                true
-            }
-            Ok(Some(missing)) => {
-                let text = format!("Browser helper not found at {}", missing.display());
-                self.set_status(text, true, cx);
-                false
-            }
-            Err(err) => {
-                self.set_status(format!("Browser setup failed: {err}"), true, cx);
-                false
-            }
+            Err(msg) => shell.update(cx, |s, cx| s.set_status(msg, true, cx)),
         }
+    }
+
+    /// `name` is what the extension calls the browser it runs in.
+    fn heard_from_browser(&mut self, name: &str, cx: &mut Context<Self>) {
+        let browser = if name == "firefox" {
+            Browser::Firefox
+        } else {
+            Browser::Chromium
+        };
+        self.set_browser_connected(browser, true, cx);
     }
 
     pub fn settings(&self) -> &AppSettings {
@@ -1380,6 +1381,7 @@ fn matches_section(row: &DownloadSnapshot, section: NavSection) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{AppShell, NavSection};
+    use crate::browsers::Browser;
     use gpui_kit::base::Root;
     use gpui_kit::component::ActiveTheme as _;
     use gpui_kit::test::TestWindowExt as _;
@@ -1670,6 +1672,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let (manager, grabber, store) = test_manager();
         let mgr_check = manager.clone();
+        let store_check = store.clone();
 
         let mut shell: Option<Entity<AppShell>> = None;
         let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
@@ -1705,6 +1708,20 @@ mod tests {
             );
             assert_eq!(shell.read(cx).section, NavSection::AllDownloads);
             assert_eq!(shell.read(cx).grabber_total_count(), 1);
+
+            // A browser counts as set up only once its extension has been in touch.
+            assert!(!shell.read(cx).browser_connected(Browser::Chromium));
+            AppShell::handle_ipc_request(
+                &shell,
+                ndownloader_ipc::IpcRequest::Ping {
+                    browser: Some("chromium".into()),
+                },
+                window,
+                cx,
+            );
+            assert!(shell.read(cx).browser_connected(Browser::Chromium));
+            assert!(!shell.read(cx).browser_connected(Browser::Firefox));
+            assert!(store_check.load_settings().unwrap().chromium_connected);
 
             // CaptureDownload pops the pre-filled Add URL modal carrying cookies, Referer, and UA.
             AppShell::handle_ipc_request(

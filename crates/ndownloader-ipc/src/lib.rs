@@ -30,10 +30,15 @@ pub struct BrowserCapture {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
-    Ping,
+    /// `browser` is set when the browser extension asks, so the app knows it works.
+    Ping {
+        browser: Option<String>,
+    },
     ShowWindow,
     CaptureDownload(BrowserCapture),
-    GrabLinks { urls: Vec<String> },
+    GrabLinks {
+        urls: Vec<String>,
+    },
 }
 
 /// Reply returned by `ndownloader-gui` (or `ndownloader-host`).

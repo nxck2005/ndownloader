@@ -1,6 +1,7 @@
-//! Dialogs: add downloads, speed limit, remove, folders, and LinkGrabber packages.
+//! Dialogs: add downloads, speed limit, remove, folders, browsers, and LinkGrabber packages.
 
 use crate::app::AppShell;
+use crate::browsers::{Browser, Step};
 use crate::format::{display_name, name_from_url, short_dir};
 use crate::ui::{Palette, category_icon, icon, icon_tile, segment, segments};
 use gpui_kit::assets::IconName;
@@ -8,6 +9,7 @@ use gpui_kit::component::{
     Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    clipboard::Clipboard,
     dialog::{Dialog, DialogAction, DialogClose, DialogFooter},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
@@ -643,6 +645,109 @@ pub fn open_folder_dialog(shell: Entity<AppShell>, window: &mut Window, cx: &mut
                 },
             )
     });
+}
+
+/// Tick for a browser whose extension has reached the app.
+pub fn connected_mark(p: &Palette) -> Div {
+    h_flex()
+        .gap(px(8.))
+        .text_size(px(13.))
+        .text_color(p.fg2)
+        .child(icon(IconName::Check, p.fg2).size(px(14.)))
+        .child("Connected")
+}
+
+/// Shows what is left to do in the browser and when its extension connects.
+pub fn open_browser_dialog(
+    shell: Entity<AppShell>,
+    browser: Browser,
+    steps: Vec<Step>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = match browser {
+        Browser::Firefox => "Set up Firefox",
+        Browser::Chromium => "Set up Chrome, Brave or Edge",
+    };
+
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let p = Palette::of(cx);
+        let status = if shell.read(cx).browser_connected(browser) {
+            connected_mark(&p)
+        } else {
+            div()
+                .text_size(px(13.))
+                .text_color(p.fg2)
+                .child("Waiting for the extension")
+        };
+
+        framed(dialog, 500., &p)
+            .title(heading(
+                IconName::Puzzle,
+                title.into(),
+                "Finish this in the browser".into(),
+                &p,
+            ))
+            .child(
+                v_flex()
+                    .gap(px(16.))
+                    .children(steps.iter().enumerate().map(|(i, s)| step_row(i, s, &p))),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(h_flex().flex_1().child(status))
+                    .child(
+                        div().flex_none().child(
+                            DialogClose::new().child(
+                                Button::new("browser-close")
+                                    .outline()
+                                    .h(px(36.))
+                                    .label("Close"),
+                            ),
+                        ),
+                    ),
+            )
+    });
+}
+
+fn step_row(index: usize, step: &Step, p: &Palette) -> Div {
+    let copy = step.copy.clone().map(|text| {
+        h_flex()
+            .pl(px(12.))
+            .pr(px(6.))
+            .py(px(6.))
+            .gap(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.bg)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .child(text.clone()),
+            )
+            .child(Clipboard::new(("browser-step", index)).value(text))
+    });
+    div()
+        .flex()
+        .gap(px(12.))
+        .child(
+            div()
+                .w(px(16.))
+                .flex_shrink_0()
+                .text_color(p.fg3)
+                .child(format!("{}.", index + 1)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .child(step.text)
+                .children(copy),
+        )
 }
 
 /// Takes any text and collects the links in it into LinkGrabber.

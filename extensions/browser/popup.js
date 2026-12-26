@@ -21,9 +21,9 @@ async function init() {
 
   const ping = await api.runtime.sendMessage({ action: "ping" });
   if (ping?.ok && ping.resp?.status === "pong") {
-    statusEl.textContent = `Connected · host v${ping.resp.version}`;
+    statusEl.textContent = `Connected to ndownloader ${ping.resp.version}`;
   } else {
-    statusEl.textContent = "Host not connected — install in ndownloader Settings";
+    statusEl.textContent = "Not connected. Click Set up in ndownloader Settings.";
   }
 }
 

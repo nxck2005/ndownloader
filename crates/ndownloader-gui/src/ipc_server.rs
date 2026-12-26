@@ -121,9 +121,12 @@ where
     };
 
     let response = match req {
-        IpcRequest::Ping => IpcResponse::Pong {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-        },
+        IpcRequest::Ping { .. } => {
+            let _ = tx.send(req);
+            IpcResponse::Pong {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            }
+        }
         other => match tx.send(other) {
             Ok(()) => IpcResponse::Accepted,
             Err(_) => IpcResponse::Error {
@@ -191,7 +194,10 @@ mod tests {
             start_ipc_server(sock.clone(), cancel.clone()).unwrap()
         };
 
-        let pong = send_local_request(&sock, &IpcRequest::Ping).unwrap();
+        let ping = IpcRequest::Ping {
+            browser: Some("firefox".into()),
+        };
+        let pong = send_local_request(&sock, &ping).unwrap();
         assert!(matches!(pong, IpcResponse::Pong { .. }));
 
         let capture = BrowserCapture {
@@ -208,7 +214,7 @@ mod tests {
         assert_eq!(resp, IpcResponse::Accepted);
 
         let drained = inbox.drain();
-        assert_eq!(drained, vec![IpcRequest::CaptureDownload(capture)]);
+        assert_eq!(drained, vec![ping, IpcRequest::CaptureDownload(capture)]);
 
         cancel.cancel();
         drop(guard);

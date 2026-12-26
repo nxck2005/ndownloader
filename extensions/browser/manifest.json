@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ndownloader",
-  "version": "0.3.0",
+  "version": "0.4.1",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3+9ETJSwpOyBAWP0BVE+GEByOX/stI3pAPw3ZlBs3TdcFY5TVPiauLWaPHl5FV0rF0hImEnmKM5aXrVHHKjwrpcJaCZ8AfwKuAHIG00yS1kyduNJ/hQWUvBTvOnqnKNfkUk5xaUbkVreldc4d47oxBFs8Z6+OwsXOCXvQFmkG/Bsch+Zc6SmdtPboyaeMkX4f077ajjSrAAW38KxW0ZBm9ViQqx0nItMA+gPJaxJivCWjnexhCcMskeTDQaJPSdpNIFhvtGa344jmpHYUVm8zycx5SwUkLlEuqjVxcW9k4irV8G+oh17WFR7gl9D5e6uuf5Y3/EnsKm5n9ts0y5bywIDAQAB",
   "description": "Intercept downloads and send links to the ndownloader desktop app.",
   "permissions": [
     "downloads",

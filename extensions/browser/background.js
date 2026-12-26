@@ -2,7 +2,7 @@
 
 const api = globalThis.browser ?? globalThis.chrome;
 const HOST_NAME = "com.ndownloader.host";
-const BROWSER_NAME = typeof globalThis.browser !== "undefined" ? "firefox" : "chromium";
+const BROWSER_NAME = api.runtime.getURL("").startsWith("moz-extension:") ? "firefox" : "chromium";
 const DEFAULT_SETTINGS = { enabled: true, minSizeKb: 0 };
 const METHOD_TTL_MS = 30_000;
 
@@ -104,8 +104,19 @@ function setupContextMenus() {
   });
 }
 
-api.runtime.onInstalled.addListener(setupContextMenus);
-api.runtime.onStartup?.addListener(setupContextMenus);
+// The app shows this browser as connected once it gets a ping with its name.
+function pingApp() {
+  return sendNative({ type: "ping", browser: BROWSER_NAME });
+}
+
+function onBrowserReady() {
+  setupContextMenus();
+  // Fails when the app is not set up yet.
+  pingApp().catch(() => {});
+}
+
+api.runtime.onInstalled.addListener(onBrowserReady);
+api.runtime.onStartup?.addListener(onBrowserReady);
 
 api.webRequest?.onBeforeRequest.addListener(
   (details) => {
@@ -177,7 +188,7 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     try {
       if (msg?.action === "ping") {
-        const resp = await sendNative({ type: "ping" });
+        const resp = await pingApp();
         sendResponse({ ok: true, resp });
         return;
       }

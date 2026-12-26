@@ -1,7 +1,8 @@
 //! Settings page. Every change is saved at once.
 
 use crate::app::{AppShell, on_click_open};
-use crate::dialogs::{open_folder_dialog, open_speed_limit_dialog};
+use crate::browsers::Browser;
+use crate::dialogs::{connected_mark, open_folder_dialog, open_speed_limit_dialog};
 use crate::format::{human_rate, short_dir};
 use crate::ui::{Palette, icon, segment, segments};
 use gpui_kit::assets::IconName;
@@ -9,7 +10,6 @@ use gpui_kit::component::{
     Disableable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::Input,
     switch::Switch,
     v_flex,
 };
@@ -342,60 +342,33 @@ fn window_card(shell: &AppShell, p: &Palette, cx: &mut Context<AppShell>) -> Div
 }
 
 fn browsers(shell: &AppShell, p: &Palette, cx: &mut Context<AppShell>) -> Div {
-    let (firefox_ready, chromium_ready) = shell.browsers_ready();
-    let done = || {
-        h_flex()
-            .gap(px(8.))
-            .text_size(px(13.))
-            .text_color(p.fg2)
-            .child(icon(IconName::Check, p.fg2).size(px(14.)))
-            .child("Set up")
-            .into_any_element()
-    };
-    let firefox = if firefox_ready {
-        done()
-    } else {
-        Button::new("settings-setup-firefox")
+    let browser = |id: &'static str, name, browser, cx: &mut Context<AppShell>| {
+        let connected = shell.browser_connected(browser);
+        let (note, label) = if connected {
+            ("Downloads open here", "Set up again")
+        } else {
+            ("Adds the ndownloader extension", "Set up")
+        };
+        let set_up = Button::new(id)
             .outline()
-            .label("Set up")
-            .on_click(cx.listener(|this, _, _, cx| this.set_up_firefox(cx)))
-            .into_any_element()
+            .label(label)
+            .on_click(on_click_open(cx, move |shell, window, cx| {
+                AppShell::set_up_browser(shell, browser, window, cx);
+            }));
+        let control = h_flex()
+            .gap(px(12.))
+            .when(connected, |s| s.child(connected_mark(p)))
+            .child(set_up);
+        row(name, note, control, p)
     };
-    let chromium = v_flex()
-        .px(px(16.))
-        .py(px(14.))
-        .gap(px(12.))
-        .child(v_flex().child("Chrome, Brave, Edge").child(
-            div().text_size(px(13.)).text_color(p.fg2).child(
-                "Needs the ID of the installed extension, from the browser's extensions page",
-            ),
-        ))
-        .child(
-            h_flex()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(shell.chromium_id_input()).id("settings-chromium-id")),
-                )
-                .child(if chromium_ready {
-                    done()
-                } else {
-                    Button::new("settings-setup-chromium")
-                        .outline()
-                        .label("Set up")
-                        .on_click(cx.listener(|this, _, _, cx| this.set_up_chromium(cx)))
-                        .into_any_element()
-                }),
-        )
-        .into_any_element();
-
-    card(
-        "Browsers",
-        vec![
-            row("Firefox", "Sends its downloads here", firefox, p),
-            chromium,
-        ],
-        p,
-    )
+    let rows = vec![
+        browser("settings-setup-firefox", "Firefox", Browser::Firefox, cx),
+        browser(
+            "settings-setup-chromium",
+            "Chrome, Brave, Edge",
+            Browser::Chromium,
+            cx,
+        ),
+    ];
+    card("Browsers", rows, p)
 }

@@ -23,7 +23,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.get(1).map(String::as_str) == Some("--install-manifests") {
-        return run_install_cli(&args[2..]);
+        return run_install_cli();
     }
 
     let endpoint = default_local_endpoint();
@@ -55,27 +55,16 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_install_cli(rest: &[String]) -> ExitCode {
-    let chromium_id = if rest.first().map(String::as_str) == Some("--chromium-id") {
-        rest.get(1).map(String::as_str)
-    } else {
-        None
-    };
-
+fn run_install_cli() -> ExitCode {
     let Ok(self_exe) = std::env::current_exe() else {
         eprintln!("ndownloader-host: could not resolve current executable path");
         return ExitCode::FAILURE;
     };
 
-    match install_manifests(&self_exe, chromium_id) {
-        Ok(report) => {
-            for path in &report.installed {
+    match install_manifests(&self_exe) {
+        Ok(installed) => {
+            for path in &installed {
                 println!("Installed: {}", path.display());
-            }
-            if report.skipped_chromium_missing_id {
-                println!(
-                    "Note: pass --chromium-id <EXTENSION_ID> to also register Chrome/Brave/Edge."
-                );
             }
             ExitCode::SUCCESS
         }
@@ -92,7 +81,7 @@ where
 {
     match send_local_request(endpoint, request) {
         Ok(resp) => return resp,
-        Err(err) if matches!(request, IpcRequest::Ping) && is_not_running(&err) => {
+        Err(err) if matches!(request, IpcRequest::Ping { .. }) && is_not_running(&err) => {
             // Let the browser extension know the native host is installed even
             // when the desktop app is currently closed.
             return IpcResponse::Pong {
@@ -191,7 +180,7 @@ mod tests {
     #[test]
     fn ping_succeeds_even_when_gui_is_offline() {
         let missing = Path::new("/tmp/ndownloader-host-offline-test.sock");
-        let resp = forward_request(missing, &IpcRequest::Ping, || {
+        let resp = forward_request(missing, &IpcRequest::Ping { browser: None }, || {
             panic!("Ping should not launch GUI")
         });
         assert!(matches!(resp, IpcResponse::Pong { .. }));

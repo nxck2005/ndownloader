@@ -59,37 +59,28 @@ Binaries are on the [releases page](https://github.com/nxck2005/ndownloader/rele
 | System | File |
 | --- | --- |
 | Linux (x86_64) | `ndownloader-linux-x86_64.tar.gz` |
-| Windows (x86_64) | `ndownloader-windows-x86_64.zip` |
+| Windows (x86_64) | `ndownloader-windows-x86_64-setup.exe` |
 | macOS (Apple Silicon) | `ndownloader-macos-aarch64.tar.gz` |
 
-Unpack the archive and run `ndownloader-gui`. Leave `ndownloader-host` in the same
-folder, since the browser extension uses it.
+On Windows, run the installer. It doesn't need an administrator. There is also a `.zip` if
+you don't want to install it.
+
+On Linux and macOS, unpack the archive and run `ndownloader-gui`. Keep `ndownloader-host`
+in the same folder, since the browser extension uses it.
 
 The binaries aren't signed, so Windows and macOS may show a warning. Checksums are in
 `SHA256SUMS.txt`.
 
 ## Browser extension
 
-The extension isn't in any browser store yet. Download
-`ndownloader-browser-extension.zip` from the
-[releases page](https://github.com/nxck2005/ndownloader/releases) and unpack it.
+The extension comes with the app. In ndownloader, open **Settings** and click **Set up**
+next to your browser.
 
-### Chrome, Brave, Edge, Chromium
+- Firefox: click **Add** when Firefox asks.
+- Chrome, Brave, Edge and Chromium: add the extension by hand with the three steps the app
+  shows. These browsers only install extensions from their own stores.
 
-1. Open `chrome://extensions` and turn on **Developer mode**.
-2. Click **Load unpacked** and pick the extension folder.
-3. Copy the extension ID.
-4. In ndownloader, go to **Settings**, paste the ID and click **Set up**.
-
-### Firefox
-
-1. In the extension folder, delete `manifest.json` and rename `manifest.firefox.json`
-   to `manifest.json`.
-2. Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…** and
-   pick `manifest.json`.
-3. In ndownloader, go to **Settings** and click **Set up** next to Firefox.
-
-Firefox drops temporary add-ons when it closes, so step 2 has to be repeated each time.
+The tick appears once the extension has connected.
 
 ## Building
 

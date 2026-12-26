@@ -218,7 +218,7 @@ pub enum CoreError {
     NoSuchDownload(DownloadId),
     #[error("remote content changed (partial file kept; remove and re-add the link to start over)")]
     ContentChanged,
-    #[error("HTTP {status}: {detail}")]
+    #[error("HTTP {status}{}{detail}", if detail.is_empty() { "" } else { ": " })]
     HttpStatus { status: u16, detail: String },
     #[error("response header timed out after {0:?}")]
     HeaderTimeout(std::time::Duration),

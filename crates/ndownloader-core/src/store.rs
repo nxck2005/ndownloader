@@ -13,6 +13,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// How the downloads list is drawn.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ListLayout {
+    #[default]
+    Roomy,
+    Compact,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
 /// Persisted application settings stored in SQLite.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -24,6 +40,10 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub clipboard_monitor: bool,
+    #[serde(default)]
+    pub list_layout: ListLayout,
+    #[serde(default)]
+    pub theme: ThemeChoice,
 }
 
 impl Default for AppSettings {
@@ -36,6 +56,8 @@ impl Default for AppSettings {
             force_http1: true,
             minimize_to_tray: true,
             clipboard_monitor: false,
+            list_layout: ListLayout::default(),
+            theme: ThemeChoice::default(),
         }
     }
 }
@@ -717,8 +739,33 @@ mod tests {
             force_http1: false,
             minimize_to_tray: false,
             clipboard_monitor: true,
+            list_layout: ListLayout::Compact,
+            theme: ThemeChoice::Dark,
         };
         reopened.save_settings(&custom).unwrap();
         assert_eq!(reopened.load_settings().unwrap(), custom);
+    }
+
+    #[test]
+    fn settings_saved_before_list_layout_and_theme_keep_their_values() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)",
+                [
+                    r#"{"default_dir":"/srv/dl","max_active":7,"threads_per_download":3,
+                    "global_speed_limit_bps":1024,"force_http1":false,"minimize_to_tray":false}"#,
+                ],
+            )
+            .unwrap();
+
+        let loaded = store.load_settings().unwrap();
+        assert_eq!(loaded.default_dir, PathBuf::from("/srv/dl"));
+        assert_eq!(loaded.max_active, 7);
+        assert_eq!(loaded.list_layout, ListLayout::Roomy);
+        assert_eq!(loaded.theme, ThemeChoice::System);
     }
 }

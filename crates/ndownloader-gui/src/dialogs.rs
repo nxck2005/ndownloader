@@ -1,25 +1,28 @@
-//! Modal dialogs: Add URL, Global Speed Limit, and Remove Confirmation.
+//! Dialogs: add downloads, speed limit, remove, folders, and LinkGrabber packages.
 
 use crate::app::AppShell;
-use crate::format::{display_name, human_rate};
+use crate::format::{display_name, name_from_url, short_dir};
+use crate::ui::{Palette, category_icon, icon, icon_tile, segment, segments};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, WindowExt as _,
+    Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    dialog::{DialogAction, DialogClose, DialogFooter},
+    dialog::{Dialog, DialogAction, DialogClose, DialogFooter},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputState, Textarea, TextareaState},
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Entity, Focusable as _, ParentElement as _, Styled as _, Window, div, px,
+    App, AppContext as _, Div, Entity, Focusable as _, FontWeight, IntoElement, ParentElement as _,
+    PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use ndownloader_core::grabber::extract_urls;
 use ndownloader_core::probe::same_origin;
-use ndownloader_core::store::{AppSettings, home_dir};
-use ndownloader_core::{DownloadSnapshot, PackageId, RequestSpec};
+use ndownloader_core::store::home_dir;
+use ndownloader_core::{Category, DownloadId, DownloadSnapshot, PackageId, RequestSpec};
 use ndownloader_ipc::BrowserCapture;
-use ndownloader_ipc::install::{install_manifests, sibling_host_binary};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -34,13 +37,13 @@ pub fn parse_urls(raw: &str) -> Result<Vec<String>, String> {
         .collect();
 
     if tokens.is_empty() {
-        return Err("Enter at least one http:// or https:// URL.".to_string());
+        return Err("Enter at least one http or https link.".to_string());
     }
 
     for url in &tokens {
         let lower = url.to_ascii_lowercase();
         if !lower.starts_with("http://") && !lower.starts_with("https://") {
-            return Err(format!("Unsupported URL scheme: {url}"));
+            return Err(format!("Only http and https links work: {url}"));
         }
     }
     Ok(tokens)
@@ -109,378 +112,484 @@ pub fn build_requests_from_dialog(
         .collect()
 }
 
-/// Opens the IDM-style Add URL modal dialog.
-pub fn open_add_url_dialog(
-    shell: Entity<AppShell>,
-    default_dir: String,
-    window: &mut Window,
-    cx: &mut gpui_kit::App,
-) {
-    open_add_url_dialog_with_capture(shell, default_dir, None, window, cx);
+type ErrorSlot = Rc<RefCell<Option<String>>>;
+/// Adds the downloads, paused or not, and says whether the dialog can close.
+type Submit = Rc<dyn Fn(bool, &mut Window, &mut App) -> bool>;
+
+/// Size and spacing shared by every dialog.
+fn framed(dialog: Dialog, width: f32, p: &Palette) -> Dialog {
+    dialog
+        .w(px(width))
+        .p(px(24.))
+        .bg(p.card)
+        .text_size(px(14.))
+        .line_height(px(20.))
 }
 
-/// Opens the Add URL modal dialog optionally pre-filled from a browser download
-/// capture (carrying filename, cookies, `Referer`, and `User-Agent`).
-pub fn open_add_url_dialog_with_capture(
+fn heading(name: IconName, title: String, note: String, p: &Palette) -> Div {
+    h_flex()
+        .gap(px(14.))
+        .pr(px(24.))
+        .pb(px(12.))
+        .child(icon_tile(name, p))
+        .child(
+            v_flex()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .line_height(px(22.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(p.fg2)
+                        .child(note),
+                ),
+        )
+}
+
+fn field(label: &'static str, control: impl IntoElement, p: &Palette) -> Div {
+    v_flex()
+        .gap(px(6.))
+        .child(div().text_size(px(13.)).text_color(p.fg2).child(label))
+        .child(control)
+}
+
+/// Folder path that can be typed or picked with Browse.
+fn folder_field(
+    id: &'static str,
+    label: &'static str,
+    input: &Entity<InputState>,
+    error: &ErrorSlot,
+    p: &Palette,
+) -> Div {
+    let (pick_into, error) = (input.clone(), error.clone());
+    let browse = Button::new(SharedString::from(format!("{id}-browse")))
+        .small()
+        .label("Browse")
+        .on_click(move |_, window, cx| {
+            browse_folder(pick_into.clone(), error.clone(), window, cx);
+        });
+    let control = Input::new(input)
+        .id(id)
+        .min_h(px(38.))
+        .prefix(icon(IconName::FolderOpen, p.fg3))
+        .suffix(browse);
+    field(label, control, p)
+}
+
+fn browse_folder(input: Entity<InputState>, error: ErrorSlot, window: &mut Window, cx: &mut App) {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: None,
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let picked = picked.await;
+            let _ = cx.update(|window, cx| {
+                match picked {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(dir) = paths.first() {
+                            let dir = short_dir(dir);
+                            input.update(cx, |input, cx| input.set_value(dir, window, cx));
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        *error.borrow_mut() = Some(
+                            "This desktop has no folder picker. Type the folder instead.".into(),
+                        );
+                    }
+                    // Closed without picking a folder.
+                    Ok(Ok(None)) | Err(_) => {}
+                }
+                window.refresh();
+            });
+        })
+        .detach();
+}
+
+fn error_line(error: &ErrorSlot, p: &Palette) -> Option<Div> {
+    let text = error.borrow().clone()?;
+    Some(
+        div()
+            .flex()
+            .gap(px(8.))
+            .text_size(px(13.))
+            .text_color(p.bad)
+            .child(icon(IconName::TriangleAlert, p.bad).mt(px(2.)))
+            .child(div().flex_1().min_w_0().child(text)),
+    )
+}
+
+/// Cancel and one main button, which runs the dialog's `on_ok`.
+fn footer(cancel_id: &'static str, confirm: Button) -> DialogFooter {
+    DialogFooter::new()
+        .child(
+            // The kit stretches both to equal halves unless something holds them.
+            div().flex_none().child(
+                DialogClose::new()
+                    .child(Button::new(cancel_id).outline().h(px(36.)).label("Cancel")),
+            ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .child(DialogAction::new().child(confirm.h(px(36.)))),
+        )
+}
+
+pub fn open_add_dialog(shell: Entity<AppShell>, links: String, window: &mut Window, cx: &mut App) {
+    open_download_dialog(shell, links, None, window, cx);
+}
+
+/// Opens the Add dialog for a download the browser handed over, keeping its
+/// file name, cookies, `Referer`, and `User-Agent`.
+pub fn open_capture_dialog(
     shell: Entity<AppShell>,
-    default_dir: String,
+    capture: BrowserCapture,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_download_dialog(shell, capture.url.clone(), Some(capture), window, cx);
+}
+
+fn open_download_dialog(
+    shell: Entity<AppShell>,
+    links: String,
     capture: Option<BrowserCapture>,
     window: &mut Window,
-    cx: &mut gpui_kit::App,
+    cx: &mut App,
 ) {
-    let initial_url = capture.as_ref().map(|c| c.url.clone()).unwrap_or_default();
-    let initial_filename = capture
+    let default_dir = short_dir(&shell.read(cx).settings().default_dir);
+    let initial_name = capture
         .as_ref()
         .and_then(|c| c.suggested_filename.clone())
         .unwrap_or_default();
-    let capture_note = capture.as_ref().map(browser_capture_summary);
-    let title = if capture.is_some() {
-        "Browser Download"
-    } else {
-        "Add Download"
-    };
 
-    let url_input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .default_value(initial_url)
-            .placeholder("https://example.com/file.iso (space-separated for batch)")
+    let links_input = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .rows(3)
+            .submit_on_enter(true)
+            .default_value(links)
+            .placeholder("https://")
     });
+    let name_input = cx.new(|cx| InputState::new(window, cx).default_value(initial_name));
     let dir_input = cx.new(|cx| InputState::new(window, cx).default_value(default_dir));
-    let filename_input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .default_value(initial_filename)
-            .placeholder("Auto-detect from server")
-    });
-    let start_paused = Rc::new(Cell::new(false));
-    let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let chosen_type: Rc<Cell<Option<Category>>> = Rc::default();
+    let error = ErrorSlot::default();
     let initial_focus = Cell::new(true);
+    let shown_guess = RefCell::new(String::new());
+
+    let submit: Submit = {
+        let (shell, capture, error) = (shell.clone(), capture.clone(), error.clone());
+        let (links_input, name_input) = (links_input.clone(), name_input.clone());
+        let (dir_input, chosen_type) = (dir_input.clone(), chosen_type.clone());
+        Rc::new(move |start_paused, window, cx| {
+            let form = parse_urls(&links_input.read(cx).value())
+                .and_then(|urls| Ok((urls, resolve_folder_input(&dir_input.read(cx).value())?)));
+            let (urls, dir) = match form {
+                Ok(form) => form,
+                Err(msg) => {
+                    *error.borrow_mut() = Some(msg);
+                    window.refresh();
+                    return false;
+                }
+            };
+            let name = name_input.read(cx).value().trim().to_string();
+            let name = (!name.is_empty()).then_some(name);
+            let specs = build_requests_from_dialog(urls, name, capture.as_ref());
+            let outcome = shell.update(cx, |s, cx| {
+                s.enqueue_requests(specs, dir, chosen_type.get(), start_paused, cx)
+            });
+            let Some(err) = outcome.error else {
+                return true;
+            };
+            let remaining = outcome.remaining.join("\n");
+            links_input.update(cx, |input, cx| input.set_value(remaining, window, cx));
+            *error.borrow_mut() = Some(format!(
+                "Added {}, {} not added: {err}",
+                outcome.added,
+                outcome.remaining.len()
+            ));
+            window.refresh();
+            false
+        })
+    };
 
     window.open_dialog(cx, move |dialog, window, cx| {
         if initial_focus.replace(false) {
-            url_input.focus_handle(cx).focus(window, cx);
+            if capture.is_some() {
+                name_input.focus_handle(cx).focus(window, cx);
+            } else {
+                links_input.focus_handle(cx).focus(window, cx);
+            }
         }
 
-        let theme = cx.theme();
-        let muted_fg = theme.muted_foreground;
-        let danger = theme.danger;
+        let p = Palette::of(cx);
+        let links = links_input.read(cx).value();
+        let mut urls = links.split_whitespace();
+        let first = urls.next().unwrap_or_default();
+        let single = urls.next().is_none();
 
-        let url_in = url_input.clone();
-        let dir_in = dir_input.clone();
-        let file_in = filename_input.clone();
-        let paused_flag = start_paused.clone();
-        let paused_ok = start_paused.clone();
-        let err_view = error_msg.clone();
-        let err_ok = error_msg.clone();
-        let shell_ok = shell.clone();
-        let capture_ok = capture.clone();
-        let current_err = err_view.borrow().clone();
+        // The name field shows what the link itself suggests until you type.
+        let guess = name_from_url(first).unwrap_or_else(|| "From the server".into());
+        if *shown_guess.borrow() != guess {
+            shown_guess.replace(guess.clone());
+            name_input.update(cx, |input, cx| {
+                input.set_placeholder(guess.clone(), window, cx);
+            });
+        }
+        let typed = name_input.read(cx).value();
+        let name = if typed.is_empty() { &guess } else { &*typed };
+        let shown_type = chosen_type
+            .get()
+            .or_else(|| single.then(|| Category::from_filename(name)));
 
-        dialog
-            .title(title)
-            .w(px(520.))
+        let header = match &capture {
+            Some(cap) => heading(
+                category_icon(shown_type.unwrap_or_default()),
+                format!("Download from {}", browser_name(cap)),
+                cap.url.clone(),
+                &p,
+            ),
+            None => heading(
+                IconName::Plus,
+                "Add download".into(),
+                "File name and type are filled in from the link".into(),
+                &p,
+            ),
+        };
+        let types = segments(&p).w_full().children(Category::ALL.map(|cat| {
+            let on = shown_type == Some(cat);
+            let chosen_type = chosen_type.clone();
+            segment(format!("add-type-{}", cat.as_db_str()), on, &p)
+                .flex_1()
+                .flex_col()
+                .h(px(56.))
+                .px(px(4.))
+                .gap(px(4.))
+                .on_click(move |_, window, _| {
+                    chosen_type.set(Some(cat));
+                    window.refresh();
+                })
+                .child(icon(category_icon(cat), if on { p.fg } else { p.fg3 }))
+                .child(cat.label())
+        }));
+        let (submit_paused, submit_ok) = (submit.clone(), submit.clone());
+
+        framed(dialog, 540., &p)
+            .title(header)
             .child(
                 v_flex()
-                    .gap_3()
-                    .children(
-                        capture_note
-                            .clone()
-                            .map(|note| div().text_xs().text_color(muted_fg).child(note)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted_fg).child("URL(s)"))
-                            .child(Input::new(&url_input).id("add-url-input")),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted_fg).child("Save to folder"))
-                            .child(Input::new(&dir_input).id("add-dir-input")),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child("Filename override (optional, single URL)"),
-                            )
-                            .child(Input::new(&filename_input).id("add-filename-input")),
-                    )
-                    .child(
-                        Checkbox::new("add-start-paused")
-                            .label("Add paused (start later)")
-                            .checked(paused_flag.get())
-                            .on_click(move |checked, _, _| {
-                                paused_flag.set(*checked);
-                            }),
-                    )
-                    .children(
-                        current_err
-                            .map(|e| div().text_xs().text_color(danger).child(format!("! {e}"))),
-                    ),
+                    .gap(px(16.))
+                    .when(capture.is_none(), |s| {
+                        s.child(field(
+                            "Links, one per line",
+                            Textarea::new(&links_input).h(px(84.)),
+                            &p,
+                        ))
+                    })
+                    .when(single, |s| {
+                        s.child(field(
+                            "File name",
+                            Input::new(&name_input)
+                                .id("add-filename-input")
+                                .min_h(px(38.)),
+                            &p,
+                        ))
+                    })
+                    .child(folder_field(
+                        "add-dir-input",
+                        "Save in",
+                        &dir_input,
+                        &error,
+                        &p,
+                    ))
+                    .child(field("File type", types, &p))
+                    .children(error_line(&error, &p)),
             )
             .footer(
                 DialogFooter::new()
                     .child(
-                        DialogClose::new().child(Button::new("add-cancel").ghost().label("Cancel")),
+                        Button::new("add-paused")
+                            .outline()
+                            .h(px(36.))
+                            .label("Add paused")
+                            .on_click(move |_, window, cx| {
+                                if submit_paused(true, window, cx) {
+                                    window.close_dialog(cx);
+                                }
+                            }),
                     )
                     .child(
-                        DialogAction::new()
-                            .child(Button::new("add-confirm").primary().label("Download")),
+                        div().flex_none().child(
+                            DialogAction::new().child(
+                                Button::new("add-confirm")
+                                    .primary()
+                                    .h(px(36.))
+                                    .icon(icon(IconName::Download, p.bg))
+                                    .label("Download"),
+                            ),
+                        ),
                     ),
             )
-            .on_ok(move |_, window, cx| {
-                let raw_urls = url_in.read(cx).value().to_string();
-                let urls = match parse_urls(&raw_urls) {
-                    Ok(u) => u,
-                    Err(msg) => {
-                        *err_ok.borrow_mut() = Some(msg);
-                        return false;
-                    }
-                };
-                let dir_str = dir_in.read(cx).value().to_string();
-                let dir = if dir_str.trim().is_empty() {
-                    shell_ok.read(cx).settings().default_dir.clone()
-                } else {
-                    match resolve_folder_input(&dir_str) {
-                        Ok(p) => p,
-                        Err(msg) => {
-                            *err_ok.borrow_mut() = Some(msg);
-                            return false;
-                        }
-                    }
-                };
-                let suggested = file_in.read(cx).value().trim().to_string();
-                let suggested_opt = (!suggested.is_empty()).then_some(suggested);
-
-                let specs = build_requests_from_dialog(urls, suggested_opt, capture_ok.as_ref());
-                let outcome = shell_ok.update(cx, |s, cx| {
-                    s.enqueue_requests(specs, dir, paused_ok.get(), cx)
-                });
-                if let Some(err) = outcome.error {
-                    let remaining_text = outcome.remaining.join(" ");
-                    url_in.update(cx, |input, cx| {
-                        input.set_value(remaining_text, window, cx);
-                    });
-                    *err_ok.borrow_mut() = Some(format!(
-                        "Added {}, {} not added: {err}",
-                        outcome.added,
-                        outcome.remaining.len()
-                    ));
-                    return false;
-                }
-
-                *err_ok.borrow_mut() = None;
-                true
-            })
+            .on_ok(move |_, window, cx| submit_ok(false, window, cx))
     });
 }
 
-fn browser_capture_summary(cap: &BrowserCapture) -> String {
-    let mut parts = Vec::new();
-    if let Some(browser) = &cap.browser
-        && !browser.trim().is_empty()
-    {
-        parts.push(format!("Captured from {browser}"));
-    } else {
-        parts.push("Captured from browser".to_string());
+fn browser_name(cap: &BrowserCapture) -> String {
+    let name = cap.browser.as_deref().unwrap_or_default().trim();
+    let mut letters = name.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => "your browser".to_string(),
     }
-    let mut extras = Vec::new();
-    if cap.cookies.as_deref().is_some_and(|s| !s.is_empty()) {
-        extras.push("cookies");
-    }
-    if cap.referer.as_deref().is_some_and(|s| !s.is_empty()) {
-        extras.push("Referer");
-    }
-    if cap.user_agent.as_deref().is_some_and(|s| !s.is_empty()) {
-        extras.push("User-Agent");
-    }
-    if !extras.is_empty() {
-        parts.push(format!("{} attached", extras.join(", ")));
-    }
-    parts.join(" · ")
 }
 
 const SPEED_PRESETS: [(&str, &str, u64); 5] = [
-    ("speed-unlimited", "Unlimited", 0),
+    ("speed-unlimited", "None", 0),
     ("speed-512k", "512 KiB/s", 512 * 1024),
     ("speed-1m", "1 MiB/s", 1024 * 1024),
     ("speed-5m", "5 MiB/s", 5 * 1024 * 1024),
     ("speed-10m", "10 MiB/s", 10 * 1024 * 1024),
 ];
 
-/// Opens the Global Speed Limit dialog with quick presets and a custom KiB/s box.
+/// Sets the speed limit of one download, or the shared one for `target: None`.
 pub fn open_speed_limit_dialog(
     shell: Entity<AppShell>,
-    current_bps: u64,
+    target: Option<DownloadId>,
     window: &mut Window,
-    cx: &mut gpui_kit::App,
+    cx: &mut App,
 ) {
-    let initial_kib = if current_bps > 0 {
-        (current_bps / 1024).to_string()
-    } else {
-        String::new()
+    let kib_text = |bps: u64| match bps / 1024 {
+        0 => String::new(),
+        kib => kib.to_string(),
     };
-
+    let current = kib_text(shell.read(cx).speed_limit_bps(target));
     let kib_input = cx.new(|cx| {
         InputState::new(window, cx)
-            .default_value(initial_kib)
-            .placeholder("0 or empty = unlimited")
+            .default_value(current)
+            .placeholder("No limit")
     });
-    let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let error = ErrorSlot::default();
+    let note = match target.and_then(|id| shell.read(cx).row(id)) {
+        Some(row) => display_name(row),
+        None => "Shared by all downloads".to_string(),
+    };
 
     window.open_dialog(cx, move |dialog, _, cx| {
-        let theme = cx.theme();
-        let muted_fg = theme.muted_foreground;
-        let danger = theme.danger;
-        let active_bps = shell.read(cx).global_speed_limit_bps();
-
-        let kib_ok = kib_input.clone();
-        let err_ok = error_msg.clone();
-        let shell_ok = shell.clone();
-        let current_err = error_msg.borrow().clone();
-
-        let mut presets = h_flex().gap_1p5().flex_wrap();
-        for (btn_id, label, bps) in SPEED_PRESETS {
-            let kib_preset = kib_input.clone();
-            let shell_preset = shell.clone();
-            let is_active = active_bps == bps;
-            let mut btn = Button::new(btn_id).small().label(label);
-            if is_active {
-                btn = btn.primary();
-            } else {
-                btn = btn.ghost();
-            }
-            presets = presets.child(btn.on_click(move |_, window, cx| {
-                let txt = if bps == 0 {
-                    String::new()
-                } else {
-                    (bps / 1024).to_string()
-                };
-                kib_preset.update(cx, |input, cx| input.set_value(txt, window, cx));
-                shell_preset.update(cx, |s, cx| s.set_global_speed_limit(bps, cx));
+        let p = Palette::of(cx);
+        let typed = kib_input.read(cx).value().trim().to_string();
+        let presets = segments(&p)
+            .w_full()
+            .children(SPEED_PRESETS.map(|(id, label, bps)| {
+                let kib_input = kib_input.clone();
+                segment(id, typed == kib_text(bps), &p)
+                    .flex_1()
+                    .px(px(4.))
+                    .on_click(move |_, window, cx| {
+                        let text = kib_text(bps);
+                        kib_input.update(cx, |input, cx| input.set_value(text, window, cx));
+                    })
+                    .child(label)
             }));
-        }
+        let (kib_ok, error_ok, shell_ok) = (kib_input.clone(), error.clone(), shell.clone());
 
-        let current_label = if active_bps > 0 {
-            format!("Current limit: {}", human_rate(active_bps as f64))
-        } else {
-            "Current limit: Unlimited".to_string()
-        };
-
-        dialog
-            .title("Global Speed Limit")
-            .w(px(460.))
+        framed(dialog, 460., &p)
+            .title(heading(
+                IconName::Gauge,
+                "Speed limit".into(),
+                note.clone(),
+                &p,
+            ))
             .child(
                 v_flex()
-                    .gap_3()
-                    .child(div().text_xs().text_color(muted_fg).child(current_label))
+                    .gap(px(16.))
                     .child(presets)
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child("Custom cap (KiB/s)"),
-                            )
-                            .child(Input::new(&kib_input).id("speed-kib-input")),
-                    )
-                    .children(
-                        current_err
-                            .map(|e| div().text_xs().text_color(danger).child(format!("! {e}"))),
-                    ),
+                    .child(field(
+                        "Other, in KiB/s",
+                        Input::new(&kib_input).id("speed-kib-input").min_h(px(38.)),
+                        &p,
+                    ))
+                    .children(error_line(&error, &p)),
             )
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        DialogClose::new().child(Button::new("speed-close").ghost().label("Close")),
-                    )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("speed-apply").primary().label("Apply")),
-                    ),
-            )
+            .footer(footer(
+                "speed-close",
+                Button::new("speed-apply").primary().label("Set limit"),
+            ))
             .on_ok(move |_, _, cx| {
-                let raw = kib_ok.read(cx).value().trim().to_string();
-                let bps = if raw.is_empty() {
-                    0
+                let typed = kib_ok.read(cx).value().trim().to_string();
+                let kib = if typed.is_empty() {
+                    Ok(0)
                 } else {
-                    match raw.parse::<u64>() {
-                        Ok(kib) => kib.saturating_mul(1024),
-                        Err(_) => {
-                            *err_ok.borrow_mut() =
-                                Some("Enter a whole number in KiB/s (or leave empty).".to_string());
-                            return false;
-                        }
-                    }
+                    typed.parse::<u64>()
                 };
-                *err_ok.borrow_mut() = None;
-                shell_ok.update(cx, |s, cx| s.set_global_speed_limit(bps, cx));
+                let Ok(kib) = kib else {
+                    *error_ok.borrow_mut() =
+                        Some("Enter a whole number, or leave it empty for no limit.".into());
+                    return false;
+                };
+                shell_ok.update(cx, |s, cx| {
+                    s.set_speed_limit(target, kib.saturating_mul(1024), cx);
+                });
                 true
             })
     });
 }
 
-/// Opens a confirmation dialog letting the user remove only the queue entry or
-/// also delete `.ndpart` / downloaded files from disk.
+/// Asks before removing a download, with the choice to delete its file too.
 pub fn open_remove_dialog(
     shell: Entity<AppShell>,
     row: DownloadSnapshot,
     window: &mut Window,
-    cx: &mut gpui_kit::App,
+    cx: &mut App,
 ) {
     let delete_files = Rc::new(Cell::new(false));
     let name = display_name(&row);
     let id = row.id;
+    let note = if row.state.is_terminal() {
+        "It leaves the list. The file stays where it is."
+    } else {
+        "This stops the download and takes it off the list."
+    };
 
     window.open_dialog(cx, move |dialog, _, cx| {
-        let muted_fg = cx.theme().muted_foreground;
-        let del_flag = delete_files.clone();
-        let del_ok = delete_files.clone();
+        let p = Palette::of(cx);
+        let (del_flag, del_ok) = (delete_files.clone(), delete_files.clone());
         let shell_ok = shell.clone();
 
-        dialog
-            .title("Remove Download")
-            .w(px(420.))
+        framed(dialog, 460., &p)
+            .title(heading(
+                IconName::Trash,
+                "Remove download".into(),
+                name.clone(),
+                &p,
+            ))
             .child(
                 v_flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(format!("Remove \"{name}\" from the download queue?")),
-                    )
+                    .gap(px(16.))
+                    .child(div().text_color(p.fg2).child(note))
                     .child(
                         Checkbox::new("remove-delete-files")
-                            .label("Also delete partial (.ndpart) and downloaded files from disk")
+                            .label("Also delete the file from disk")
                             .checked(del_flag.get())
-                            .on_click(move |checked, _, _| {
+                            .on_click(move |checked, window, _| {
                                 del_flag.set(*checked);
+                                window.refresh();
                             }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child("Removing a running download cancels it first."),
                     ),
             )
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        DialogClose::new()
-                            .child(Button::new("remove-cancel").ghost().label("Cancel")),
-                    )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("remove-confirm").danger().label("Remove")),
-                    ),
-            )
+            .footer(footer(
+                "remove-cancel",
+                Button::new("remove-confirm").danger().label("Remove"),
+            ))
             .on_ok(move |_, _, cx| {
                 shell_ok.update(cx, |s, cx| s.remove_download(id, del_ok.get(), cx));
                 true
@@ -488,449 +597,165 @@ pub fn open_remove_dialog(
     });
 }
 
-/// Opens the Settings modal to configure defaults, network protocol, and tray behavior.
-pub fn open_settings_dialog(
-    shell: Entity<AppShell>,
-    current: AppSettings,
-    window: &mut Window,
-    cx: &mut gpui_kit::App,
-) {
-    let dir_input = cx.new(|cx| {
-        InputState::new(window, cx).default_value(current.default_dir.to_string_lossy().to_string())
-    });
-    let max_active_input =
-        cx.new(|cx| InputState::new(window, cx).default_value(current.max_active.to_string()));
-    let threads_input = cx.new(|cx| {
-        InputState::new(window, cx).default_value(current.threads_per_download.to_string())
-    });
-    let speed_kib_input = cx.new(|cx| {
-        let v = if current.global_speed_limit_bps > 0 {
-            (current.global_speed_limit_bps / 1024).to_string()
-        } else {
-            String::new()
-        };
-        InputState::new(window, cx)
-            .default_value(v)
-            .placeholder("0 or empty = unlimited")
-    });
-
-    let force_http1 = Rc::new(Cell::new(current.force_http1));
-    let minimize_to_tray = Rc::new(Cell::new(current.minimize_to_tray));
-    let clipboard_monitor = Rc::new(Cell::new(current.clipboard_monitor));
-    let chromium_id_input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("Chromium extension ID (optional; Firefox needs none)")
-    });
-    let browser_status: Rc<RefCell<Option<(String, bool)>>> = Rc::new(RefCell::new(None));
-    let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+/// Changes the folder new downloads are saved in.
+pub fn open_folder_dialog(shell: Entity<AppShell>, window: &mut Window, cx: &mut App) {
+    let current = short_dir(&shell.read(cx).settings().default_dir);
+    let dir_input = cx.new(|cx| InputState::new(window, cx).default_value(current));
+    let error = ErrorSlot::default();
 
     window.open_dialog(cx, move |dialog, _, cx| {
-        let theme = cx.theme();
-        let muted_fg = theme.muted_foreground;
-        let fg = theme.foreground;
-        let border = theme.border;
-        let danger = theme.danger;
+        let p = Palette::of(cx);
+        let (dir_ok, error_ok, shell_ok) = (dir_input.clone(), error.clone(), shell.clone());
 
-        let dir_ok = dir_input.clone();
-        let active_ok = max_active_input.clone();
-        let threads_ok = threads_input.clone();
-        let speed_ok = speed_kib_input.clone();
-        let h1_cb = force_http1.clone();
-        let h1_ok = force_http1.clone();
-        let tray_cb = minimize_to_tray.clone();
-        let tray_ok = minimize_to_tray.clone();
-        let clip_cb = clipboard_monitor.clone();
-        let clip_ok = clipboard_monitor.clone();
-        let chromium_btn_in = chromium_id_input.clone();
-        let browser_status_btn = browser_status.clone();
-        let current_browser_status = browser_status.borrow().clone();
-        let err_ok = error_msg.clone();
-        let shell_ok = shell.clone();
-        let current_err = error_msg.borrow().clone();
-
-        dialog
-            .title("Settings")
-            .w(px(500.))
+        framed(dialog, 460., &p)
+            .title(heading(
+                IconName::FolderOpen,
+                "Download folder".into(),
+                "New downloads are saved here".into(),
+                &p,
+            ))
             .child(
                 v_flex()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child("Default download folder"),
-                            )
-                            .child(Input::new(&dir_input).id("settings-dir-input")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted_fg)
-                                            .child("Max active downloads (1–32)"),
-                                    )
-                                    .child(Input::new(&max_active_input).id("settings-max-active")),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted_fg)
-                                            .child("Workers per download (1–32)"),
-                                    )
-                                    .child(Input::new(&threads_input).id("settings-threads")),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child("Global speed limit (KiB/s)"),
-                            )
-                            .child(Input::new(&speed_kib_input).id("settings-speed-kib")),
-                    )
-                    .child(
-                        Checkbox::new("settings-force-http1")
-                            .label("Force HTTP/1.1 (separate TCP connections per worker)")
-                            .checked(h1_cb.get())
-                            .on_click(move |checked, _, _| {
-                                h1_cb.set(*checked);
-                            }),
-                    )
-                    .child(
-                        Checkbox::new("settings-minimize-tray")
-                            .label("Minimize to system tray when closing the window")
-                            .checked(tray_cb.get())
-                            .on_click(move |checked, _, _| {
-                                tray_cb.set(*checked);
-                            }),
-                    )
-                    .child(
-                        Checkbox::new("settings-clipboard-monitor")
-                            .label("Watch clipboard and send copied URLs to LinkGrabber")
-                            .checked(clip_cb.get())
-                            .on_click(move |checked, _, _| {
-                                clip_cb.set(*checked);
-                            }),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1p5()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(border)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child("Browser Integration (Native Messaging host)"),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(
-                                                Input::new(&chromium_id_input)
-                                                    .id("settings-chromium-id")
-                                                    .small(),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("settings-install-browser")
-                                            .ghost()
-                                            .small()
-                                            .label("Install Host")
-                                            .on_click(move |_, _, cx| {
-                                                let raw_id =
-                                                    chromium_btn_in.read(cx).value().to_string();
-                                                let id_opt = (!raw_id.trim().is_empty())
-                                                    .then_some(raw_id.as_str());
-                                                let msg = match sibling_host_binary() {
-                                                    Ok(bin) if !bin.is_file() => (
-                                                        format!(
-                                                            "Host binary not found at {}",
-                                                            bin.display()
-                                                        ),
-                                                        true,
-                                                    ),
-                                                    Ok(bin) => match install_manifests(&bin, id_opt)
-                                                    {
-                                                        Ok(report)
-                                                            if report
-                                                                .skipped_chromium_missing_id =>
-                                                        {
-                                                            (
-                                                                format!(
-                                                                    "Installed Firefox manifest ({}). Enter a Chromium extension ID to also register Chrome/Brave/Edge.",
-                                                                    report.installed.len()
-                                                                ),
-                                                                false,
-                                                            )
-                                                        }
-                                                        Ok(report) => (
-                                                            format!(
-                                                                "Installed {} browser manifest(s) for Firefox & Chromium.",
-                                                                report.installed.len()
-                                                            ),
-                                                            false,
-                                                        ),
-                                                        Err(err) => {
-                                                            (format!("Install failed: {err}"), true)
-                                                        }
-                                                    },
-                                                    Err(err) => {
-                                                        (format!("Install failed: {err}"), true)
-                                                    }
-                                                };
-                                                *browser_status_btn.borrow_mut() = Some(msg);
-                                            }),
-                                    ),
-                            )
-                            .children(current_browser_status.map(|(text, is_err)| {
-                                div()
-                                    .text_xs()
-                                    .text_color(if is_err { danger } else { fg })
-                                    .child(text)
-                            })),
-                    )
-                    .child(
-                        div().text_xs().text_color(muted_fg).child(
-                            "Changes to concurrency and HTTP/1.1 take effect on next restart.",
-                        ),
-                    )
-                    .children(
-                        current_err
-                            .map(|e| div().text_xs().text_color(danger).child(format!("! {e}"))),
-                    ),
+                    .gap(px(16.))
+                    .child(folder_field(
+                        "settings-dir-input",
+                        "Folder",
+                        &dir_input,
+                        &error,
+                        &p,
+                    ))
+                    .children(error_line(&error, &p)),
             )
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        DialogClose::new()
-                            .child(Button::new("settings-cancel").ghost().label("Cancel")),
-                    )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("settings-save").primary().label("Save")),
-                    ),
-            )
-            .on_ok(move |_, _, cx| {
-                let dir_val = dir_ok.read(cx).value().trim().to_string();
-                let default_dir = match resolve_folder_input(&dir_val) {
-                    Ok(p) => p,
+            .footer(footer(
+                "folder-cancel",
+                Button::new("folder-save").primary().label("Save"),
+            ))
+            .on_ok(
+                move |_, _, cx| match resolve_folder_input(&dir_ok.read(cx).value()) {
+                    Ok(dir) => {
+                        shell_ok.update(cx, |s, cx| s.update_settings(|s| s.default_dir = dir, cx));
+                        true
+                    }
                     Err(msg) => {
-                        *err_ok.borrow_mut() = Some(msg);
-                        return false;
+                        *error_ok.borrow_mut() = Some(msg);
+                        false
                     }
-                };
-                let Ok(max_active) = active_ok.read(cx).value().trim().parse::<usize>() else {
-                    *err_ok.borrow_mut() = Some("Max active downloads must be 1–32.".into());
-                    return false;
-                };
-                if !(1..=32).contains(&max_active) {
-                    *err_ok.borrow_mut() = Some("Max active downloads must be 1–32.".into());
-                    return false;
-                }
-                let Ok(threads) = threads_ok.read(cx).value().trim().parse::<usize>() else {
-                    *err_ok.borrow_mut() = Some("Workers per download must be 1–32.".into());
-                    return false;
-                };
-                if !(1..=32).contains(&threads) {
-                    *err_ok.borrow_mut() = Some("Workers per download must be 1–32.".into());
-                    return false;
-                }
-                let raw_speed = speed_ok.read(cx).value().trim().to_string();
-                let speed_bps = if raw_speed.is_empty() {
-                    0
-                } else {
-                    match raw_speed.parse::<u64>() {
-                        Ok(kib) => kib.saturating_mul(1024),
-                        Err(_) => {
-                            *err_ok.borrow_mut() =
-                                Some("Speed limit must be a whole number in KiB/s.".into());
-                            return false;
-                        }
-                    }
-                };
-
-                *err_ok.borrow_mut() = None;
-                let updated = AppSettings {
-                    default_dir,
-                    max_active,
-                    threads_per_download: threads,
-                    global_speed_limit_bps: speed_bps,
-                    force_http1: h1_ok.get(),
-                    minimize_to_tray: tray_ok.get(),
-                    clipboard_monitor: clip_ok.get(),
-                };
-                shell_ok.update(cx, |s, cx| s.save_settings(updated, cx));
-                true
-            })
+                },
+            )
     });
 }
 
-/// Opens a modal to paste raw text / URLs into LinkGrabber for batch probing.
-pub fn open_paste_grab_dialog(
-    shell: Entity<AppShell>,
-    window: &mut Window,
-    cx: &mut gpui_kit::App,
-) {
+/// Takes any text and collects the links in it into LinkGrabber.
+pub fn open_paste_grab_dialog(shell: Entity<AppShell>, window: &mut Window, cx: &mut App) {
     let text_input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("Paste URLs, markdown, or text containing http(s):// links")
+        TextareaState::new(window, cx)
+            .rows(6)
+            .submit_on_enter(true)
+            .placeholder("https://")
     });
-    let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let error = ErrorSlot::default();
     let initial_focus = Cell::new(true);
 
     window.open_dialog(cx, move |dialog, window, cx| {
         if initial_focus.replace(false) {
             text_input.focus_handle(cx).focus(window, cx);
         }
+        let p = Palette::of(cx);
+        let (text_ok, error_ok, shell_ok) = (text_input.clone(), error.clone(), shell.clone());
 
-        let theme = cx.theme();
-        let muted_fg = theme.muted_foreground;
-        let danger = theme.danger;
-        let text_ok = text_input.clone();
-        let err_ok = error_msg.clone();
-        let shell_ok = shell.clone();
-        let current_err = error_msg.borrow().clone();
-
-        dialog
-            .title("Grab Links")
-            .w(px(520.))
+        framed(dialog, 540., &p)
+            .title(heading(
+                IconName::Clipboard,
+                "Paste links".into(),
+                "Any text works, the links are picked out of it".into(),
+                &p,
+            ))
             .child(
                 v_flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child("Links are extracted, grouped into packages, and probed before downloading."),
-                    )
-                    .child(Input::new(&text_input).id("grab-paste-input"))
-                    .children(
-                        current_err
-                            .map(|e| div().text_xs().text_color(danger).child(format!("! {e}"))),
-                    ),
+                    .gap(px(16.))
+                    .child(Textarea::new(&text_input).h(px(140.)))
+                    .children(error_line(&error, &p)),
             )
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        DialogClose::new().child(Button::new("grab-paste-cancel").ghost().label("Cancel")),
-                    )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("grab-paste-confirm").primary().label("Grab")),
-                    ),
-            )
+            .footer(footer(
+                "grab-paste-cancel",
+                Button::new("grab-paste-confirm")
+                    .primary()
+                    .label("Add to LinkGrabber"),
+            ))
             .on_ok(move |_, _, cx| {
-                let raw = text_ok.read(cx).value().to_string();
-                let urls = extract_urls(&raw);
+                let urls = extract_urls(&text_ok.read(cx).value());
                 if urls.is_empty() {
-                    *err_ok.borrow_mut() = Some("No valid http:// or https:// URLs found.".into());
+                    *error_ok.borrow_mut() = Some("There are no http or https links in it.".into());
                     return false;
                 }
-                *err_ok.borrow_mut() = None;
                 shell_ok.update(cx, |s, cx| s.grab_urls(urls, true, cx));
                 true
             })
     });
 }
 
-/// Opens a modal to rename a LinkGrabber package and change its save folder.
+/// Renames a LinkGrabber package and changes the folder it saves to.
 pub fn open_edit_package_dialog(
     shell: Entity<AppShell>,
     pkg_id: PackageId,
     current_name: String,
     current_dir: String,
     window: &mut Window,
-    cx: &mut gpui_kit::App,
+    cx: &mut App,
 ) {
     let name_input = cx.new(|cx| InputState::new(window, cx).default_value(current_name));
     let dir_input = cx.new(|cx| InputState::new(window, cx).default_value(current_dir));
-    let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let error = ErrorSlot::default();
     let initial_focus = Cell::new(true);
 
     window.open_dialog(cx, move |dialog, window, cx| {
         if initial_focus.replace(false) {
             name_input.focus_handle(cx).focus(window, cx);
         }
-        let theme = cx.theme();
-        let muted_fg = theme.muted_foreground;
-        let danger = theme.danger;
-        let name_ok = name_input.clone();
-        let dir_ok = dir_input.clone();
-        let err_ok = error_msg.clone();
-        let current_err = error_msg.borrow().clone();
-        let shell_ok = shell.clone();
+        let p = Palette::of(cx);
+        let (name_ok, dir_ok) = (name_input.clone(), dir_input.clone());
+        let (error_ok, shell_ok) = (error.clone(), shell.clone());
 
-        dialog
-            .title("Edit Package")
-            .w(px(460.))
+        framed(dialog, 460., &p)
+            .title(heading(
+                IconName::FolderOpen,
+                "Edit package".into(),
+                "All its links are saved in this folder".into(),
+                &p,
+            ))
             .child(
                 v_flex()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted_fg).child("Package name"))
-                            .child(Input::new(&name_input).id("edit-pkg-name")),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted_fg).child("Save to folder"))
-                            .child(Input::new(&dir_input).id("edit-pkg-dir")),
-                    )
-                    .children(
-                        current_err
-                            .map(|e| div().text_xs().text_color(danger).child(format!("! {e}"))),
-                    ),
+                    .gap(px(16.))
+                    .child(field(
+                        "Name",
+                        Input::new(&name_input).id("edit-pkg-name").min_h(px(38.)),
+                        &p,
+                    ))
+                    .child(folder_field(
+                        "edit-pkg-dir",
+                        "Save in",
+                        &dir_input,
+                        &error,
+                        &p,
+                    ))
+                    .children(error_line(&error, &p)),
             )
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        DialogClose::new()
-                            .child(Button::new("edit-pkg-cancel").ghost().label("Cancel")),
-                    )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("edit-pkg-save").primary().label("Save")),
-                    ),
-            )
+            .footer(footer(
+                "edit-pkg-cancel",
+                Button::new("edit-pkg-save").primary().label("Save"),
+            ))
             .on_ok(move |_, _, cx| {
                 let name = name_ok.read(cx).value().trim().to_string();
-                let dir_raw = dir_ok.read(cx).value().trim().to_string();
-                let dir = match resolve_folder_input(&dir_raw) {
-                    Ok(p) => p,
-                    Err(msg) => {
-                        *err_ok.borrow_mut() = Some(msg);
-                        return false;
+                match resolve_folder_input(&dir_ok.read(cx).value()) {
+                    Ok(dir) => {
+                        shell_ok.update(cx, |s, cx| s.update_grab_package(pkg_id, name, dir, cx));
+                        true
                     }
-                };
-                *err_ok.borrow_mut() = None;
-                shell_ok.update(cx, |s, cx| {
-                    s.update_grab_package(pkg_id, name, dir, cx);
-                });
-                true
+                    Err(msg) => {
+                        *error_ok.borrow_mut() = Some(msg);
+                        false
+                    }
+                }
             })
     });
 }

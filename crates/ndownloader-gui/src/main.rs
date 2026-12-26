@@ -6,16 +6,20 @@ extern crate gpui_kit as gpui;
 
 mod app;
 mod dialogs;
+mod downloads_view;
 mod format;
 mod grabber_view;
 mod inspector;
 mod ipc_server;
+mod settings_view;
 mod tray;
+mod ui;
 
 use app::AppShell;
-use gpui_kit::component::Theme;
+use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Pixels, TaskExt as _, WindowBounds, WindowOptions, px, size,
+    App, AppContext as _, Bounds, Pixels, TaskExt as _, TitlebarOptions, WindowBounds,
+    WindowDecorations, WindowOptions, point, px, size,
 };
 use ipc_server::start_ipc_server;
 use ndownloader_core::client::{ClientOptions, build_client};
@@ -30,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use tray::{SingleInstanceLock, TrayHandle};
 
 fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
-    Bounds::centered(None, size(px(1160.), px(720.)), cx)
+    Bounds::centered(None, size(px(1280.), px(800.)), cx)
 }
 
 fn resolve_ipc_endpoint(data_dir: &std::path::Path) -> PathBuf {
@@ -110,10 +114,11 @@ fn main() {
     let mut ipc_inbox_slot = ipc_inbox;
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(ui::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::sync_system_appearance(None, cx);
+            ui::load_fonts(cx);
+            ui::apply_theme(settings_gui.theme, cx);
 
             // Spawn the system tray inside the UI event loop so macOS AppKit
             // NSStatusItem initializes on the main thread after NSApplication starts.
@@ -128,7 +133,14 @@ fn main() {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
+                    window_min_size: Some(size(px(960.), px(600.))),
+                    window_decorations: Some(WindowDecorations::Client),
+                    titlebar: Some(TitlebarOptions {
+                        // Centres the macOS window buttons in our taller bar.
+                        traffic_light_position: Some(point(px(20.), px(21.))),
+                        ..TitleBar::title_bar_options()
+                    }),
+                    ..TitleBar::window_options()
                 },
                 cx,
                 move |window, cx| {

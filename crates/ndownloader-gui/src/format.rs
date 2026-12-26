@@ -1,7 +1,10 @@
 //! NaN-safe bar fractions, human-readable units, and EWMA transfer rate smoothing.
 
-use ndownloader_core::{DownloadId, DownloadSnapshot};
+use ndownloader_core::filename::resolve_filename;
+use ndownloader_core::store::home_dir;
+use ndownloader_core::{DownloadId, DownloadSnapshot, DownloadState};
 use std::collections::{HashMap, HashSet};
+use std::path::{MAIN_SEPARATOR, Path};
 use std::time::Instant;
 
 /// Single guard for every rendered fraction. Collapses `NaN`, negative values,
@@ -28,11 +31,17 @@ pub fn share_fraction(worker_bytes: u64, busiest: u64) -> f64 {
     clamp_fraction(worker_bytes as f64 / busiest as f64)
 }
 
-pub fn busiest_worker(workers: &[u64]) -> u64 {
-    workers.iter().copied().max().unwrap_or(0)
+/// `1 link`, `2 links`.
+pub fn count_of(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
+/// Size without a pointless `.0`: `24 MiB`, `1.3 GiB`.
 pub fn human_bytes(n: u64) -> String {
+    scaled_bytes(n).replace(".0 ", " ")
+}
+
+fn scaled_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
     if n < 1024 {
         return format!("{n} B");
@@ -43,14 +52,16 @@ pub fn human_bytes(n: u64) -> String {
         val /= 1024.0;
         idx += 1;
     }
-    format!("{val:.1} {}", UNITS[idx])
+    let decimals = usize::from(val < 100.0);
+    format!("{val:.decimals$} {}", UNITS[idx])
 }
 
 pub fn human_rate(bps: f64) -> String {
     if bps.is_nan() || bps <= 0.0 {
         return "0 B/s".to_string();
     }
-    format!("{}/s", human_bytes(bps as u64))
+    // Rates keep the `.0` so the text does not jump as they change.
+    format!("{}/s", scaled_bytes(bps as u64))
 }
 
 pub fn human_eta(remaining: u64, bps: f64) -> Option<String> {
@@ -61,26 +72,72 @@ pub fn human_eta(remaining: u64, bps: f64) -> Option<String> {
     Some(human_duration_secs(secs))
 }
 
-pub fn human_duration_ms(ms: u64) -> String {
-    if ms < 1000 {
-        return format!("{ms}ms");
-    }
-    if ms < 60_000 {
-        return format!("{:.1}s", ms as f64 / 1000.0);
-    }
-    human_duration_secs(ms / 1000)
-}
-
 fn human_duration_secs(total_secs: u64) -> String {
     let h = total_secs / 3600;
     let m = (total_secs % 3600) / 60;
     let s = total_secs % 60;
     if h > 0 {
-        format!("{h}h {m:02}m")
+        format!("{h} h {m} min")
     } else if m > 0 {
-        format!("{m}m {s:02}s")
+        format!("{m} min")
     } else {
-        format!("{s}s")
+        format!("{s} s")
+    }
+}
+
+/// Host part of a URL, without login details or port.
+pub fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    }
+}
+
+/// File name at the end of a link, or `None` when the link does not end in one.
+pub fn name_from_url(url: &str) -> Option<String> {
+    let path = url.split_once("://")?.1.split(['?', '#']).next()?;
+    let (_, last) = path.rsplit_once('/')?;
+    (!last.is_empty()).then(|| resolve_filename(None, url, None))
+}
+
+/// Folder with the home directory written as `~`.
+pub fn short_dir(dir: &Path) -> String {
+    match home_dir().and_then(|home| dir.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~{MAIN_SEPARATOR}{}", rest.display()),
+        None => dir.display().to_string(),
+    }
+}
+
+/// The engine reports `Running` while it still waits for the first answer.
+pub fn is_connecting(row: &DownloadSnapshot) -> bool {
+    match row.state {
+        DownloadState::Probing => true,
+        DownloadState::Running => row.target.is_none(),
+        _ => false,
+    }
+}
+
+/// One line that says where a download stands.
+pub fn status_text(row: &DownloadSnapshot) -> String {
+    let host = url_host(&row.request.url);
+    if is_connecting(row) {
+        return format!("Connecting to {host}");
+    }
+    let done = human_bytes(row.progress.done);
+    let total = row.progress.total.filter(|&t| t > 0).map(human_bytes);
+    match (&row.state, total) {
+        (DownloadState::Queued, Some(total)) => format!("Queued, {total}"),
+        (DownloadState::Paused, Some(total)) => format!("Paused, {done} of {total}"),
+        (DownloadState::Running, Some(total)) => format!("{done} of {total}"),
+        (DownloadState::Running, None) => format!("{done} so far, size unknown"),
+        (DownloadState::Done, Some(total)) => format!("{total} from {host}"),
+        (DownloadState::Done, None) => format!("{done} from {host}"),
+        (DownloadState::Failed { message }, _) => message.clone(),
+        (state, _) => state.label().to_string(),
     }
 }
 
@@ -202,6 +259,21 @@ mod tests {
         assert_eq!(progress_fraction(500, None), None);
         assert_eq!(progress_fraction(500, Some(0)), None);
         assert_eq!(progress_fraction(150, Some(100)), Some(1.0));
+    }
+
+    #[test]
+    fn url_host_and_name_handle_logins_ports_and_bare_hosts() {
+        assert_eq!(
+            url_host("https://me:pw@dl.example:8443/a/b.iso?x=1"),
+            "dl.example"
+        );
+        assert_eq!(url_host("http://[::1]/x"), "[::1]");
+        assert_eq!(
+            name_from_url("https://dl.example/a/My%20File.iso?token=1").as_deref(),
+            Some("My File.iso")
+        );
+        assert_eq!(name_from_url("https://dl.example"), None);
+        assert_eq!(name_from_url("https://dl.example/a/"), None);
     }
 
     #[test]

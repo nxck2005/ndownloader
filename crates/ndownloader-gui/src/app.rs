@@ -1,45 +1,55 @@
 //! Main `AppShell` view wired directly to `ndownloader_core::manager::Manager`.
 
 use crate::dialogs::{
-    open_add_url_dialog, open_add_url_dialog_with_capture, open_remove_dialog,
-    open_settings_dialog, open_speed_limit_dialog,
+    open_add_dialog, open_capture_dialog, open_paste_grab_dialog, open_speed_limit_dialog,
 };
-use crate::format::{
-    RateTracker, display_name, human_bytes, human_eta, human_rate, progress_fraction,
-};
-use crate::grabber_view::{matches_grab_filter, render_grabber_action_bar, render_grabber_body};
-use crate::inspector::render_inspector;
+use crate::downloads_view::render_downloads;
+use crate::format::{RateTracker, count_of, display_name, human_rate, name_from_url};
+use crate::grabber_view::{matches_grab_filter, render_grabber};
+use crate::inspector::render_details;
 use crate::ipc_server::IpcInbox;
+use crate::settings_view::render_settings;
 use crate::tray::{TrayAction, TrayHandle};
-use gpui_kit::base::StyledExt as _;
+use crate::ui::{Palette, apply_theme, arrow_mark, category_icon, icon, keycap};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode,
+    TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, TestSupportExt as _, Window, div, px, uniform_list,
+    Action, AnyWindowHandle, App, AppContext as _, ClickEvent, Context, Decorations, Entity,
+    FontFeatures, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Window, actions, div, px,
 };
-use ndownloader_core::grabber::{GrabItemId, GrabPackage, LinkGrabber, extract_urls};
+use ndownloader_core::grabber::{
+    DuplicateStatus, GrabItem, GrabItemId, GrabPackage, GrabStatus, LinkGrabber, extract_urls,
+};
 use ndownloader_core::manager::{AddOptions, Manager};
 use ndownloader_core::store::{AppSettings, Store};
 use ndownloader_core::{
-    Category, DownloadId, DownloadSnapshot, DownloadState, PackageId, RequestSpec,
+    Category, CoreError, DownloadId, DownloadSnapshot, DownloadState, PackageId, RequestSpec,
 };
 use ndownloader_ipc::IpcRequest;
+use ndownloader_ipc::install::{install_manifests, sibling_host_binary};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+actions!(ndownloader, [AddDownload, FindInList, PasteLinks]);
+
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(700);
 const STATUS_LIFE: Duration = Duration::from_secs(4);
+const SIDEBAR_WIDTH: f32 = 232.;
+const DETAILS_WIDTH: f32 = 336.;
+pub const BAR_HEIGHT: f32 = 56.;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NavSection {
@@ -48,6 +58,7 @@ pub enum NavSection {
     Completed,
     LinkGrabber,
     Category(Category),
+    Settings,
 }
 
 impl NavSection {
@@ -57,6 +68,7 @@ impl NavSection {
             Self::Active => "nav-active",
             Self::Completed => "nav-completed",
             Self::LinkGrabber => "nav-linkgrabber",
+            Self::Settings => "nav-settings",
             Self::Category(Category::General) => "nav-cat-general",
             Self::Category(Category::Video) => "nav-cat-video",
             Self::Category(Category::Audio) => "nav-cat-audio",
@@ -66,13 +78,25 @@ impl NavSection {
         }
     }
 
-    fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
-            Self::AllDownloads => "All Downloads",
+            Self::AllDownloads => "All downloads",
             Self::Active => "Active",
-            Self::Completed => "Completed",
+            Self::Completed => "Finished",
             Self::LinkGrabber => "LinkGrabber",
+            Self::Settings => "Settings",
             Self::Category(cat) => cat.label(),
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::AllDownloads => IconName::Download,
+            Self::Active => IconName::Clock,
+            Self::Completed => IconName::CircleCheck,
+            Self::LinkGrabber => IconName::Link,
+            Self::Settings => IconName::Settings,
+            Self::Category(cat) => category_icon(cat),
         }
     }
 }
@@ -89,6 +113,11 @@ pub struct AppShell {
     rt_handle: Option<tokio::runtime::Handle>,
     store: Store,
     settings: AppSettings,
+    /// Settings the engine was started with; some changes only apply on restart.
+    started_with: AppSettings,
+    chromium_id_input: Entity<InputState>,
+    firefox_ready: bool,
+    chromium_ready: bool,
     tray: Option<Arc<TrayHandle>>,
     ipc_inbox: Option<IpcInbox>,
     minimize_to_tray: Arc<AtomicBool>,
@@ -140,8 +169,7 @@ impl AppShell {
             true
         });
 
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter downloads..."));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let search_sub = cx.subscribe(&search_input, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search_query = input.read(cx).value().to_string().to_ascii_lowercase();
@@ -150,13 +178,22 @@ impl AppShell {
             }
         });
 
+        let chromium_id_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("32 letters, a to p"));
+
+        Self::bind_shortcuts(window, cx);
+
         let now = Instant::now();
         let mut shell = Self {
             manager,
             grabber,
             rt_handle,
             store,
+            started_with: settings.clone(),
             settings,
+            chromium_id_input,
+            firefox_ready: false,
+            chromium_ready: false,
             tray,
             ipc_inbox,
             minimize_to_tray,
@@ -180,6 +217,72 @@ impl AppShell {
         shell.refresh_snapshot(now);
         shell.start_poll_loop(cx);
         shell
+    }
+
+    fn bind_shortcuts(window: &Window, cx: &mut Context<Self>) {
+        cx.bind_keys(if cfg!(target_os = "macos") {
+            [
+                KeyBinding::new("cmd-n", AddDownload, None),
+                KeyBinding::new("cmd-f", FindInList, None),
+                KeyBinding::new("cmd-v", PasteLinks, None),
+            ]
+        } else {
+            [
+                KeyBinding::new("ctrl-n", AddDownload, None),
+                KeyBinding::new("ctrl-f", FindInList, None),
+                KeyBinding::new("ctrl-v", PasteLinks, None),
+            ]
+        });
+        Self::on_shortcut::<AddDownload>(window, cx, |shell, window, cx| {
+            open_add_dialog(shell, String::new(), window, cx);
+        });
+        Self::on_shortcut::<FindInList>(window, cx, |shell, window, cx| {
+            let input = shell.read(cx).search_input.clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        Self::on_shortcut::<PasteLinks>(window, cx, Self::paste_links);
+    }
+
+    /// Handles `A` for the whole app, so it works whatever has focus. A focused
+    /// text field still gets first say, which keeps Ctrl V pasting text there.
+    fn on_shortcut<A: Action>(
+        window: &Window,
+        cx: &mut Context<Self>,
+        run: fn(Entity<Self>, &mut Window, &mut App),
+    ) {
+        let handle = window.window_handle();
+        let shell = cx.weak_entity();
+        let app: &mut App = cx;
+        app.on_action(move |_: &A, cx| {
+            let shell = shell.clone();
+            // The window is busy dispatching this key press until we return.
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if let Some(shell) = shell.upgrade()
+                        && !window.has_active_dialog(cx)
+                    {
+                        run(shell, window, cx);
+                    }
+                });
+            });
+        });
+    }
+
+    /// Takes links from the clipboard to where the user is: LinkGrabber
+    /// collects them, every other page opens the Add dialog with them.
+    pub fn paste_links(shell: Entity<Self>, window: &mut Window, cx: &mut App) {
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        let urls = extract_urls(&text);
+        if shell.read(cx).section != NavSection::LinkGrabber {
+            open_add_dialog(shell, urls.join("\n"), window, cx);
+        } else if urls.is_empty() {
+            open_paste_grab_dialog(shell, window, cx);
+        } else {
+            shell.update(cx, |s, cx| s.grab_urls(urls, true, cx));
+        }
     }
 
     fn start_poll_loop(&self, cx: &mut Context<Self>) {
@@ -224,7 +327,7 @@ impl AppShell {
         shell: &Entity<Self>,
         req: IpcRequest,
         window: &mut Window,
-        cx: &mut gpui_kit::App,
+        cx: &mut App,
     ) {
         match req {
             IpcRequest::Ping => {}
@@ -235,19 +338,7 @@ impl AppShell {
             IpcRequest::CaptureDownload(capture) => {
                 cx.activate(true);
                 window.activate_window();
-                let default_dir = shell
-                    .read(cx)
-                    .settings()
-                    .default_dir
-                    .to_string_lossy()
-                    .to_string();
-                open_add_url_dialog_with_capture(
-                    shell.clone(),
-                    default_dir,
-                    Some(capture),
-                    window,
-                    cx,
-                );
+                open_capture_dialog(shell.clone(), capture, window, cx);
             }
             IpcRequest::GrabLinks { urls } => {
                 shell.update(cx, |s, cx| s.grab_urls(urls, false, cx));
@@ -318,7 +409,7 @@ impl AppShell {
 
     fn rebuild_visible(&mut self) {
         self.visible_indices.clear();
-        if self.section == NavSection::LinkGrabber {
+        if matches!(self.section, NavSection::LinkGrabber | NavSection::Settings) {
             return;
         }
         for (idx, row) in self.rows.iter().enumerate() {
@@ -345,72 +436,173 @@ impl AppShell {
         }
     }
 
-    fn selected_row(&self) -> Option<&DownloadSnapshot> {
-        let id = self.selected_id?;
+    pub fn row(&self, id: DownloadId) -> Option<&DownloadSnapshot> {
         self.rows.iter().find(|r| r.id == id)
     }
 
-    fn set_status(&mut self, text: impl Into<SharedString>, is_err: bool, cx: &mut Context<Self>) {
+    /// Rows of the current page: running and waiting ones first, then ended ones.
+    pub fn visible_rows(&self) -> (Vec<usize>, Vec<usize>) {
+        self.visible_indices
+            .iter()
+            .partition(|&&idx| !self.rows[idx].state.is_terminal())
+    }
+
+    pub fn row_at(&self, idx: usize) -> Option<&DownloadSnapshot> {
+        self.rows.get(idx)
+    }
+
+    pub fn has_downloads(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
+    pub fn section(&self) -> NavSection {
+        self.section
+    }
+
+    pub fn is_selected(&self, id: DownloadId) -> bool {
+        self.inspector_open && self.selected_id == Some(id)
+    }
+
+    pub fn speed_of(&self, id: DownloadId) -> f64 {
+        self.rates.speed_of(id)
+    }
+
+    pub fn worker_speeds_of(&self, id: DownloadId) -> &[f64] {
+        self.rates.worker_speeds_of(id)
+    }
+
+    /// The download shown in the details panel, if the panel is open.
+    fn details_row(&self) -> Option<&DownloadSnapshot> {
+        let on_list = !matches!(self.section, NavSection::LinkGrabber | NavSection::Settings);
+        (on_list && self.inspector_open)
+            .then(|| self.row(self.selected_id?))
+            .flatten()
+    }
+
+    /// Width left for the page between the sidebar and the details panel.
+    pub fn page_width(&self, window: &Window) -> f32 {
+        let details = if self.details_row().is_some() {
+            DETAILS_WIDTH
+        } else {
+            0.
+        };
+        f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - details
+    }
+
+    pub fn set_status(
+        &mut self,
+        text: impl Into<SharedString>,
+        is_err: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.status_banner = Some((text.into(), is_err, Instant::now()));
         cx.notify();
     }
 
-    fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
+    pub fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
         self.section = section;
         self.rebuild_visible();
         cx.notify();
     }
 
-    fn select_row(&mut self, id: DownloadId, cx: &mut Context<Self>) {
+    /// Selects a row and shows its details.
+    pub fn select_row(&mut self, id: DownloadId, cx: &mut Context<Self>) {
         self.selected_id = Some(id);
+        self.inspector_open = true;
         cx.notify();
     }
 
-    fn toggle_pause_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_row().cloned() else {
-            return;
-        };
-        let name = display_name(&row);
-        let result = match row.state {
-            DownloadState::Running | DownloadState::Queued | DownloadState::Probing => self
-                .manager
-                .pause(row.id)
-                .map(|()| format!("Paused {name}")),
-            DownloadState::Paused => self
-                .manager
-                .resume(row.id)
-                .map(|()| format!("Resumed {name}")),
-            _ => return,
+    pub fn close_details(&mut self, cx: &mut Context<Self>) {
+        self.inspector_open = false;
+        cx.notify();
+    }
+
+    pub fn toggle_pause(&mut self, id: DownloadId, cx: &mut Context<Self>) {
+        let paused = self
+            .row(id)
+            .is_some_and(|r| r.state == DownloadState::Paused);
+        let result = if paused {
+            self.manager.resume(id)
+        } else {
+            self.manager.pause(id)
         };
         self.apply_action_result(result, cx);
     }
 
-    fn cancel_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_row().cloned() else {
-            return;
-        };
-        let name = display_name(&row);
-        let result = self
-            .manager
-            .cancel(row.id)
-            .map(|()| format!("Canceled {name}"));
+    pub fn cancel(&mut self, id: DownloadId, cx: &mut Context<Self>) {
+        let result = self.manager.cancel(id);
         self.apply_action_result(result, cx);
     }
 
-    fn retry_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_row().cloned() else {
+    pub fn retry(&mut self, id: DownloadId, cx: &mut Context<Self>) {
+        let result = self.manager.retry(id);
+        self.apply_action_result(result, cx);
+    }
+
+    pub fn show_in_folder(&mut self, id: DownloadId, cx: &mut Context<Self>) {
+        match self.row(id).and_then(|r| r.output_path.clone()) {
+            Some(path) if path.exists() => cx.reveal_path(&path),
+            _ => self.set_status("The file is no longer in its folder", true, cx),
+        }
+    }
+
+    pub fn list_layout(&self) -> ndownloader_core::store::ListLayout {
+        self.settings.list_layout
+    }
+
+    /// Settings that differ from what the engine is running with.
+    pub fn needs_restart(&self) -> bool {
+        let (now, then) = (&self.settings, &self.started_with);
+        now.max_active != then.max_active
+            || now.threads_per_download != then.threads_per_download
+            || now.force_http1 != then.force_http1
+    }
+
+    pub fn chromium_id_input(&self) -> &Entity<InputState> {
+        &self.chromium_id_input
+    }
+
+    /// Whether Firefox and the Chromium browsers were set up in this session.
+    pub fn browsers_ready(&self) -> (bool, bool) {
+        (self.firefox_ready, self.chromium_ready)
+    }
+
+    pub fn set_up_firefox(&mut self, cx: &mut Context<Self>) {
+        self.firefox_ready = self.install_browser_host(None, cx);
+    }
+
+    pub fn set_up_chromium(&mut self, cx: &mut Context<Self>) {
+        let id = self.chromium_id_input.read(cx).value().trim().to_string();
+        if id.is_empty() {
+            self.set_status("Enter the extension ID first", true, cx);
             return;
-        };
-        let name = display_name(&row);
-        let was_done = row.state == DownloadState::Done;
-        let result = self.manager.retry(row.id).map(|()| {
-            if was_done {
-                format!("Re-downloading {name} as a new copy")
+        }
+        self.chromium_ready = self.install_browser_host(Some(&id), cx);
+    }
+
+    fn install_browser_host(&mut self, chromium_id: Option<&str>, cx: &mut Context<Self>) -> bool {
+        let result = sibling_host_binary().and_then(|bin| {
+            if bin.is_file() {
+                install_manifests(&bin, chromium_id).map(|_| None)
             } else {
-                format!("Retrying {name}")
+                Ok(Some(bin))
             }
         });
-        self.apply_action_result(result, cx);
+        match result {
+            Ok(None) => {
+                cx.notify();
+                true
+            }
+            Ok(Some(missing)) => {
+                let text = format!("Browser helper not found at {}", missing.display());
+                self.set_status(text, true, cx);
+                false
+            }
+            Err(err) => {
+                self.set_status(format!("Browser setup failed: {err}"), true, cx);
+                false
+            }
+        }
     }
 
     pub fn settings(&self) -> &AppSettings {
@@ -433,38 +625,21 @@ impl AppShell {
         self.grab_packages.iter().map(|p| p.items.len()).sum()
     }
 
-    pub fn grabber_visible_selected_count(&self) -> usize {
+    /// Ticked links that Start would download: online and not filtered out.
+    pub fn grabber_selection(&self) -> impl Iterator<Item = &GrabItem> {
         self.grab_packages
             .iter()
             .flat_map(|p| p.items.iter())
             .filter(|item| {
                 item.selected
-                    && !matches!(
-                        item.status,
-                        ndownloader_core::grabber::GrabStatus::Offline { .. }
-                    )
+                    && !matches!(item.status, GrabStatus::Offline { .. })
                     && matches_grab_filter(item, &self.search_query, self.grab_category_filter)
             })
-            .count()
     }
 
     pub fn set_grab_category_filter(&mut self, cat: Option<Category>, cx: &mut Context<Self>) {
         self.grab_category_filter = cat;
         cx.notify();
-    }
-
-    pub fn toggle_clipboard_monitor(&mut self, cx: &mut Context<Self>) {
-        self.settings.clipboard_monitor = !self.settings.clipboard_monitor;
-        let on = self.settings.clipboard_monitor;
-        if let Err(err) = self.store.save_settings(&self.settings) {
-            self.set_status(format!("Failed to save clipboard setting: {err}"), true, cx);
-            return;
-        }
-        if on {
-            self.set_status("Clipboard watch enabled for LinkGrabber", false, cx);
-        } else {
-            self.set_status("Clipboard watch disabled", false, cx);
-        }
     }
 
     pub fn grab_urls(&mut self, urls: Vec<String>, switch_tab: bool, cx: &mut Context<Self>) {
@@ -477,14 +652,15 @@ impl AppShell {
         if switch_tab {
             self.section = NavSection::LinkGrabber;
         }
-        if added > 0 {
+        // On the LinkGrabber page the new links are already in view.
+        if added > 0 && self.section != NavSection::LinkGrabber {
             self.set_status(
-                format!("Grabbed {added} link(s) into LinkGrabber"),
+                format!("{} added to LinkGrabber", count_of(added, "link")),
                 false,
                 cx,
             );
-        } else if switch_tab {
-            self.set_status("All pasted links are already in LinkGrabber", false, cx);
+        } else if added == 0 && switch_tab {
+            self.set_status("Those links are already in LinkGrabber", false, cx);
         } else {
             cx.notify();
         }
@@ -504,7 +680,7 @@ impl AppShell {
             self.grabber.set_package_dir(pkg_id, dir);
         }
         self.grab_packages = self.grabber.snapshot();
-        self.set_status("Updated package", false, cx);
+        cx.notify();
     }
 
     pub fn toggle_grab_package_collapsed(&mut self, pkg_id: PackageId, cx: &mut Context<Self>) {
@@ -542,24 +718,28 @@ impl AppShell {
         cx.notify();
     }
 
-    pub fn clean_grabber(&mut self, cx: &mut Context<Self>) {
-        let removed = self.grabber.remove_offline_and_duplicates();
-        self.grab_packages = self.grabber.snapshot();
-        if removed > 0 {
-            self.set_status(
-                format!("Removed {removed} offline/duplicate link(s)"),
-                false,
-                cx,
-            );
-        } else {
-            self.set_status("No offline or duplicate links to clean", false, cx);
+    pub fn remove_offline_links(&mut self, cx: &mut Context<Self>) {
+        self.remove_grab_items_where(|i| matches!(i.status, GrabStatus::Offline { .. }), cx);
+    }
+
+    pub fn remove_duplicate_links(&mut self, cx: &mut Context<Self>) {
+        self.remove_grab_items_where(|i| i.duplicate != DuplicateStatus::None, cx);
+    }
+
+    fn remove_grab_items_where(&mut self, drop: fn(&GrabItem) -> bool, cx: &mut Context<Self>) {
+        for item in self.grab_packages.iter().flat_map(|p| &p.items) {
+            if drop(item) {
+                self.grabber.remove_item(item.id);
+            }
         }
+        self.grab_packages = self.grabber.snapshot();
+        cx.notify();
     }
 
     pub fn clear_grabber(&mut self, cx: &mut Context<Self>) {
         self.grabber.clear();
         self.grab_packages.clear();
-        self.set_status("Cleared LinkGrabber", false, cx);
+        cx.notify();
     }
 
     pub fn start_grabbed_downloads(&mut self, start_paused: bool, cx: &mut Context<Self>) {
@@ -568,70 +748,58 @@ impl AppShell {
         match self.grabber.start_selected_where(start_paused, |item| {
             matches_grab_filter(item, &query, cat_filter)
         }) {
-            Ok(0) => self.set_status("No matching selected links to start", false, cx),
+            Ok(0) => self.set_status("No links are ticked", false, cx),
             Ok(n) => {
                 self.section = NavSection::AllDownloads;
                 self.refresh_snapshot(Instant::now());
                 let verb = if start_paused {
-                    "Added paused"
+                    "added, paused"
                 } else {
-                    "Started"
+                    "added"
                 };
-                self.set_status(
-                    format!("{verb} {n} download(s) from LinkGrabber"),
-                    false,
-                    cx,
-                );
+                self.set_status(format!("{} {verb}", count_of(n, "download")), false, cx);
             }
             Err(err) => self.set_status(format!("Failed to start links: {err}"), true, cx),
         }
     }
 
-    pub fn global_speed_limit_bps(&self) -> u64 {
-        self.manager.global_speed_limit_bps()
-    }
-
-    pub fn save_settings(&mut self, next: AppSettings, cx: &mut Context<Self>) {
-        let needs_restart = next.max_active != self.settings.max_active
-            || next.threads_per_download != self.settings.threads_per_download
-            || next.force_http1 != self.settings.force_http1;
-
+    /// Changes settings, applies what can change while running, and saves them.
+    pub fn update_settings(&mut self, edit: impl FnOnce(&mut AppSettings), cx: &mut Context<Self>) {
+        edit(&mut self.settings);
         self.manager
-            .set_global_speed_limit_bps(next.global_speed_limit_bps);
+            .set_global_speed_limit_bps(self.settings.global_speed_limit_bps);
         self.minimize_to_tray
-            .store(next.minimize_to_tray, Ordering::Relaxed);
-        self.settings = next;
-
+            .store(self.settings.minimize_to_tray, Ordering::Relaxed);
         if let Err(err) = self.store.save_settings(&self.settings) {
-            self.set_status(format!("Failed to save settings: {err}"), true, cx);
-            return;
+            self.set_status(format!("Settings were not saved: {err}"), true, cx);
         }
-        if needs_restart {
-            self.set_status(
-                "Settings saved (restart app to apply concurrency/HTTP changes)",
-                false,
-                cx,
-            );
-        } else {
-            self.set_status("Settings saved", false, cx);
+        cx.notify();
+    }
+
+    pub fn set_theme(
+        &mut self,
+        theme: ndownloader_core::store::ThemeChoice,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings(|s| s.theme = theme, cx);
+        apply_theme(theme, cx);
+    }
+
+    /// Speed limit of one download, or of all of them together for `None`.
+    pub fn speed_limit_bps(&self, id: Option<DownloadId>) -> u64 {
+        match id {
+            Some(id) => self.row(id).map_or(0, |r| r.speed_limit_bps),
+            None => self.settings.global_speed_limit_bps,
         }
     }
 
-    pub fn set_global_speed_limit(&mut self, bps: u64, cx: &mut Context<Self>) {
-        self.manager.set_global_speed_limit_bps(bps);
-        self.settings.global_speed_limit_bps = bps;
-        if let Err(err) = self.store.save_settings(&self.settings) {
-            self.set_status(format!("Saved cap in memory, DB error: {err}"), true, cx);
-            return;
-        }
-        if bps == 0 {
-            self.set_status("Global speed limit removed", false, cx);
-        } else {
-            self.set_status(
-                format!("Global speed limit set to {}", human_rate(bps as f64)),
-                false,
-                cx,
-            );
+    pub fn set_speed_limit(&mut self, id: Option<DownloadId>, bps: u64, cx: &mut Context<Self>) {
+        match id {
+            Some(id) => {
+                let result = self.manager.set_download_speed_limit_bps(id, bps);
+                self.apply_action_result(result, cx);
+            }
+            None => self.update_settings(|s| s.global_speed_limit_bps = bps, cx),
         }
     }
 
@@ -639,6 +807,7 @@ impl AppShell {
         &mut self,
         requests: Vec<RequestSpec>,
         dir: PathBuf,
+        category: Option<Category>,
         start_paused: bool,
         cx: &mut Context<Self>,
     ) -> EnqueueOutcome {
@@ -650,7 +819,16 @@ impl AppShell {
         let mut iter = requests.into_iter();
         while let Some(req) = iter.next() {
             let url_copy = req.url.clone();
+            // Known from the link already, so the queue shows the right type
+            // before the server answers. Otherwise the engine picks it later.
+            let guessed = req
+                .suggested_filename
+                .clone()
+                .or_else(|| name_from_url(&req.url))
+                .map(|name| Category::from_filename(&name))
+                .filter(|&c| c != Category::General);
             let mut opts = AddOptions::new(req, dir.clone());
+            opts.category = category.or(guessed);
             opts.start_paused = start_paused;
             match self.manager.add(opts) {
                 Ok(id) => {
@@ -680,10 +858,6 @@ impl AppShell {
                 true,
                 cx,
             );
-        } else if added == 1 {
-            self.set_status("Added 1 download", false, cx);
-        } else if added > 1 {
-            self.set_status(format!("Added {added} downloads"), false, cx);
         }
 
         EnqueueOutcome {
@@ -706,7 +880,7 @@ impl AppShell {
         }
         self.refresh_snapshot(Instant::now());
         if count > 0 {
-            self.set_status(format!("Paused {count} download(s)"), false, cx);
+            self.set_status(format!("{} paused", count_of(count, "download")), false, cx);
         } else {
             self.set_status("Nothing running to pause", false, cx);
         }
@@ -721,56 +895,33 @@ impl AppShell {
         }
         self.refresh_snapshot(Instant::now());
         if count > 0 {
-            self.set_status(format!("Resumed {count} download(s)"), false, cx);
+            self.set_status(
+                format!("{} resumed", count_of(count, "download")),
+                false,
+                cx,
+            );
         } else {
             self.set_status("Nothing paused to resume", false, cx);
         }
     }
 
-    pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
-        self.inspector_open = !self.inspector_open;
-        cx.notify();
-    }
-
     pub fn remove_download(&mut self, id: DownloadId, delete_files: bool, cx: &mut Context<Self>) {
-        let name = self
-            .rows
-            .iter()
-            .find(|r| r.id == id)
-            .map(display_name)
-            .unwrap_or_else(|| format!("#{}", id.0));
-        let result = self
-            .manager
-            .remove(id, delete_files)
-            .map(|()| format!("Removed {name}"));
+        let result = self.manager.remove(id, delete_files);
         self.apply_action_result(result, cx);
     }
 
-    fn apply_action_result(
-        &mut self,
-        result: Result<String, ndownloader_core::CoreError>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Success shows in the list itself, so only failures need words.
+    fn apply_action_result(&mut self, result: Result<(), CoreError>, cx: &mut Context<Self>) {
         self.refresh_snapshot(Instant::now());
-        match result {
-            Ok(msg) => self.set_status(msg, false, cx),
-            Err(err) => self.set_status(err.to_string(), true, cx),
+        if let Err(err) = result {
+            self.set_status(err.to_string(), true, cx);
         }
-    }
-
-    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = if cx.theme().is_dark() {
-            ThemeMode::Light
-        } else {
-            ThemeMode::Dark
-        };
-        Theme::change(next, Some(window), cx);
         cx.notify();
     }
 
     fn count_section(&self, section: NavSection) -> usize {
         if section == NavSection::LinkGrabber {
-            return 0;
+            return self.grabber_total_count();
         }
         self.rows
             .iter()
@@ -781,657 +932,437 @@ impl AppShell {
     fn render_nav_item(
         &self,
         section: NavSection,
-        badge: Option<usize>,
+        p: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let selected = self.section == section;
-        let theme = cx.theme();
-        let hover_bg = theme.sidebar_accent;
-        let badge_bg = theme.muted;
-        let badge_fg = theme.muted_foreground;
-        let bg = if selected { hover_bg } else { theme.sidebar };
-        let fg = if selected {
-            theme.sidebar_accent_foreground
-        } else {
-            theme.sidebar_foreground
-        };
+        let count = self.count_section(section);
+        let raise = p.raise;
 
         h_flex()
-            .id(ElementId::Name(section.id().into()))
+            .id(section.id())
             .test_support()
-            .w_full()
-            .px_2p5()
-            .py_1p5()
-            .rounded_md()
-            .items_center()
-            .justify_between()
+            .h(px(34.))
+            .px(px(10.))
+            .gap(px(10.))
+            .rounded(px(8.))
             .cursor_pointer()
-            .bg(bg)
-            .text_color(fg)
-            .text_sm()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_section(section, cx);
-            }))
-            .child(section.title())
-            .when_some(badge, move |this, count| {
-                this.child(
+            .text_color(p.fg2)
+            .hover(move |s| s.bg(raise))
+            .when(selected, |s| {
+                s.bg(p.raise)
+                    .text_color(p.fg)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.select_section(section, cx)))
+            .child(icon(section.icon(), if selected { p.fg } else { p.fg3 }))
+            .child(div().flex_1().child(section.title()))
+            .when(count > 0, |s| {
+                s.child(
                     div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .text_xs()
-                        .bg(badge_bg)
-                        .text_color(badge_fg)
+                        .text_size(px(12.))
+                        .font_weight(gpui_kit::FontWeight::NORMAL)
+                        .text_color(p.fg3)
                         .child(count.to_string()),
                 )
             })
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let sidebar_bg = theme.sidebar;
-        let sidebar_border = theme.sidebar_border;
-        let muted_fg = theme.muted_foreground;
-
-        v_flex()
-            .w(px(216.))
-            .h_full()
-            .flex_shrink_0()
-            .bg(sidebar_bg)
-            .border_r_1()
-            .border_color(sidebar_border)
-            .p_3()
-            .gap_4()
-            .child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_sm().font_semibold().child("ndownloader"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(env!("CARGO_PKG_VERSION")),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(self.render_nav_item(
-                        NavSection::AllDownloads,
-                        Some(self.rows.len()),
-                        cx,
-                    ))
-                    .child(self.render_nav_item(
-                        NavSection::Active,
-                        Some(self.count_section(NavSection::Active)),
-                        cx,
-                    ))
-                    .child(self.render_nav_item(
-                        NavSection::Completed,
-                        Some(self.count_section(NavSection::Completed)),
-                        cx,
-                    ))
-                    .child(self.render_nav_item(
-                        NavSection::LinkGrabber,
-                        Some(self.grabber_total_count()),
-                        cx,
-                    )),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .px_2()
-                            .pb_1()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child("CATEGORIES"),
-                    )
-                    .children(Category::ALL.into_iter().map(|cat| {
-                        let count = self.count_section(NavSection::Category(cat));
-                        self.render_nav_item(
-                            NavSection::Category(cat),
-                            (count > 0).then_some(count),
-                            cx,
-                        )
-                    })),
-            )
-    }
-
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let is_dark = theme.is_dark();
-
-        h_flex()
-            .h(px(46.))
-            .w_full()
-            .px_4()
-            .gap_3()
-            .items_center()
-            .justify_between()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_semibold()
-                            .child(self.section.title()),
-                    )
-                    .child(
-                        div()
-                            .w(px(190.))
-                            .child(Input::new(&self.search_input).small().cleanable(true)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Button::new("add-url")
-                            .primary()
-                            .small()
-                            .label("Add URL")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let default_dir =
-                                    this.settings.default_dir.to_string_lossy().to_string();
-                                let shell = cx.entity();
-                                open_add_url_dialog(shell, default_dir, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("settings-btn")
-                            .ghost()
-                            .small()
-                            .label("Settings")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let current = this.settings.clone();
-                                let shell = cx.entity();
-                                open_settings_dialog(shell, current, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("toggle-theme")
-                            .ghost()
-                            .small()
-                            .label(if is_dark { "Light" } else { "Dark" })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_theme(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("quit-btn")
-                            .ghost()
-                            .small()
-                            .label("Quit")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.quit_app(cx);
-                            })),
-                    ),
-            )
-    }
-
-    fn render_action_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let selected = self.selected_row();
-
-        let (pause_label, can_toggle_pause) = match selected.map(|r| &r.state) {
-            Some(DownloadState::Paused) => ("Resume", true),
-            Some(DownloadState::Running | DownloadState::Queued | DownloadState::Probing) => {
-                ("Pause", true)
-            }
-            _ => ("Pause", false),
-        };
-        let can_cancel = selected.is_some_and(|r| !r.state.is_terminal());
-        let can_retry = selected.is_some_and(|r| r.state.is_terminal());
-        let has_selection = selected.is_some();
-
-        h_flex()
-            .h(px(36.))
-            .w_full()
-            .px_4()
-            .gap_2()
-            .items_center()
-            .justify_between()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(
-                        Button::new("action-pause-resume")
-                            .ghost()
-                            .xsmall()
-                            .label(pause_label)
-                            .disabled(!can_toggle_pause)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_pause_selected(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("action-cancel")
-                            .ghost()
-                            .xsmall()
-                            .label("Cancel")
-                            .disabled(!can_cancel)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_selected(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("action-retry")
-                            .ghost()
-                            .xsmall()
-                            .label("Retry")
-                            .disabled(!can_retry)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.retry_selected(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("action-remove")
-                            .ghost()
-                            .xsmall()
-                            .label("Remove")
-                            .disabled(!has_selection)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(row) = this.selected_row().cloned() {
-                                    let shell = cx.entity();
-                                    open_remove_dialog(shell, row, window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("action-inspector")
-                            .ghost()
-                            .xsmall()
-                            .label(if self.inspector_open {
-                                "Hide Details"
-                            } else {
-                                "Details"
-                            })
-                            .disabled(!has_selection)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_inspector(cx);
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(
-                        Button::new("action-pause-all")
-                            .ghost()
-                            .xsmall()
-                            .label("Pause All")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pause_all(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("action-resume-all")
-                            .ghost()
-                            .xsmall()
-                            .label("Resume All")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.resume_all(cx);
-                            })),
-                    ),
-            )
-    }
-
-    fn render_table_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        h_flex()
-            .h(px(30.))
-            .w_full()
-            .px_4()
-            .gap_3()
-            .items_center()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.muted)
-            .text_xs()
-            .font_medium()
-            .text_color(theme.muted_foreground)
-            .child(div().flex_1().min_w(px(160.)).child("Name"))
-            .child(div().w(px(230.)).child("Progress / Status"))
-            .child(div().w(px(120.)).child("Size"))
-            .child(div().w(px(90.)).child("Speed"))
-            .child(div().w(px(68.)).child("ETA"))
-            .child(div().w(px(76.)).child("Category"))
-    }
-
-    fn render_download_row(
-        &self,
-        row: &DownloadSnapshot,
-        selected: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let id = row.id;
-        let name = display_name(row);
-        let speed = if row.state == DownloadState::Running {
-            self.rates.speed_of(id)
-        } else {
-            0.0
-        };
-
-        let bg = if selected {
-            theme.accent
-        } else {
-            theme.background
-        };
-        let hover_bg = theme.muted;
-        let border = theme.border;
-        let fg = theme.foreground;
-        let muted_fg = theme.muted_foreground;
-        let primary = theme.primary;
-        let danger = theme.danger;
-        let bar_bg = theme.muted;
-
-        let marker = if selected { "▸ " } else { "  " };
-        let frac = match &row.state {
-            DownloadState::Done => Some(1.0),
-            _ => progress_fraction(row.progress.done, row.progress.total),
-        };
-
-        let size_text = match (&row.state, row.progress.total) {
-            (DownloadState::Done, Some(total)) if total > 0 => human_bytes(total),
-            (_, Some(total)) if total > 0 => {
-                format!(
-                    "{} / {}",
-                    human_bytes(row.progress.done),
-                    human_bytes(total)
-                )
-            }
-            _ if row.progress.done > 0 => human_bytes(row.progress.done),
-            _ => "—".to_string(),
-        };
-
-        let speed_text = if speed > 0.0 {
-            human_rate(speed)
-        } else {
-            "—".to_string()
-        };
-
-        let eta_text = match (&row.state, row.progress.total) {
-            (DownloadState::Running, Some(total)) if total > row.progress.done => {
-                human_eta(total - row.progress.done, speed).unwrap_or_else(|| "—".to_string())
-            }
-            _ => "—".to_string(),
-        };
-
-        let status_line = match &row.state {
-            DownloadState::Running => match frac {
-                Some(f) => format!("Downloading · {:5.1}%", f * 100.0),
-                None => "Downloading (single stream)".to_string(),
-            },
-            DownloadState::Failed { message } => format!("Failed: {message}"),
-            other => other.label().to_string(),
-        };
-        let is_failed = matches!(row.state, DownloadState::Failed { .. });
-        let status_color = if is_failed { danger } else { muted_fg };
-
-        h_flex()
-            .id(ElementId::Name(format!("download-row-{}", id.0).into()))
-            .test_support()
-            .h(px(44.))
-            .w_full()
-            .px_4()
-            .gap_3()
-            .items_center()
-            .border_b_1()
-            .border_color(border)
-            .bg(bg)
-            .text_color(fg)
-            .text_sm()
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_row(id, cx);
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(160.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(format!("{marker}{name}")),
-            )
-            .child(
-                v_flex()
-                    .w(px(230.))
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(status_color)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(status_line),
-                    )
-                    .when_some(frac, move |el, f| {
-                        let fill_w = (f * 230.0).round() as f32;
-                        el.child(
-                            div()
-                                .h(px(4.))
-                                .w(px(230.))
-                                .rounded_sm()
-                                .bg(bar_bg)
-                                .overflow_hidden()
-                                .child(div().h_full().w(px(fill_w)).bg(primary)),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .w(px(120.))
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child(size_text),
-            )
-            .child(
-                div()
-                    .w(px(90.))
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child(speed_text),
-            )
-            .child(
-                div()
-                    .w(px(68.))
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child(eta_text),
-            )
-            .child(
-                div()
-                    .w(px(76.))
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child(row.category.label()),
-            )
-    }
-
-    fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted_fg = cx.theme().muted_foreground;
-        if self.section == NavSection::LinkGrabber {
-            return render_grabber_body(self, cx).into_any_element();
-        }
-
-        if self.visible_indices.is_empty() {
-            let subtitle = if !self.search_query.is_empty() {
-                "No downloads match your search filter."
-            } else {
-                "Click Add URL to start a download."
-            };
-            return v_flex()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(self.render_table_header(cx))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .p_6()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_base()
-                                .font_medium()
-                                .child(format!("{} is empty", self.section.title())),
-                        )
-                        .child(div().text_sm().text_color(muted_fg).child(subtitle)),
-                )
-                .into_any_element();
-        }
-
-        let count = self.visible_indices.len();
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .child(self.render_table_header(cx))
-            .child(
-                uniform_list(
-                    "downloads-list",
-                    count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                        range
-                            .filter_map(|vis_i| {
-                                let row_idx = *this.visible_indices.get(vis_i)?;
-                                let row = this.rows.get(row_idx)?;
-                                let selected = this.selected_id == Some(row.id);
-                                Some(this.render_download_row(row, selected, cx))
-                            })
-                            .collect()
-                    }),
-                )
-                .flex_1()
-                .min_h_0()
-                .w_full(),
-            )
-            .into_any_element()
-    }
-
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let active = self.count_section(NavSection::Active);
-        let completed = self.count_section(NavSection::Completed);
+    fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let total_speed: f64 = self
             .rows
             .iter()
             .filter(|r| r.state == DownloadState::Running)
             .map(|r| self.rates.speed_of(r.id))
             .sum();
-
-        let (left_text, left_color) = match &self.status_banner {
-            Some((msg, true, _)) => (format!("! {msg}"), theme.danger),
-            Some((msg, false, _)) => (msg.to_string(), theme.foreground),
-            None => (
-                format!(
-                    "{active} active · {} · {completed} completed",
-                    human_rate(total_speed)
-                ),
-                theme.muted_foreground,
-            ),
-        };
-
-        let cap = self.manager.global_speed_limit_bps();
-        let cap_label = if cap > 0 {
-            format!("Cap: {}", human_rate(cap as f64))
+        let rate = human_rate(total_speed);
+        let (figure, unit) = rate.split_once(' ').unwrap_or((&rate, ""));
+        let limit = self.settings.global_speed_limit_bps;
+        let limit_label = if limit > 0 {
+            format!("Limit {}", human_rate(limit as f64))
         } else {
-            "Speed: Unlimited".to_string()
+            "No speed limit".to_string()
         };
-        let proto = if self.settings.force_http1 {
-            "HTTP/1.1"
+        let raise = p.raise;
+        // macOS draws its window buttons over this corner.
+        let brand_left = if cfg!(target_os = "macos") { 84. } else { 22. };
+
+        v_flex()
+            .id("sidebar")
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .bg(p.side)
+            .border_r_1()
+            .border_color(p.line)
+            .child(
+                TitleBar::new()
+                    .window_controls(false)
+                    .h(px(BAR_HEIGHT))
+                    .pl(px(brand_left))
+                    .border_b_0()
+                    .bg(p.side)
+                    .child(
+                        h_flex()
+                            .gap(px(10.))
+                            .text_size(px(15.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(arrow_mark(p))
+                            .child("ndownloader"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("nav")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(12.))
+                    .pt(px(8.))
+                    .gap(px(2.))
+                    .children(
+                        [
+                            NavSection::AllDownloads,
+                            NavSection::Active,
+                            NavSection::Completed,
+                            NavSection::LinkGrabber,
+                        ]
+                        .map(|section| self.render_nav_item(section, p, cx)),
+                    )
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .pt(px(22.))
+                            .pb(px(6.))
+                            .text_size(px(12.))
+                            .text_color(p.fg3)
+                            .child("File types"),
+                    )
+                    .children(
+                        Category::ALL
+                            .map(|cat| self.render_nav_item(NavSection::Category(cat), p, cx)),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .p(px(12.))
+                    .gap(px(2.))
+                    .child(
+                        v_flex()
+                            .px(px(10.))
+                            .pb(px(12.))
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.fg3)
+                                    .child("Total speed"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(22.))
+                                            .line_height(px(28.))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child(figure.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(p.fg2)
+                                            .child(unit.to_string()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("speed-cap-btn")
+                            .test_support()
+                            .h(px(34.))
+                            .px(px(10.))
+                            .gap(px(10.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .text_color(p.fg2)
+                            .hover(move |s| s.bg(raise))
+                            .on_click(on_click_open(cx, |shell, window, cx| {
+                                open_speed_limit_dialog(shell, None, window, cx);
+                            }))
+                            .child(icon(IconName::Gauge, p.fg3))
+                            .child(limit_label),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .child(div().flex_1().child(self.render_nav_item(
+                                NavSection::Settings,
+                                p,
+                                cx,
+                            )))
+                            // Closing may only minimize, and some Linux desktops
+                            // show no tray icon to quit from.
+                            .child(
+                                Button::new("quit-btn")
+                                    .ghost()
+                                    .icon(icon(IconName::Power, p.fg3))
+                                    .tooltip("Quit ndownloader")
+                                    .on_click(cx.listener(|this, _, _, cx| this.quit_app(cx))),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_top_bar(
+        &self,
+        p: &Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let left = if self.section == NavSection::Settings {
+            page_title("Settings").into_any_element()
         } else {
-            "HTTP/2"
+            // `occlude` keeps presses on controls from dragging the window.
+            div()
+                .occlude()
+                .w(px(280.))
+                .child(
+                    Input::new(&self.search_input)
+                        .h(px(34.))
+                        .prefix(icon(IconName::Search, p.fg3))
+                        .suffix(keycap("F").text_color(p.fg3))
+                        .cleanable(true),
+                )
+                .into_any_element()
+        };
+        let actions = match self.section {
+            NavSection::Settings => None,
+            NavSection::LinkGrabber => Some(self.render_grabber_actions(p, cx).into_any_element()),
+            _ => Some(self.render_download_actions(p, cx).into_any_element()),
         };
 
-        h_flex()
-            .h(px(30.))
-            .w_full()
-            .px_4()
-            .items_center()
-            .justify_between()
-            .border_t_1()
-            .border_color(theme.border)
-            .text_xs()
-            .child(div().text_color(left_color).child(left_text))
+        // Without window buttons at this end, line up with the page below.
+        let draws_buttons = cfg!(target_os = "windows")
+            || matches!(window.window_decorations(), Decorations::Client { .. });
+        let right = if draws_buttons { 12. } else { 24. };
+
+        TitleBar::new()
+            .h(px(BAR_HEIGHT))
+            .pl(px(24.))
+            .bg(p.bg)
+            .border_color(p.line)
+            .on_close_window(cx.listener(|this, _, window, _| {
+                // The Linux button skips `on_window_should_close`.
+                if this.keeps_running_when_closed() {
+                    window.minimize_window();
+                } else {
+                    window.remove_window();
+                }
+            }))
+            .child(left)
             .child(
                 h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Button::new("speed-cap-btn")
-                            .ghost()
-                            .xsmall()
-                            .label(cap_label)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let current = this.manager.global_speed_limit_bps();
-                                let shell = cx.entity();
-                                open_speed_limit_dialog(shell, current, window, cx);
-                            })),
-                    )
-                    .child(div().text_color(theme.muted_foreground).child(proto)),
+                    .occlude()
+                    .gap(px(8.))
+                    .pr(px(right))
+                    .children(actions),
             )
+    }
+
+    fn keeps_running_when_closed(&self) -> bool {
+        self.tray.is_some()
+            && self.minimize_to_tray.load(Ordering::Relaxed)
+            && !self.force_quit.load(Ordering::Relaxed)
+    }
+
+    fn render_download_actions(
+        &self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let can_pause = self
+            .rows
+            .iter()
+            .any(|r| !r.state.is_terminal() && r.state != DownloadState::Paused);
+        let can_resume = self.rows.iter().any(|r| r.state == DownloadState::Paused);
+        let add = Button::new("add-url")
+            .h(px(34.))
+            .icon(icon(
+                IconName::Plus,
+                if self.has_downloads() { p.bg } else { p.fg2 },
+            ))
+            .label("Add download")
+            .child(keycap("N"))
+            .on_click(on_click_open(cx, |shell, window, cx| {
+                open_add_dialog(shell, String::new(), window, cx);
+            }));
+
+        h_flex()
+            .gap(px(8.))
+            .when(can_pause, |s| {
+                s.child(
+                    Button::new("action-pause-all")
+                        .ghost()
+                        .h(px(34.))
+                        .icon(icon(IconName::Pause, p.fg2))
+                        .label("Pause all")
+                        .on_click(cx.listener(|this, _, _, cx| this.pause_all(cx))),
+                )
+            })
+            .when(!can_pause && can_resume, |s| {
+                s.child(
+                    Button::new("action-resume-all")
+                        .ghost()
+                        .h(px(34.))
+                        .icon(icon(IconName::Play, p.fg2))
+                        .label("Resume all")
+                        .on_click(cx.listener(|this, _, _, cx| this.resume_all(cx))),
+                )
+            })
+            // The empty page has its own main button.
+            .child(if self.has_downloads() {
+                add.primary()
+            } else {
+                add.outline()
+            })
+    }
+
+    fn render_grabber_actions(
+        &self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        h_flex()
+            .gap(px(20.))
+            .child(
+                h_flex()
+                    .gap(px(10.))
+                    .text_color(p.fg2)
+                    .child("Watch clipboard")
+                    .child(
+                        Switch::new("grab-clipboard-toggle")
+                            .checked(self.settings.clipboard_monitor)
+                            .color(p.accent)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.update_settings(|s| s.clipboard_monitor = on, cx);
+                            })),
+                    ),
+            )
+            .child(
+                Button::new("grab-paste-btn")
+                    .outline()
+                    .h(px(34.))
+                    .icon(icon(IconName::Clipboard, p.fg2))
+                    .label("Paste links")
+                    .child(keycap("V"))
+                    .on_click(on_click_open(cx, Self::paste_links)),
+            )
+    }
+
+    fn render_status(&self, p: &Palette) -> Option<impl IntoElement + use<>> {
+        let (text, is_err, _) = self.status_banner.as_ref()?;
+        let text_color = if *is_err { p.bad } else { p.fg };
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(if self.section == NavSection::LinkGrabber {
+                    80.
+                } else {
+                    24.
+                }))
+                .flex()
+                .justify_center()
+                .px(px(24.))
+                .child(
+                    h_flex()
+                        .max_w(px(560.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .gap(px(8.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.raise)
+                        .text_color(text_color)
+                        .when(*is_err, |s| s.child(icon(IconName::TriangleAlert, p.bad)))
+                        .child(div().min_w_0().child(text.clone())),
+                ),
+        )
     }
 }
 
+/// Click handler for opening dialogs. They read the shell, which would panic
+/// inside `cx.listener` because that already has it borrowed.
+pub fn on_click_open(
+    cx: &Context<AppShell>,
+    open: impl Fn(Entity<AppShell>, &mut Window, &mut App) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let shell = cx.entity();
+    move |_, window, cx| open(shell.clone(), window, cx)
+}
+
+/// Heading at the top of a page.
+pub fn page_title(text: &'static str) -> gpui_kit::Div {
+    div()
+        .text_size(px(20.))
+        .line_height(px(28.))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .child(text)
+}
+
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-
-        let selected_for_inspector =
-            if self.inspector_open && self.section != NavSection::LinkGrabber {
-                self.selected_row().cloned()
-            } else {
-                None
-            };
-
-        let action_bar = if self.section == NavSection::LinkGrabber {
-            render_grabber_action_bar(self, cx).into_any_element()
-        } else {
-            self.render_action_bar(cx).into_any_element()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let page = match self.section {
+            NavSection::LinkGrabber => render_grabber(self, &p, cx).into_any_element(),
+            NavSection::Settings => render_settings(self, &p, cx).into_any_element(),
+            _ => render_downloads(self, &p, window, cx).into_any_element(),
         };
+        let details = self
+            .details_row()
+            .cloned()
+            .map(|row| render_details(self, &row, &p, cx).w(px(DETAILS_WIDTH)));
 
-        h_flex()
+        div()
+            .flex()
             .size_full()
-            .bg(bg)
-            .text_color(fg)
-            .child(self.render_sidebar(cx))
+            .bg(p.bg)
+            .text_color(p.fg)
+            .text_size(px(14.))
+            .line_height(px(20.))
+            // Digits of one width, so changing numbers do not jitter.
+            .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+            .child(self.render_sidebar(&p, cx))
             .child(
                 v_flex()
+                    .id("main")
                     .flex_1()
-                    .h_full()
                     .min_w_0()
-                    .child(self.render_toolbar(cx))
-                    .child(action_bar)
-                    .child(self.render_body(cx))
-                    .when_some(selected_for_inspector, |this, row| {
-                        let ws = self.rates.worker_speeds_of(row.id).to_vec();
-                        this.child(render_inspector(&row, &ws, cx))
-                    })
-                    .child(self.render_status_bar(cx)),
+                    .h_full()
+                    .child(self.render_top_bar(&p, window, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                v_flex()
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(page)
+                                    .children(self.render_status(&p)),
+                            )
+                            .children(details),
+                    ),
             )
     }
 }
@@ -1441,7 +1372,7 @@ fn matches_section(row: &DownloadSnapshot, section: NavSection) -> bool {
         NavSection::AllDownloads => true,
         NavSection::Active => !row.state.is_terminal(),
         NavSection::Completed => row.state == DownloadState::Done,
-        NavSection::LinkGrabber => false,
+        NavSection::LinkGrabber | NavSection::Settings => false,
         NavSection::Category(cat) => row.category == cat,
     }
 }
@@ -1455,7 +1386,7 @@ mod tests {
     use gpui_kit::{AppContext as _, ClipboardItem, Entity, TestAppContext, px, size};
     use ndownloader_core::grabber::LinkGrabber;
     use ndownloader_core::manager::{AddOptions, Manager, ManagerOptions};
-    use ndownloader_core::store::{AppSettings, Store};
+    use ndownloader_core::store::{AppSettings, ListLayout, Store, ThemeChoice};
     use ndownloader_core::{Category, DownloadState, RequestSpec};
     use std::path::PathBuf;
     use std::time::Instant;
@@ -1468,9 +1399,10 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn sidebar_navigation_and_theme_toggle_work(cx: &mut TestAppContext) {
+    fn sidebar_navigation_and_theme_choice_work(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (manager, grabber, store) = test_manager();
+        let store_check = store.clone();
 
         let mut shell: Option<Entity<AppShell>> = None;
         let window = cx.open_window(size(px(1100.), px(680.)), |window, cx| {
@@ -1499,9 +1431,15 @@ mod tests {
             window.click("nav-linkgrabber", cx);
             assert_eq!(shell.read(cx).section, NavSection::LinkGrabber);
 
-            let before_dark = cx.theme().is_dark();
-            window.click("toggle-theme", cx);
-            assert_ne!(cx.theme().is_dark(), before_dark);
+            window.click("nav-settings", cx);
+            window.click("settings-theme-light", cx);
+            assert!(!cx.theme().is_dark());
+            window.click("settings-theme-dark", cx);
+            assert!(cx.theme().is_dark());
+            assert_eq!(
+                store_check.load_settings().unwrap().theme,
+                ThemeChoice::Dark
+            );
         })
         .expect("window update succeeded");
     }
@@ -1617,11 +1555,10 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
 
-            // Open Add URL modal (auto-focused on URL input), type a URL, mark start paused, and submit.
+            // Open the Add dialog (links field has focus), type a link, and add it paused.
             window.click("add-url", cx);
             window.input("https://example.com/release.tar.zst", cx);
-            window.click("add-start-paused", cx);
-            window.click("add-confirm", cx);
+            window.click("add-paused", cx);
 
             let snaps = mgr_check.snapshot();
             assert_eq!(snaps.len(), 1);
@@ -1629,13 +1566,22 @@ mod tests {
             assert_eq!(snaps[0].state, DownloadState::Paused);
             assert_eq!(shell.read(cx).selected_id, Some(snaps[0].id));
 
-            // Open and close the bottom inspector on the selected row.
-            window.click("action-inspector", cx);
+            // Clicking a row opens its details, and they can be closed again.
+            let row = format!("download-row-{}", snaps[0].id.0);
+            window.click(gpui_kit::ElementId::Name(row.clone().into()), cx);
             assert!(shell.read(cx).inspector_open);
             window.click("close-inspector", cx);
             assert!(!shell.read(cx).inspector_open);
 
-            // Open Speed Cap dialog and pick 1 MiB/s preset.
+            // One download can have its own limit, set from the details.
+            window.click(gpui_kit::ElementId::Name(row.into()), cx);
+            window.click("details-speed-limit", cx);
+            window.click("speed-512k", cx);
+            window.click("speed-apply", cx);
+            assert_eq!(mgr_check.snapshot()[0].speed_limit_bps, 512 * 1024);
+            assert_eq!(mgr_check.global_speed_limit_bps(), 0);
+
+            // Open the shared speed limit dialog and pick the 1 MiB/s preset.
             window.click("speed-cap-btn", cx);
             window.click("speed-1m", cx);
             window.click("speed-apply", cx);
@@ -1645,11 +1591,12 @@ mod tests {
                 1024 * 1024
             );
 
-            // Open Settings dialog, toggle HTTP/1.1 & tray checkboxes, and save.
-            window.click("settings-btn", cx);
+            // Settings are saved as soon as they change.
+            window.click("nav-settings", cx);
             window.click("settings-force-http1", cx);
             window.click("settings-minimize-tray", cx);
-            window.click("settings-save", cx);
+            window.click("settings-folder", cx);
+            window.click("folder-save", cx);
 
             let persisted = store_check.load_settings().unwrap();
             assert!(!persisted.force_http1);
@@ -1774,8 +1721,7 @@ mod tests {
                 window,
                 cx,
             );
-            window.click("add-start-paused", cx);
-            window.click("add-confirm", cx);
+            window.click("add-paused", cx);
 
             let snaps = mgr_check.snapshot();
             assert_eq!(snaps.len(), 1);
@@ -1840,17 +1786,16 @@ mod tests {
                 "https://a.example/one.zip https://a.example/two.zip https://a.example/three.zip",
                 cx,
             );
-            window.click("add-start-paused", cx);
-            window.click("add-confirm", cx);
+            window.click("add-paused", cx);
 
             // First link was added; dialog stayed open with only the two remaining links.
             let first_pass = mgr_check.snapshot();
             assert_eq!(first_pass.len(), 1);
             assert_eq!(first_pass[0].request.url, "https://a.example/one.zip");
 
-            // Drop trigger and click Download again -> adds remaining 2 with no duplicates.
+            // Drop trigger and click again -> adds remaining 2 with no duplicates.
             conn.execute_batch("DROP TRIGGER fail_second_add;").unwrap();
-            window.click("add-confirm", cx);
+            window.click("add-paused", cx);
 
             let urls: Vec<String> = mgr_check
                 .snapshot()
@@ -1917,7 +1862,7 @@ mod tests {
 
             // Filter to Video: only movie.mkv matches; archive.zip is hidden.
             window.click("grab-filter-video", cx);
-            assert_eq!(shell.read(cx).grabber_visible_selected_count(), 1);
+            assert_eq!(shell.read(cx).grabber_selection().count(), 1);
 
             // Click Add Paused -> starts ONLY movie.mkv, leaves archive.zip in LinkGrabber & selected.
             window.click("grab-start-paused", cx);
@@ -1935,6 +1880,105 @@ mod tests {
             assert!(
                 remaining[0].items[0].selected,
                 "hidden item should remain selected in LinkGrabber"
+            );
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn list_starts_roomy_and_the_switch_to_compact_is_saved(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let store_check = store.clone();
+        let mut opts = AddOptions::new(
+            RequestSpec::new("https://example.com/movie.mkv"),
+            PathBuf::from("/tmp"),
+        );
+        opts.start_paused = true;
+        let id = manager.add(opts).unwrap();
+
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(shell.read(cx).list_layout(), ListLayout::Roomy);
+
+            window.click("layout-compact", cx);
+            assert_eq!(
+                store_check.load_settings().unwrap().list_layout,
+                ListLayout::Compact
+            );
+
+            // Rows still work in the table.
+            window.click(
+                gpui_kit::ElementId::Name(format!("download-row-{}", id.0).into()),
+                cx,
+            );
+            assert!(shell.read(cx).is_selected(id));
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn paste_shortcut_opens_the_add_dialog_with_the_copied_link(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let mgr_check = manager.clone();
+        let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            Root::new(view, window, cx)
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                "see https://example.com/a.zip".into(),
+            ));
+            let paste = if cfg!(target_os = "macos") {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            };
+            window.press(paste, cx);
+        })
+        .expect("window update succeeded");
+        // The shortcut opens the dialog once the key press is over.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("add-paused", cx);
+            assert_eq!(
+                mgr_check.snapshot()[0].request.url,
+                "https://example.com/a.zip"
             );
         })
         .expect("window update succeeded");

@@ -29,6 +29,8 @@ pub struct DownloadConfig {
     pub request: RequestSpec,
     pub dir: PathBuf,
     pub category: Category,
+    /// Pick the category from the resolved filename. Off when the user chose one.
+    pub infer_category: bool,
     pub threads: usize,
     pub chunk_size_override: Option<u64>,
     pub max_retries: usize,
@@ -48,6 +50,7 @@ impl DownloadConfig {
             request,
             dir,
             category: Category::General,
+            infer_category: true,
             threads: DEFAULT_THREADS,
             chunk_size_override: None,
             max_retries: 3,
@@ -491,7 +494,7 @@ impl Download {
             None
         };
 
-        if m.category == Category::General {
+        if self.cfg.infer_category && m.category == Category::General {
             m.category = Category::from_filename(&target.filename);
         }
         m.target = Some(target.clone());

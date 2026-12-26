@@ -1,5 +1,6 @@
 //! Cross-platform System Tray integration and single-instance advisory lock.
 
+use crate::ui::ARROW;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
@@ -115,33 +116,22 @@ fn spawn_event_forwarders(
     });
 }
 
-/// Generates a crisp 32x32 indigo down-arrow icon in memory so no external
-/// icon file is required at runtime.
+/// Draws the app's arrow mark in memory so no icon file is needed at runtime.
 fn build_rgba_icon() -> Option<Icon> {
+    const PITCH: usize = 6;
+    const CELL: usize = PITCH - 1;
     const SIZE: usize = 32;
+    // Five cells and four gaps are 29 pixels, so centre them in 32.
+    const EDGE: usize = 1;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
 
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = (y * SIZE + x) * 4;
-            let dx = x as i32 - 15;
-            let dy = y as i32 - 15;
-            let inside_circle = dx * dx + dy * dy <= 14 * 14;
-            if !inside_circle {
-                continue;
-            }
-
-            let in_shaft = (13..=18).contains(&x) && (7..=18).contains(&y);
-            let in_head = (16..=23).contains(&y) && {
-                let half = (23 - y) as i32;
-                (x as i32 - 15).abs() <= half
-            };
-            let in_bar = (8..=23).contains(&x) && (24..=25).contains(&y);
-
-            if in_shaft || in_head || in_bar {
-                rgba[idx..idx + 4].copy_from_slice(&[245, 247, 255, 255]);
-            } else {
-                rgba[idx..idx + 4].copy_from_slice(&[79, 70, 229, 255]);
+    for (row, line) in ARROW.iter().enumerate() {
+        for (col, _) in line.iter().enumerate().filter(|(_, c)| **c == b'#') {
+            for y in 0..CELL {
+                for x in 0..CELL {
+                    let idx = ((EDGE + row * PITCH + y) * SIZE + EDGE + col * PITCH + x) * 4;
+                    rgba[idx..idx + 4].copy_from_slice(&[0xf2, 0xa9, 0x3b, 0xff]);
+                }
             }
         }
     }

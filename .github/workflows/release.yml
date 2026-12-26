@@ -80,10 +80,19 @@ jobs:
           Copy-Item "crates/ndownloader-gui/assets/fonts/OFL.txt" "$stage/LICENSE-Geist.txt"
           Compress-Archive -Path $stage -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
 
+      - name: Build installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (target/release/ndownloader-host.exe --version).Split(" ")[1]
+          & "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe" "/DAppVersion=$version" packaging/windows/ndownloader.iss
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.${{ matrix.archive }}
+          path: |
+            dist/${{ matrix.artifact }}.${{ matrix.archive }}
+            dist/${{ matrix.artifact }}-setup.exe
 
   extension:
     name: Package Browser Extension

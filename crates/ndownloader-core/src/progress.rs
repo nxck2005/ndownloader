@@ -89,6 +89,8 @@ impl Progress {
             elapsed_ms: end.saturating_sub(started),
             chunk_count: 0,
             completed_chunks: Vec::new(),
+            arriving_chunks: Vec::new(),
+            retry: None,
         }
     }
 }

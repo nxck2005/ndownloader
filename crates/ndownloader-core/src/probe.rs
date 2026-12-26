@@ -5,7 +5,8 @@ use crate::filename::{percent_decode, resolve_filename};
 use crate::{CoreError, DownloadTarget, RequestSpec};
 use reqwest::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, HeaderName,
-    HeaderValue, IF_RANGE, LAST_MODIFIED, PROXY_AUTHORIZATION, RANGE, REFERER, USER_AGENT,
+    HeaderValue, IF_RANGE, LAST_MODIFIED, PROXY_AUTHORIZATION, RANGE, REFERER, RETRY_AFTER,
+    USER_AGENT,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use std::time::Duration;
@@ -39,12 +40,7 @@ pub async fn probe(
     }
 
     if !res.status().is_success() {
-        let status = res.status().as_u16();
-        let snippet = read_error_snippet(res, cancel).await;
-        return Err(CoreError::HttpStatus {
-            status,
-            detail: snippet,
-        });
+        return Err(status_error(res, cancel).await);
     }
 
     let resolved_url = strip_url_userinfo(res.url().as_str());
@@ -206,7 +202,20 @@ pub(crate) fn apply_request_headers(
 
 const ERROR_SNIPPET_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(crate) async fn read_error_snippet(mut res: Response, cancel: &CancellationToken) -> String {
+pub(crate) async fn status_error(res: Response, cancel: &CancellationToken) -> CoreError {
+    let retry_after = res
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+        .map(Duration::from_secs);
+    CoreError::HttpStatus {
+        status: res.status().as_u16(),
+        detail: read_error_snippet(res, cancel).await,
+        retry_after,
+    }
+}
+
+async fn read_error_snippet(mut res: Response, cancel: &CancellationToken) -> String {
     let mut buf = Vec::with_capacity(512);
     let read_fut = async {
         while let Ok(Some(chunk)) = res.chunk().await {

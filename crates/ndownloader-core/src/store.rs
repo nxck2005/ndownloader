@@ -44,6 +44,12 @@ pub struct AppSettings {
     pub list_layout: ListLayout,
     #[serde(default)]
     pub theme: ThemeChoice,
+    /// The browser extension has reached the app from Firefox.
+    #[serde(default)]
+    pub firefox_connected: bool,
+    /// The same for Chrome, Brave, Edge, and Chromium.
+    #[serde(default)]
+    pub chromium_connected: bool,
 }
 
 impl Default for AppSettings {
@@ -58,6 +64,8 @@ impl Default for AppSettings {
             clipboard_monitor: false,
             list_layout: ListLayout::default(),
             theme: ThemeChoice::default(),
+            firefox_connected: false,
+            chromium_connected: false,
         }
     }
 }
@@ -741,6 +749,8 @@ mod tests {
             clipboard_monitor: true,
             list_layout: ListLayout::Compact,
             theme: ThemeChoice::Dark,
+            firefox_connected: true,
+            chromium_connected: true,
         };
         reopened.save_settings(&custom).unwrap();
         assert_eq!(reopened.load_settings().unwrap(), custom);

@@ -184,6 +184,17 @@ pub struct DownloadProgress {
     pub chunk_count: u32,
     /// Indices of verified completed chunks (for resume and segment-map display).
     pub completed_chunks: Vec<u32>,
+    /// The chunk each worker is fetching, `None` for workers that have stopped.
+    pub arriving_chunks: Vec<Option<u32>>,
+    /// Set while the download waits to try again after a temporary problem.
+    pub retry: Option<RetryWait>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetryWait {
+    /// The server turned the download away, as opposed to a lost connection.
+    pub server_busy: bool,
+    pub seconds: u64,
 }
 
 /// Consistent-enough snapshot of a queue row for rendering.
@@ -219,7 +230,12 @@ pub enum CoreError {
     #[error("remote content changed (partial file kept; remove and re-add the link to start over)")]
     ContentChanged,
     #[error("HTTP {status}{}{detail}", if detail.is_empty() { "" } else { ": " })]
-    HttpStatus { status: u16, detail: String },
+    HttpStatus {
+        status: u16,
+        detail: String,
+        /// How long the server asked to wait.
+        retry_after: Option<std::time::Duration>,
+    },
     #[error("response header timed out after {0:?}")]
     HeaderTimeout(std::time::Duration),
     #[error("invalid URL {0:?}: {1}")]

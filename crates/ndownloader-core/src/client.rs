@@ -3,7 +3,7 @@
 use crate::CoreError;
 use reqwest::Certificate;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -13,6 +13,14 @@ use url::Url;
 pub const DEFAULT_THREADS: usize = 8;
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_RETRY_WAITS: [Duration; 6] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(10 * 60),
+];
 
 /// Settings for the shared HTTP transport used across all downloads.
 #[derive(Clone, Debug)]
@@ -71,9 +79,15 @@ pub fn build_client(opts: &ClientOptions) -> Result<reqwest::Client, CoreError> 
 /// wait on its per-host cap.
 #[derive(Clone, Debug)]
 pub struct Limiter {
-    global: Option<Arc<Semaphore>>,
+    global: Option<Arc<Slots>>,
     per_host: usize,
-    hosts: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    hosts: Arc<Mutex<HashMap<String, Arc<Slots>>>>,
+}
+
+#[derive(Debug)]
+struct Slots {
+    free: Arc<Semaphore>,
+    waiting: AtomicUsize,
 }
 
 /// RAII permit guard. Field order ensures the global slot is released before
@@ -87,7 +101,7 @@ impl Limiter {
     /// `0` in either dimension means unlimited for that dimension.
     pub fn new(global: usize, per_host: usize) -> Self {
         Self {
-            global: (global > 0).then(|| Arc::new(Semaphore::new(global))),
+            global: (global > 0).then(|| Arc::new(Slots::new(global))),
             per_host,
             hosts: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -98,15 +112,15 @@ impl Limiter {
         host: &str,
         cancel: &CancellationToken,
     ) -> Result<LimiterPermit, CoreError> {
-        let host_permit = match self.host_semaphore(host) {
-            Some(sem) => Some(acquire_sem(sem, cancel).await?),
+        let host_permit = match self.host_slots(host) {
+            Some(slots) => Some(slots.acquire(cancel).await?),
             None => None,
         };
 
         // If cancelled while waiting on the global semaphore, `host_permit`
         // drops immediately on unwind so the per-host slot never leaks.
         let global_permit = match &self.global {
-            Some(sem) => Some(acquire_sem(Arc::clone(sem), cancel).await?),
+            Some(slots) => Some(slots.acquire(cancel).await?),
             None => None,
         };
 
@@ -116,27 +130,54 @@ impl Limiter {
         })
     }
 
-    fn host_semaphore(&self, host: &str) -> Option<Arc<Semaphore>> {
+    /// Requests allowed at once to one host, `0` for no limit.
+    pub fn per_host(&self) -> usize {
+        self.per_host
+    }
+
+    /// Whether a request to `host` holds up another one that waits for a slot.
+    pub fn others_waiting(&self, host: &str) -> bool {
+        [self.global.clone(), self.host_slots(host)]
+            .iter()
+            .flatten()
+            .any(|slots| slots.waiting.load(Ordering::Relaxed) > 0)
+    }
+
+    fn host_slots(&self, host: &str) -> Option<Arc<Slots>> {
         if self.per_host == 0 || host.is_empty() {
             return None;
         }
         let mut map = self.hosts.lock().expect("limiter mutex poisoned");
         Some(
             map.entry(host.to_string())
-                .or_insert_with(|| Arc::new(Semaphore::new(self.per_host)))
+                .or_insert_with(|| Arc::new(Slots::new(self.per_host)))
                 .clone(),
         )
     }
 }
 
-async fn acquire_sem(
-    sem: Arc<Semaphore>,
-    cancel: &CancellationToken,
-) -> Result<OwnedSemaphorePermit, CoreError> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(CoreError::Canceled),
-        permit = sem.acquire_owned() => permit.map_err(|_| CoreError::Canceled),
+impl Slots {
+    fn new(count: usize) -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(count)),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+
+    async fn acquire(&self, cancel: &CancellationToken) -> Result<OwnedSemaphorePermit, CoreError> {
+        if let Ok(permit) = Arc::clone(&self.free).try_acquire_owned() {
+            return Ok(permit);
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CoreError::Canceled),
+            permit = Arc::clone(&self.free).acquire_owned() => {
+                permit.map_err(|_| CoreError::Canceled)
+            }
+        };
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        permit
     }
 }
 

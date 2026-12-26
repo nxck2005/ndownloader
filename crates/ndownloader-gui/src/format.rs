@@ -69,10 +69,11 @@ pub fn human_eta(remaining: u64, bps: f64) -> Option<String> {
         return None;
     }
     let secs = (remaining as f64 / bps).ceil() as u64;
-    Some(human_duration_secs(secs))
+    // A download that has nearly stopped would show an absurd number of hours.
+    (secs < 30 * 24 * 3600).then(|| human_duration_secs(secs))
 }
 
-fn human_duration_secs(total_secs: u64) -> String {
+pub fn human_duration_secs(total_secs: u64) -> String {
     let h = total_secs / 3600;
     let m = (total_secs % 3600) / 60;
     let s = total_secs % 60;
@@ -121,8 +122,23 @@ pub fn is_connecting(row: &DownloadSnapshot) -> bool {
     }
 }
 
+/// Says why a download is waiting and when it tries again by itself.
+pub fn retry_text(row: &DownloadSnapshot) -> Option<String> {
+    let retry = row.progress.retry?;
+    let reason = if retry.server_busy {
+        "Server is busy"
+    } else {
+        "Connection lost"
+    };
+    let wait = human_duration_secs(retry.seconds);
+    Some(format!("{reason}, trying again in {wait}"))
+}
+
 /// One line that says where a download stands.
 pub fn status_text(row: &DownloadSnapshot) -> String {
+    if let Some(text) = retry_text(row) {
+        return text;
+    }
     let host = url_host(&row.request.url);
     if is_connecting(row) {
         return format!("Connecting to {host}");
@@ -210,12 +226,12 @@ impl RateTracker {
         for row in rows {
             live.insert(row.id);
 
-            let speed = self
-                .downloads
-                .entry(row.id)
-                .or_default()
-                .sample(row.progress.done, now);
-            self.speeds.insert(row.id, speed);
+            let rate = self.downloads.entry(row.id).or_default();
+            rate.sample(row.progress.done, now);
+            if row.progress.retry.is_some() {
+                rate.speed = 0.0;
+            }
+            self.speeds.insert(row.id, rate.speed);
 
             let mut ws = Vec::with_capacity(row.progress.worker_bytes.len());
             for (idx, &bytes) in row.progress.worker_bytes.iter().enumerate() {
@@ -259,6 +275,13 @@ mod tests {
         assert_eq!(progress_fraction(500, None), None);
         assert_eq!(progress_fraction(500, Some(0)), None);
         assert_eq!(progress_fraction(150, Some(100)), Some(1.0));
+    }
+
+    #[test]
+    fn time_left_is_hidden_when_a_download_has_nearly_stopped() {
+        assert_eq!(human_eta(7200, 1.0).as_deref(), Some("2 h 0 min"));
+        assert_eq!(human_eta(31_680_889_030, 1e-12), None);
+        assert_eq!(human_eta(31_680_889_030, 100.0), None);
     }
 
     #[test]

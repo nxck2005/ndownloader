@@ -3,8 +3,8 @@
 use crate::app::{AppShell, NavSection, on_click_open, page_title};
 use crate::dialogs::{open_remove_dialog, open_speed_limit_dialog};
 use crate::format::{
-    count_of, display_name, human_bytes, human_eta, human_rate, is_connecting, progress_fraction,
-    status_text,
+    count_of, display_name, human_bytes, human_duration_secs, human_eta, human_rate, is_connecting,
+    progress_fraction, status_text,
 };
 use crate::ui::{
     Palette, category_icon, empty_art, icon, icon_tile, keycap, piece_strip, segment, segments,
@@ -331,6 +331,10 @@ fn compact_row<E: ParentElement + Styled + FluentBuilder>(
         &row.state,
         progress_fraction(row.progress.done, row.progress.total),
     ) {
+        (DownloadState::Running, _) if row.progress.retry.is_some() => {
+            let seconds = row.progress.retry.map_or(0, |r| r.seconds);
+            format!("Retry in {}", human_duration_secs(seconds))
+        }
         (DownloadState::Running, Some(f)) => format!("{:.0}%", (f * 100.).floor()),
         (DownloadState::Running, None) if !is_connecting(row) => human_bytes(row.progress.done),
         (DownloadState::Running, None) => "Connecting".to_string(),

@@ -22,6 +22,7 @@ fn test_config(id: i64, url: String, dir: &std::path::Path) -> DownloadConfig {
     cfg.threads = 8;
     cfg.chunk_size_override = Some(64 * 1024);
     cfg.max_retries = 1;
+    cfg.retry_waits = Vec::new();
     cfg
 }
 
@@ -46,7 +47,79 @@ async fn parallel_ranged_download_is_byte_exact_and_removes_ndpart() {
 
     let st = srv.state.lock().unwrap();
     assert!(st.max_inflight > 1, "workers did not run in parallel");
-    assert!(st.served >= 17);
+    assert!(
+        st.served < 17,
+        "{} requests for 16 chunks, expected one per connection plus a few splits",
+        st.served
+    );
+}
+
+#[tokio::test]
+async fn refused_connections_leave_and_the_rest_finish_the_file() {
+    let data = payload(4 * 1024 * 1024); // 64 chunks
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(5);
+    knob.max_open = 2;
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(1, srv.url("/busy.bin"), dir.path());
+    cfg.retry_waits = vec![Duration::from_millis(50); 3];
+    let d = Download::new(cfg);
+    d.run(CancellationToken::new()).await.unwrap();
+
+    assert_eq!(fs::read(d.info().1.unwrap()).unwrap(), data);
+    let st = srv.state.lock().unwrap();
+    assert!(st.refused >= 6, "the server never got busy");
+    assert!(
+        st.refused <= 10,
+        "asked a busy server {} times too often",
+        st.refused
+    );
+}
+
+#[tokio::test]
+async fn waits_for_a_busy_server_and_tries_again_after_a_stall() {
+    let data = payload(1024 * 1024);
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.busy_requests = 1; // asks to come back in 1 s
+    knob.hang_after = Some(100 * 1024);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(1, srv.url("/flaky.bin"), dir.path());
+    cfg.threads = 1;
+    cfg.stall_timeout = Duration::from_millis(300);
+    cfg.retry_waits = vec![Duration::from_millis(400); 2];
+    let d = Arc::new(Download::new(cfg));
+    let run = tokio::spawn({
+        let d = Arc::clone(&d);
+        async move { d.run(CancellationToken::new()).await }
+    });
+
+    let retry_with = |server_busy| {
+        let d = Arc::clone(&d);
+        async move {
+            let seen = async {
+                while d.progress_snapshot().retry.map(|r| r.server_busy) != Some(server_busy) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), seen)
+                .await
+                .expect("the download did not wait to try again");
+        }
+    };
+    retry_with(true).await;
+    retry_with(false).await;
+    assert_eq!(d.progress_snapshot().completed_chunks, [0]);
+
+    // Pausing works during the wait, and resuming finishes the file.
+    d.pause().unwrap();
+    assert!(matches!(run.await.unwrap(), Err(CoreError::Paused)));
+    srv.state.lock().unwrap().hang_after = None;
+    d.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(fs::read(d.info().1.unwrap()).unwrap(), data);
 }
 
 #[tokio::test]
@@ -357,6 +430,42 @@ async fn limiter_caps_per_host_and_global_across_downloads_and_speed_limiter_pac
         "expected speed pacing, elapsed {:?}",
         start.elapsed()
     );
+}
+
+#[tokio::test]
+async fn long_requests_make_room_for_another_download_from_the_same_host() {
+    let mut knob = ServerKnob::ranged(payload(4 * 1024 * 1024)); // 64 chunks
+    knob.delay = Duration::from_millis(20);
+    let big = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let limiter = Limiter::new(0, 1);
+    let mut cfg = test_config(1, big.url("/big.bin"), dir.path());
+    cfg.limiter = Some(limiter.clone());
+    let first = Arc::new(Download::new(cfg));
+    let first_run = tokio::spawn({
+        let first = Arc::clone(&first);
+        async move { first.run(CancellationToken::new()).await }
+    });
+    while first.progress_snapshot().completed_chunks.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Eight workers on one slot would only take turns, one request per chunk.
+    let working = first.progress_snapshot().arriving_chunks;
+    assert_eq!(working.len(), 1, "{working:?}");
+
+    let host = ndownloader_core::client::host_of(&big.url("/"));
+    let slot = tokio::time::timeout(
+        Duration::from_millis(500),
+        limiter.acquire(&host, &CancellationToken::new()),
+    )
+    .await
+    .expect("the running download kept the only slot")
+    .unwrap();
+    assert!(!first_run.is_finished());
+    drop(slot);
+    first_run.await.unwrap().unwrap();
 }
 
 #[tokio::test]

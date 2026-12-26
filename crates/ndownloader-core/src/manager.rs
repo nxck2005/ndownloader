@@ -2,8 +2,8 @@
 //! limiter, global speed cap, and SQLite database across all downloads.
 
 use crate::client::{
-    ClientOptions, DEFAULT_HEADER_TIMEOUT, DEFAULT_STALL_TIMEOUT, DEFAULT_THREADS, Limiter,
-    SpeedLimiter, build_client,
+    ClientOptions, DEFAULT_HEADER_TIMEOUT, DEFAULT_RETRY_WAITS, DEFAULT_STALL_TIMEOUT,
+    DEFAULT_THREADS, Limiter, SpeedLimiter, build_client,
 };
 use crate::store::{NewDownloadRecord, Store};
 use crate::transfer::{Download, DownloadConfig, RestoredState};
@@ -32,6 +32,7 @@ pub struct ManagerOptions {
     pub max_retries: usize,
     pub header_timeout: Duration,
     pub stall_timeout: Duration,
+    pub retry_waits: Vec<Duration>,
     pub client: Option<Client>,
     pub store: Store,
 }
@@ -47,6 +48,7 @@ impl ManagerOptions {
             max_retries: 3,
             header_timeout: DEFAULT_HEADER_TIMEOUT,
             stall_timeout: DEFAULT_STALL_TIMEOUT,
+            retry_waits: DEFAULT_RETRY_WAITS.to_vec(),
             client: None,
             store,
         }
@@ -111,6 +113,7 @@ struct ManagerInner {
     max_retries: usize,
     header_timeout: Duration,
     stall_timeout: Duration,
+    retry_waits: Vec<Duration>,
     state: Mutex<QueueState>,
     wakeup: Notify,
 }
@@ -143,6 +146,7 @@ impl Manager {
             max_retries: opts.max_retries,
             header_timeout: opts.header_timeout,
             stall_timeout: opts.stall_timeout,
+            retry_waits: opts.retry_waits,
             state: Mutex::new(QueueState::default()),
             wakeup: Notify::new(),
         });
@@ -508,6 +512,7 @@ impl ManagerInner {
             max_retries: self.max_retries,
             header_timeout: self.header_timeout,
             stall_timeout: self.stall_timeout,
+            retry_waits: self.retry_waits.clone(),
             client: self.client.clone(),
             limiter: Some(self.limiter.clone()),
             global_speed: Some(self.global_speed.clone()),

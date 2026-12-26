@@ -7,7 +7,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_ENCODING,
-    CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE,
+    CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE, RETRY_AFTER,
 };
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Version};
@@ -16,6 +16,7 @@ use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use std::convert::Infallible;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -65,6 +66,7 @@ pub struct ServerKnob {
     pub last_modified: Option<String>,
     pub accept_ranges: bool,
     pub gzip_if_offered: bool,
+    /// Wait before every 64 KiB of a response.
     pub delay: Duration,
     pub probe_delay: Duration,
     pub fail_from: usize,
@@ -81,7 +83,13 @@ pub struct ServerKnob {
     pub redirect_seq: usize,
     pub required_auth: Option<String>,
     pub shared_inflight: Option<Arc<InflightCounter>>,
+    /// Answers 429 while this many range responses are open (`0` for no limit).
+    pub max_open: usize,
+    /// Answers 429 to this many requests first.
+    pub busy_requests: usize,
 
+    pub open: Arc<AtomicUsize>,
+    pub refused: usize,
     pub served: usize,
     pub inflight: usize,
     pub max_inflight: usize,
@@ -115,6 +123,10 @@ impl ServerKnob {
             redirect_seq: 0,
             required_auth: None,
             shared_inflight: None,
+            max_open: 0,
+            busy_requests: 0,
+            open: Arc::default(),
+            refused: 0,
             served: 0,
             inflight: 0,
             max_inflight: 0,
@@ -318,6 +330,8 @@ async fn handle(
         redirect,
         required_auth,
         shared,
+        open,
+        busy,
     ) = {
         let mut st = state.lock().unwrap();
         st.served += 1;
@@ -330,6 +344,15 @@ async fn handle(
         st.http_versions.push(version);
         st.last_headers = headers_vec.clone();
         st.all_headers.push(headers_vec);
+
+        let busy = n <= st.busy_requests
+            || (st.max_open > 0 && st.open.load(Ordering::SeqCst) >= st.max_open);
+        if busy {
+            st.refused += 1;
+            st.inflight -= 1;
+        } else {
+            st.open.fetch_add(1, Ordering::SeqCst);
+        }
 
         let mut etag = st.etag.clone();
         if st.change_etag_after > 0 && n > st.change_etag_after {
@@ -366,13 +389,23 @@ async fn handle(
             redirect,
             st.required_auth.clone(),
             st.shared_inflight.clone(),
+            Arc::clone(&st.open),
+            busy,
         )
     };
+    if busy {
+        return Ok(Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(RETRY_AFTER, "1")
+            .body(full_body(Bytes::from_static(b"concurrency limit reached")))
+            .unwrap());
+    }
 
     if let Some(shared_ref) = &shared {
         shared_ref.enter();
     }
     let _guard = InflightGuard { state, shared };
+    let open_guard = OpenGuard(open);
 
     if let Some(expected_auth) = required_auth
         && auth_hdr.as_deref() != Some(expected_auth.as_str())
@@ -498,7 +531,13 @@ async fn handle(
 
     let body = match hang_after {
         Some(prefix) => hanging_body(slice, prefix),
-        None => full_body(Bytes::from(slice)),
+        None => PacedBody {
+            left: Bytes::from(slice),
+            delay,
+            sleep: None,
+            open: Some(open_guard),
+        }
+        .boxed(),
     };
     Ok(builder.body(body).unwrap())
 }
@@ -540,6 +579,50 @@ fn full_body(bytes: Bytes) -> BoxBody {
 fn hanging_body(data: Vec<u8>, prefix: usize) -> BoxBody {
     let send = Bytes::from(data[..prefix.min(data.len())].to_vec());
     PendingAfter { first: Some(send) }.boxed()
+}
+
+struct OpenGuard(Arc<AtomicUsize>);
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Sends 64 KiB at a time with a delay in between, like a slow connection.
+struct PacedBody {
+    left: Bytes,
+    delay: Duration,
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    open: Option<OpenGuard>,
+}
+
+impl hyper::body::Body for PacedBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        use std::future::Future;
+        if let Some(sleep) = &mut self.sleep {
+            std::task::ready!(sleep.as_mut().poll(cx));
+            self.sleep = None;
+        }
+        if self.left.is_empty() {
+            return std::task::Poll::Ready(None);
+        }
+        let len = self.left.len().min(64 * 1024);
+        let part = self.left.split_to(len);
+        if self.left.is_empty() {
+            // Counted as closed before the client can see the last byte.
+            self.open = None;
+        } else if !self.delay.is_zero() {
+            self.sleep = Some(Box::pin(tokio::time::sleep(self.delay)));
+        }
+        std::task::Poll::Ready(Some(Ok(Frame::data(part))))
+    }
 }
 
 struct PendingAfter {

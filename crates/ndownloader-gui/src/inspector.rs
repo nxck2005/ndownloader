@@ -3,7 +3,7 @@
 use crate::app::{AppShell, on_click_open};
 use crate::dialogs::{open_remove_dialog, open_speed_limit_dialog};
 use crate::format::{
-    display_name, human_bytes, human_eta, human_rate, is_connecting, progress_fraction,
+    display_name, human_bytes, human_eta, human_rate, is_connecting, progress_fraction, retry_text,
     share_fraction, short_dir, status_text, url_host,
 };
 use crate::ui::{Palette, icon, piece_grid};
@@ -33,10 +33,7 @@ enum Piece {
 }
 
 /// Maps the chunks of a download onto at most `MAX_CELLS` squares.
-///
-/// The engine hands out chunks in order, so with `active` connections the
-/// first `active` unfinished chunks are the ones arriving now.
-fn piece_map(chunk_count: u32, completed: &[u32], active: usize, is_done: bool) -> Vec<Piece> {
+fn piece_map(chunk_count: u32, completed: &[u32], arriving: &[u32], is_done: bool) -> Vec<Piece> {
     let total = chunk_count as usize;
     let cells = total.min(MAX_CELLS);
     if is_done {
@@ -44,16 +41,12 @@ fn piece_map(chunk_count: u32, completed: &[u32], active: usize, is_done: bool) 
     }
 
     let saved: HashSet<u32> = completed.iter().copied().collect();
-    let arriving: HashSet<u32> = (0..chunk_count)
-        .filter(|idx| !saved.contains(idx))
-        .take(active)
-        .collect();
     (0..cells)
         .map(|cell| {
             let chunks = (cell * total / cells) as u32..((cell + 1) * total / cells) as u32;
             if chunks.clone().all(|idx| saved.contains(&idx)) {
                 Piece::Saved
-            } else if chunks.clone().any(|idx| arriving.contains(&idx)) {
+            } else if arriving.iter().any(|idx| chunks.contains(idx)) {
                 Piece::Arriving
             } else {
                 Piece::Waiting
@@ -112,7 +105,12 @@ pub fn render_details(
                 .child(headline(shell, row, live, p))
                 .children(render_map(row, live, p))
                 .when(live, |s| {
-                    s.children(connections(shell.worker_speeds_of(row.id), p))
+                    let arriving = &row.progress.arriving_chunks;
+                    let speeds: Vec<f64> = std::iter::zip(shell.worker_speeds_of(row.id), arriving)
+                        .filter(|(_, chunk)| chunk.is_some())
+                        .map(|(&speed, _)| speed)
+                        .collect();
+                    s.children(connections(&speeds, p))
                 })
                 .child(facts(row, p, cx)),
         )
@@ -132,6 +130,8 @@ fn headline(shell: &AppShell, row: &DownloadSnapshot, live: bool, p: &Palette) -
         .total
         .and_then(|total| human_eta(total.checked_sub(row.progress.done)?, speed));
     let failed = matches!(row.state, DownloadState::Failed { .. });
+    let retry = retry_text(row);
+    let live = live && retry.is_none();
 
     v_flex()
         .pt(px(12.))
@@ -161,13 +161,15 @@ fn headline(shell: &AppShell, row: &DownloadSnapshot, live: bool, p: &Palette) -
                         .pb(px(4.))
                         .when(live, |s| s.child(human_rate(speed)))
                         .when(!live && !failed, |s| {
-                            s.child(if is_connecting(row) {
+                            s.child(if retry.is_some() {
+                                "Waiting"
+                            } else if is_connecting(row) {
                                 "Connecting"
                             } else {
                                 row.state.label()
                             })
                         })
-                        .children(left.map(|left| {
+                        .children(left.filter(|_| live).map(|left| {
                             div()
                                 .text_size(px(13.))
                                 .text_color(p.fg2)
@@ -175,6 +177,7 @@ fn headline(shell: &AppShell, row: &DownloadSnapshot, live: bool, p: &Palette) -
                         })),
                 ),
         )
+        .children(retry.map(|text| div().text_size(px(13.)).text_color(p.fg2).child(text)))
         .when(failed, |s| {
             s.child(
                 div()
@@ -202,14 +205,14 @@ fn render_map(row: &DownloadSnapshot, live: bool, p: &Palette) -> Option<Div> {
         Some(_) => {}
     }
 
-    let active = if live { progress.worker_bytes.len() } else { 0 };
+    let arriving: Vec<u32> = progress.arriving_chunks.iter().flatten().copied().collect();
     let is_done = row.state == DownloadState::Done;
     let saved = if live { p.accent } else { p.fg3 };
     let saved = if is_done { p.accent } else { saved };
     let colors = piece_map(
         progress.chunk_count,
         &progress.completed_chunks,
-        active,
+        &arriving,
         is_done,
     )
     .into_iter()
@@ -293,7 +296,10 @@ fn connections(speeds: &[f64], p: &Palette) -> Option<Div> {
                     .pb(px(4.))
                     .text_size(px(13.))
                     .text_color(p.fg3)
-                    .child(format!("{} connections", speeds.len()))
+                    .child(match speeds.len() {
+                        1 => "1 connection".to_string(),
+                        n => format!("{n} connections"),
+                    })
                     .child(unit_name),
             )
             .children(speeds.chunks(2).enumerate().map(|(pair, speeds)| {
@@ -401,28 +407,24 @@ mod tests {
     #[test]
     fn piece_map_marks_saved_arriving_and_waiting_chunks() {
         use Piece::{Arriving, Saved, Waiting};
-        assert!(piece_map(0, &[], 8, false).is_empty());
-
-        // Chunk 0 and 2 are saved, so two connections work on 1 and 3.
+        assert!(piece_map(0, &[], &[], false).is_empty());
         assert_eq!(
-            piece_map(6, &[0, 2], 2, false),
-            [Saved, Arriving, Saved, Arriving, Waiting, Waiting]
+            piece_map(6, &[0, 3], &[1, 4], false),
+            [Saved, Arriving, Waiting, Saved, Arriving, Waiting]
         );
-        // Paused: nothing is arriving.
-        assert_eq!(piece_map(3, &[0], 0, false), [Saved, Waiting, Waiting]);
     }
 
     #[test]
     fn piece_map_folds_big_files_into_a_fixed_number_of_squares() {
         let chunks = MAX_CELLS as u32 * 2;
         // Two chunks per square: the first is complete, the second only half.
-        let map = piece_map(chunks, &[0, 1, 2], 1, false);
+        let map = piece_map(chunks, &[0, 1, 2], &[3], false);
         assert_eq!(map.len(), MAX_CELLS);
         assert_eq!(map[..3], [Piece::Saved, Piece::Arriving, Piece::Waiting]);
 
         // A finished download is all saved, even after its chunk list is cleared.
         assert!(
-            piece_map(chunks, &[], 0, true)
+            piece_map(chunks, &[], &[], true)
                 .iter()
                 .all(|&piece| piece == Piece::Saved)
         );

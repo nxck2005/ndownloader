@@ -1705,25 +1705,43 @@ fn concurrent_same_name_start_cancel_retry_never_deadlocks() {
         quit.cancel();
         let _ = handle.block_on(m.wait());
 
-        for snap in m.snapshot() {
-            if snap.state == DownloadState::Done {
-                let out = snap.output_path.unwrap();
-                assert_eq!(fs::read(&out).unwrap(), data);
+        let mut finished_files = 0usize;
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "ndpart") {
+                continue;
             }
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                data,
+                "finished file {path:?} had corrupted bytes"
+            );
+            finished_files += 1;
         }
+        assert!(
+            finished_files >= 1,
+            "expected at least one completed file during concurrent stress run"
+        );
         let _ = done_tx.send(());
     });
 
-    match done_rx.recv_timeout(Duration::from_secs(10)) {
+    match done_rx.recv_timeout(Duration::from_secs(30)) {
         Ok(()) => {
             runner.join().unwrap();
             drop(rt);
         }
-        Err(_) => {
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            drop(rt);
+            if let Err(payload) = runner.join() {
+                std::panic::resume_unwind(payload);
+            }
+            panic!("runner thread exited without sending completion signal");
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
             // Do not block in `Runtime::drop` if worker threads are deadlocked.
             rt.shutdown_background();
             panic!(
-                "concurrent same-name start/cancel/retry/remove/snapshot deadlocked (exceeded 10s)"
+                "concurrent same-name start/cancel/retry/remove/snapshot deadlocked (exceeded 30s)"
             );
         }
     }

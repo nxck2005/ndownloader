@@ -15,6 +15,7 @@ mod ipc_server;
 mod settings_view;
 mod tray;
 mod ui;
+mod updater;
 
 use app::AppShell;
 use gpui_kit::component::TitleBar;
@@ -33,6 +34,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tray::{SingleInstanceLock, TrayHandle};
+use updater::Updater;
 
 fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
     Bounds::centered(None, size(px(1280.), px(800.)), cx)
@@ -115,6 +117,8 @@ fn main() {
         }
     };
 
+    let updater = Updater::for_installed_app(&data_dir);
+    let updater_gui = updater.clone();
     let manager_gui = manager.clone();
     let grabber_gui = grabber.clone();
     let rt_handle_gui = runtime.handle().clone();
@@ -139,6 +143,7 @@ fn main() {
             let store_win = store_gui.clone();
             let settings_win = settings_gui.clone();
             let ipc_win = ipc_inbox_slot.take();
+            let updater_win = updater_gui.clone();
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -154,7 +159,7 @@ fn main() {
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
-                        AppShell::new(
+                        let mut shell = AppShell::new(
                             manager_win,
                             grabber_win,
                             Some(rt_win),
@@ -164,7 +169,9 @@ fn main() {
                             ipc_win,
                             window,
                             cx,
-                        )
+                        );
+                        shell.updater = updater_win;
+                        shell
                     })
                 },
             )
@@ -176,4 +183,9 @@ fn main() {
     grabber.cancel_probes();
     queue_cancel.cancel();
     let _ = runtime.block_on(manager.wait());
+    if let Some(updater) = updater
+        && store.load_settings().is_ok_and(|s| s.auto_update)
+    {
+        updater.install();
+    }
 }

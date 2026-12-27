@@ -85,6 +85,10 @@ jobs:
         shell: pwsh
         run: |
           $version = (target/release/ndownloader-host.exe --version).Split(" ")[1]
+          # A tag that doesn't match would make the app update itself again and again.
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match version $version"
+          }
           & "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe" "/DAppVersion=$version" packaging/windows/ndownloader.iss
 
       - uses: actions/upload-artifact@v4

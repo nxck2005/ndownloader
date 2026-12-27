@@ -1,6 +1,7 @@
 //! Cross-platform System Tray integration and single-instance advisory lock.
 
 use crate::ui::ARROW;
+use gpui_kit::Window;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
@@ -67,6 +68,34 @@ impl TrayHandle {
             out.push(action);
         }
         out
+    }
+}
+
+/// Leaves only the tray icon. GPUI can't hide a window, so other systems minimize it.
+pub fn hide_to_tray(window: &Window) {
+    #[cfg(windows)]
+    set_window_shown(window, false);
+    #[cfg(not(windows))]
+    window.minimize_window();
+}
+
+pub fn show_from_tray(window: &Window) {
+    #[cfg(windows)]
+    set_window_shown(window, true);
+    window.activate_window();
+}
+
+#[cfg(windows)]
+fn set_window_shown(window: &Window, shown: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
+
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        let command = if shown { SW_SHOW } else { SW_HIDE };
+        // Async, since GPUI may be in the middle of a message for this window.
+        unsafe { ShowWindowAsync(handle.hwnd.get() as _, command) };
     }
 }
 

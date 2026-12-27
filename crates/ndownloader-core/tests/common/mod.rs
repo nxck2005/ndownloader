@@ -13,6 +13,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -62,6 +63,8 @@ impl InflightCounter {
 
 pub struct ServerKnob {
     pub data: Vec<u8>,
+    /// Paths that answer with something other than `data`.
+    pub files: HashMap<String, Vec<u8>>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub accept_ranges: bool,
@@ -103,6 +106,7 @@ impl ServerKnob {
     pub fn ranged(data: Vec<u8>) -> Self {
         Self {
             data,
+            files: HashMap::new(),
             etag: Some("\"v1\"".to_string()),
             last_modified: None,
             accept_ranges: true,
@@ -372,7 +376,7 @@ async fn handle(
         });
         (
             n,
-            st.data.clone(),
+            st.files.get(&path).unwrap_or(&st.data).clone(),
             etag,
             st.last_modified.clone(),
             st.accept_ranges,

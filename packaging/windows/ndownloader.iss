@@ -35,12 +35,13 @@ Source: "ndownloader.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\ndownloader"; Filename: "{app}\ndownloader-gui.exe"; IconFilename: "{app}\ndownloader.ico"
-Name: "{autodesktop}\ndownloader"; Filename: "{app}\ndownloader-gui.exe"; IconFilename: "{app}\ndownloader.ico"; Tasks: desktopicon
+Name: "{autodesktop}\ndownloader"; Filename: "{app}\ndownloader-gui.exe"; IconFilename: "{app}\ndownloader.ico"; Tasks: desktopicon; Check: not IsUpdate
 
 [Run]
 ; Points the browsers at the installed copy, also when it replaces an unpacked one.
 Filename: "{app}\ndownloader-host.exe"; Parameters: "--install-manifests"; Flags: runhidden
 Filename: "{app}\ndownloader-gui.exe"; Description: "Open ndownloader"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\ndownloader-gui.exe"; Flags: nowait; Check: ReopensApp
 
 [Registry]
 ; Written by ndownloader-host above. Listed so that uninstalling removes them.
@@ -52,3 +53,17 @@ Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.ndownloade
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\ndownloader\manifests"
+Type: filesandordirs; Name: "{userappdata}\ndownloader\updates"
+
+[Code]
+{ The app updates itself with /update=quit or /update=restart. }
+function IsUpdate: Boolean;
+begin
+  { Keeps a desktop shortcut deleted if the user deleted it. }
+  Result := ExpandConstant('{param:update}') <> '';
+end;
+
+function ReopensApp: Boolean;
+begin
+  Result := ExpandConstant('{param:update}') = 'restart';
+end;

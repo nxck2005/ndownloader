@@ -11,8 +11,9 @@ use crate::grabber_view::{matches_grab_filter, render_grabber};
 use crate::inspector::render_details;
 use crate::ipc_server::IpcInbox;
 use crate::settings_view::render_settings;
-use crate::tray::{TrayAction, TrayHandle};
+use crate::tray::{TrayAction, TrayHandle, hide_to_tray, show_from_tray};
 use crate::ui::{Palette, apply_theme, arrow_mark, category_icon, icon, keycap};
+use crate::updater::Updater;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     TitleBar, WindowExt as _,
@@ -118,6 +119,7 @@ pub struct AppShell {
     started_with: AppSettings,
     tray: Option<Arc<TrayHandle>>,
     ipc_inbox: Option<IpcInbox>,
+    pub updater: Option<Updater>,
     minimize_to_tray: Arc<AtomicBool>,
     force_quit: Arc<AtomicBool>,
     window_handle: AnyWindowHandle,
@@ -161,7 +163,7 @@ impl AppShell {
         window.on_window_should_close(cx, move |window, _cx| {
             if tray_active && min_flag.load(Ordering::Relaxed) && !quit_flag.load(Ordering::Relaxed)
             {
-                window.minimize_window();
+                hide_to_tray(window);
                 return false;
             }
             true
@@ -188,6 +190,7 @@ impl AppShell {
             settings,
             tray,
             ipc_inbox,
+            updater: None,
             minimize_to_tray,
             force_quit,
             window_handle: window.window_handle(),
@@ -286,6 +289,7 @@ impl AppShell {
                     let now = Instant::now();
                     shell.poll_tray_actions(cx);
                     shell.poll_clipboard(now, cx);
+                    shell.poll_updates(now);
                     shell.refresh_snapshot(now);
                     cx.notify();
                     shell.drain_ipc_requests()
@@ -335,11 +339,11 @@ impl AppShell {
             IpcRequest::Ping { .. } => {}
             IpcRequest::ShowWindow => {
                 cx.activate(true);
-                window.activate_window();
+                show_from_tray(window);
             }
             IpcRequest::CaptureDownload(capture) => {
                 cx.activate(true);
-                window.activate_window();
+                show_from_tray(window);
                 open_capture_dialog(shell.clone(), capture, window, cx);
             }
             IpcRequest::GrabLinks { urls } => {
@@ -382,7 +386,7 @@ impl AppShell {
                     cx.activate(true);
                     let handle = self.window_handle;
                     let _ = cx.update_window(handle, |_, window, _| {
-                        window.activate_window();
+                        show_from_tray(window);
                     });
                 }
                 TrayAction::PauseAll => self.pause_all(cx),
@@ -390,6 +394,27 @@ impl AppShell {
                 TrayAction::Quit => self.quit_app(cx),
             }
         }
+    }
+
+    fn poll_updates(&mut self, now: Instant) {
+        if self.settings.auto_update
+            && let (Some(updater), Some(runtime)) = (&mut self.updater, &self.rt_handle)
+        {
+            updater.poll(now, &self.manager, runtime);
+        }
+    }
+
+    /// The version that is downloaded and waiting to be installed.
+    fn update_ready(&self) -> Option<String> {
+        let updater = self.updater.as_ref().filter(|_| self.settings.auto_update);
+        updater.and_then(Updater::ready_version)
+    }
+
+    fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(updater) = &self.updater {
+            updater.reopen_after_install();
+        }
+        self.quit_app(cx);
     }
 
     pub fn quit_app(&mut self, cx: &mut Context<Self>) {
@@ -1049,6 +1074,19 @@ impl AppShell {
                     .flex_shrink_0()
                     .p(px(12.))
                     .gap(px(2.))
+                    .children(self.update_ready().map(|version| {
+                        Button::new("update-btn")
+                            .outline()
+                            .w_full()
+                            .h(px(36.))
+                            .mb(px(14.))
+                            .icon(icon(IconName::RotateCw, p.accent))
+                            .label("Restart to update")
+                            .tooltip(format!(
+                                "Version {version} is ready. Running downloads are paused"
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx)))
+                    }))
                     .child(
                         v_flex()
                             .px(px(10.))
@@ -1105,7 +1143,7 @@ impl AppShell {
                                 p,
                                 cx,
                             )))
-                            // Closing may only minimize, and some Linux desktops
+                            // Closing may only hide the window, and some Linux desktops
                             // show no tray icon to quit from.
                             .child(
                                 Button::new("quit-btn")
@@ -1159,7 +1197,7 @@ impl AppShell {
             .on_close_window(cx.listener(|this, _, window, _| {
                 // The Linux button skips `on_window_should_close`.
                 if this.keeps_running_when_closed() {
-                    window.minimize_window();
+                    hide_to_tray(window);
                 } else {
                     window.remove_window();
                 }
@@ -1512,6 +1550,7 @@ mod tests {
 
             // Cancel it -> state becomes Canceled; then remove it.
             window.click("action-cancel", cx);
+            window.click("cancel-confirm", cx);
             let snap = mgr_check
                 .snapshot()
                 .into_iter()

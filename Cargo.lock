@@ -4691,7 +4691,7 @@ dependencies = [
 
 [[package]]
 name = "ndownloader-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "dirs 6.0.0",
@@ -4705,6 +4705,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
@@ -4715,28 +4716,30 @@ dependencies = [
 
 [[package]]
 name = "ndownloader-gui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "gpui-kit",
  "ndownloader-core",
  "ndownloader-ipc",
+ "raw-window-handle",
  "rusqlite",
  "tempfile",
  "tokio",
  "tokio-util",
  "tray-icon",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ndownloader-host"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ndownloader-ipc",
 ]
 
 [[package]]
 name = "ndownloader-ipc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",

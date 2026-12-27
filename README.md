@@ -65,6 +65,10 @@ Binaries are on the [releases page](https://github.com/nxck2005/ndownloader/rele
 On Windows, run the installer. It doesn't need an administrator. There is also a `.zip` if
 you don't want to install it.
 
+The installed Windows app updates itself. It looks for a new version on GitHub every six
+hours, downloads it, and installs it when you quit or click **Restart to update**. You can
+turn this off in **Settings**.
+
 On Linux and macOS, unpack the archive and run `ndownloader-gui`. Keep `ndownloader-host`
 in the same folder, since the browser extension uses it.
 

@@ -68,7 +68,8 @@ pub fn render_settings(
                 .child(
                     column()
                         .child(window_card(shell, p, cx))
-                        .child(browsers(shell, p, cx)),
+                        .child(browsers(shell, p, cx))
+                        .children(shell.updater.is_some().then(|| updates(shell, p, cx))),
                 ),
         )
 }
@@ -326,8 +327,8 @@ fn window_card(shell: &AppShell, p: &Palette, cx: &mut Context<AppShell>) -> Div
             p,
         ),
         row(
-            "Close button minimizes",
-            "Downloads carry on until you quit",
+            "Keep running when closed",
+            "Downloads carry on in the tray until you quit",
             toggle(
                 "settings-minimize-tray",
                 settings.minimize_to_tray,
@@ -339,6 +340,26 @@ fn window_card(shell: &AppShell, p: &Palette, cx: &mut Context<AppShell>) -> Div
         ),
     ];
     card("Window", rows, p)
+}
+
+fn updates(shell: &AppShell, p: &Palette, cx: &mut Context<AppShell>) -> Div {
+    let rows = vec![row(
+        "Update automatically",
+        concat!(
+            "You have ",
+            env!("CARGO_PKG_VERSION"),
+            ". New versions install when you quit"
+        ),
+        toggle(
+            "settings-auto-update",
+            shell.settings().auto_update,
+            p,
+            cx,
+            |s, on| s.auto_update = on,
+        ),
+        p,
+    )];
+    card("Updates", rows, p)
 }
 
 fn browsers(shell: &AppShell, p: &Palette, cx: &mut Context<AppShell>) -> Div {

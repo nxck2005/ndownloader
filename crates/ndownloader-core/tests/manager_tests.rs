@@ -1844,7 +1844,7 @@ async fn startup_deduplicates_legacy_shared_part_path_for_cancel_and_resume() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_then_retry_and_cancel_remove_readd_finish_without_cleanup_race() {
     let data = payload(1024 * 1024); // 16 chunks of 64 KiB so it never finishes before cancel
     let mut knob = ServerKnob::ranged(data.clone());
@@ -1856,9 +1856,9 @@ async fn cancel_then_retry_and_cancel_remove_readd_finish_without_cleanup_race()
     let quit = CancellationToken::new();
     m.start(quit.clone());
 
-    // 1. Cancel then immediate Retry: `.ndpart` must already be deleted the instant
-    // state reaches `Canceled`, so Retry never races with the previous cancel cleanup.
-    for round in 0..6 {
+    // 1. Cancel then immediate Retry: watch `m.snapshot()` tightly on a multi-threaded
+    // runtime so `.ndpart` must already be deleted the instant state becomes `Canceled`.
+    for round in 0..20 {
         srv.state.lock().unwrap().delay = Duration::from_millis(20);
         let name = format!("/retry-race-{round}.bin");
         let part = dir.path().join(format!("retry-race-{round}.bin.ndpart"));
@@ -1867,7 +1867,20 @@ async fn cancel_then_retry_and_cancel_remove_readd_finish_without_cleanup_race()
         assert!(part.exists());
 
         m.cancel(id).unwrap();
-        wait_for_state(&m, id, |s| *s == DownloadState::Canceled).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if m.snapshot()
+                .into_iter()
+                .any(|r| r.id == id && r.state == DownloadState::Canceled)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "download {id:?} did not reach Canceled"
+            );
+            std::thread::yield_now();
+        }
         assert!(
             !part.exists(),
             ".ndpart must already be deleted before state becomes Canceled"
@@ -1888,7 +1901,7 @@ async fn cancel_then_retry_and_cancel_remove_readd_finish_without_cleanup_race()
 
     // 2. Cancel, immediate Remove (while still Running/cleaning up), then Add again:
     // only one cleanup deletes the old `.ndpart`, and the new download finishes byte-exact.
-    for round in 0..6 {
+    for round in 0..10 {
         srv.state.lock().unwrap().delay = Duration::from_millis(20);
         let name = format!("/readd-race-{round}.bin");
         let id1 = m.add(add_opts(srv.url(&name), dir.path())).unwrap();

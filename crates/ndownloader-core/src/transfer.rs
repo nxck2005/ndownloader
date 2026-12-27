@@ -113,6 +113,16 @@ pub struct Download {
     work: Arc<Mutex<WorkPlan>>,
 }
 
+struct PreparedPart {
+    final_path: PathBuf,
+    part: PathBuf,
+    chunk_size: Option<u64>,
+    file: File,
+    newly_reserved: bool,
+    sparse: bool,
+    _space_guard: Option<SpaceGuard>,
+}
+
 struct AttemptGuard {
     prog: Arc<Progress>,
     meta: Arc<Mutex<TransferMeta>>,
@@ -388,8 +398,7 @@ impl Download {
 
         self.meta.lock().expect("meta mutex poisoned").probing = false;
 
-        let (final_path, part, chunk_size, mut file, newly_reserved, _space_guard) =
-            self.prepare_paths(&target)?;
+        let mut prepared = self.prepare_paths(&target)?;
 
         // Persist target metadata to SQLite *before* writing bytes into `.ndpart`,
         // so an early crash is always recoverable.
@@ -398,14 +407,14 @@ impl Download {
             if let Err(err) = store.save_resolved_target(
                 self.cfg.id,
                 &target,
-                &final_path,
-                &part,
-                chunk_size,
+                &prepared.final_path,
+                &prepared.part,
+                prepared.chunk_size,
                 category,
             ) {
-                drop(file);
-                if newly_reserved {
-                    let _ = std::fs::remove_file(&part);
+                drop(prepared.file);
+                if prepared.newly_reserved {
+                    let _ = std::fs::remove_file(&prepared.part);
                 }
                 return Err(err);
             }
@@ -415,7 +424,15 @@ impl Download {
         loop {
             let saved = self.saved_chunks().len();
             let result = self
-                .transfer(file, &target, chunk_size, &part, &final_path, &inner_cancel)
+                .transfer(
+                    prepared.file,
+                    &target,
+                    prepared.chunk_size,
+                    prepared.sparse,
+                    &prepared.part,
+                    &prepared.final_path,
+                    &inner_cancel,
+                )
                 .await;
             let Err(err) = self.classify(result, &inner_cancel) else {
                 return Ok(());
@@ -427,13 +444,13 @@ impl Download {
                 waits = self.cfg.retry_waits.iter();
             }
             // Without ranges a new try would throw away everything received so far.
-            if chunk_size.is_none()
+            if prepared.chunk_size.is_none()
                 || !is_temporary(&err)
                 || !self.wait_to_retry(&err, waits.next(), &inner_cancel).await
             {
                 return self.classify(Err(err), &inner_cancel);
             }
-            file = open_part_file(&part)?;
+            prepared.file = open_part_file(&prepared.part)?;
         }
     }
 
@@ -472,11 +489,13 @@ impl Download {
     }
 
     /// Fetches what is still missing and finishes the file.
+    #[allow(clippy::too_many_arguments)]
     async fn transfer(
         &self,
         file: File,
         target: &DownloadTarget,
         chunk_size: Option<u64>,
+        sparse: bool,
         part: &Path,
         final_path: &Path,
         cancel: &CancellationToken,
@@ -509,6 +528,7 @@ impl Download {
                     target,
                     size,
                     cs,
+                    sparse,
                     part,
                     final_path,
                     &active_io,
@@ -547,21 +567,7 @@ impl Download {
         Ok(Some(guard))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn prepare_paths(
-        &self,
-        target: &DownloadTarget,
-    ) -> Result<
-        (
-            PathBuf,
-            PathBuf,
-            Option<u64>,
-            File,
-            bool,
-            Option<SpaceGuard>,
-        ),
-        CoreError,
-    > {
+    fn prepare_paths(&self, target: &DownloadTarget) -> Result<PreparedPart, CoreError> {
         let mut m = self.meta.lock().expect("meta mutex poisoned");
 
         let same_entity = m.target.as_ref().is_some_and(|prev| {
@@ -592,10 +598,18 @@ impl Download {
                 None => m.completed_chunks.clone(),
             };
             let file = open_part_file(&part)?;
-            let _ = set_sparse(&file, true);
+            let sparse = set_sparse(&file, true);
             m.completed_chunks = completed;
             m.target = Some(target.clone());
-            return Ok((final_path, part, cs, file, false, space_guard));
+            return Ok(PreparedPart {
+                final_path,
+                part,
+                chunk_size: cs,
+                file,
+                newly_reserved: false,
+                sparse,
+                _space_guard: space_guard,
+            });
         }
 
         // Protect an existing resumable partial with saved progress: if the server
@@ -646,7 +660,7 @@ impl Download {
                 return Err(err);
             }
         };
-        let _ = set_sparse(&file, true);
+        let sparse = set_sparse(&file, true);
         let cs = if target.resumable {
             target.size.map(|size| {
                 self.cfg
@@ -666,7 +680,15 @@ impl Download {
         m.part_path = Some(part.clone());
         m.chunk_size = cs;
 
-        Ok((final_path, part, cs, file, true, space_guard))
+        Ok(PreparedPart {
+            final_path,
+            part,
+            chunk_size: cs,
+            file,
+            newly_reserved: true,
+            sparse,
+            _space_guard: space_guard,
+        })
     }
 
     fn finish_file(&self, part: &Path, desired_final: &Path) -> Result<(), CoreError> {
@@ -736,7 +758,7 @@ impl Download {
         }
 
         let mut offset = 0u64;
-        while let Some(bytes) = next_chunk_cancellable(&mut res, cancel).await? {
+        while let Some(bytes) = next_chunk_cancellable(&mut res, None, cancel).await? {
             let n = bytes.len() as u64;
             throttle(
                 self.cfg.global_speed.as_ref(),
@@ -796,6 +818,7 @@ impl Download {
         target: &DownloadTarget,
         size: u64,
         chunk_size: u64,
+        sparse: bool,
         part: &Path,
         final_path: &Path,
         active_io: &Arc<AtomicUsize>,
@@ -824,6 +847,7 @@ impl Download {
                     target,
                     chunks,
                     pending,
+                    sparse,
                     active_io,
                     cancel,
                 )
@@ -870,12 +894,14 @@ impl Download {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_workers(
         &self,
         file: Arc<File>,
         target: &DownloadTarget,
         chunks: Vec<Chunk>,
         pending: Vec<u32>,
+        sparse: bool,
         active_io: &Arc<AtomicUsize>,
         cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
@@ -886,10 +912,19 @@ impl Download {
             .into_iter()
             .flatten()
             .fold(self.cfg.threads.min(pending.len()), usize::min);
-        *self.work.lock().expect("work mutex poisoned") = WorkPlan::new(pending, worker_count);
+        *self.work.lock().expect("work mutex poisoned") = if sparse {
+            WorkPlan::new(pending, worker_count)
+        } else {
+            WorkPlan::new_sequential(pending, worker_count)
+        };
         let chunks: Arc<[Chunk]> = chunks.into();
         let worker_cancel = cancel.child_token();
         let target_host = host_of(&target.resolved_url);
+        // When multiple workers share a download, give each connection its own
+        // idle timeout shorter than `stall_timeout` so one dead socket retries
+        // without waiting for every other worker to finish first.
+        let idle_timeout =
+            (worker_count > 1).then(|| (self.cfg.stall_timeout / 2).max(Duration::from_millis(50)));
         let flusher = Arc::new(ChunkFlusher::new(
             self.cfg.id,
             Arc::clone(&file),
@@ -915,6 +950,7 @@ impl Download {
                 flusher: Arc::clone(&flusher),
                 max_retries: self.cfg.max_retries,
                 header_timeout: self.cfg.header_timeout,
+                idle_timeout,
                 chunks: Arc::clone(&chunks),
                 work: Arc::clone(&self.work),
                 cancel: worker_cancel.clone(),
@@ -1063,6 +1099,7 @@ struct WorkerCtx {
     flusher: Arc<ChunkFlusher>,
     max_retries: usize,
     header_timeout: Duration,
+    idle_timeout: Option<Duration>,
     chunks: Arc<[Chunk]>,
     work: Arc<Mutex<WorkPlan>>,
     cancel: CancellationToken,
@@ -1158,7 +1195,7 @@ async fn fetch_run(ctx: &WorkerCtx, run: Run) -> Result<(), CoreError> {
         .get(CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let Some((got_start, _end, total)) = parse_content_range(hdr) else {
+    let Some((got_start, got_end, total)) = parse_content_range(hdr) else {
         return Err(CoreError::Transfer(format!(
             "invalid Content-Range on 206 response: {hdr:?}"
         )));
@@ -1171,9 +1208,22 @@ async fn fetch_run(ctx: &WorkerCtx, run: Run) -> Result<(), CoreError> {
             "unexpected Content-Range start {got_start}, expected {start}"
         )));
     }
+    // Accept servers that legitimately cap a single 206 response to fewer bytes
+    // than requested, stopping cleanly after the last complete chunk covered.
+    let mut served_run = run;
+    while served_run.end > served_run.next && ctx.chunks[served_run.end as usize - 1].end > got_end
+    {
+        served_run.end -= 1;
+    }
+    if served_run.end == served_run.next {
+        return Err(CoreError::Transfer(format!(
+            "206 Content-Range ended at {got_end}, shorter than chunk {} (end {})",
+            run.next, ctx.chunks[run.next as usize].end
+        )));
+    }
 
     let mut unsaved = 0;
-    let result = save_chunks(ctx, run, res, &mut unsaved).await;
+    let result = save_chunks(ctx, served_run, res, &mut unsaved).await;
     if unsaved > 0 {
         ctx.prog.add(Some(ctx.worker_id), -(unsaved as i64));
     }
@@ -1190,7 +1240,9 @@ async fn save_chunks(
 ) -> Result<(), CoreError> {
     let mut index = run.next;
     loop {
-        let Some(mut bytes) = next_chunk_cancellable(&mut res, &ctx.cancel).await? else {
+        let Some(mut bytes) =
+            next_chunk_cancellable(&mut res, ctx.idle_timeout, &ctx.cancel).await?
+        else {
             return Err(CoreError::Transfer(format!(
                 "connection closed early in chunk {index}"
             )));
@@ -1255,12 +1307,23 @@ async fn send_with_header_timeout(
 
 async fn next_chunk_cancellable(
     res: &mut reqwest::Response,
+    idle_timeout: Option<Duration>,
     cancel: &CancellationToken,
 ) -> Result<Option<bytes::Bytes>, CoreError> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(CoreError::Canceled),
-        chunk = res.chunk() => chunk.map_err(CoreError::Http),
+    match idle_timeout {
+        Some(limit) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CoreError::Canceled),
+            chunk = tokio::time::timeout(limit, res.chunk()) => match chunk {
+                Ok(res) => res.map_err(CoreError::Http),
+                Err(_) => Err(CoreError::Stalled(limit)),
+            },
+        },
+        None => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CoreError::Canceled),
+            chunk = res.chunk() => chunk.map_err(CoreError::Http),
+        },
     }
 }
 
@@ -1281,8 +1344,7 @@ fn is_retryable(err: &CoreError) -> bool {
         CoreError::ContentChanged
         | CoreError::NotEnoughSpace { .. }
         | CoreError::Canceled
-        | CoreError::Paused
-        | CoreError::Stalled(_) => false,
+        | CoreError::Paused => false,
         CoreError::HttpStatus { status, .. } => *status >= 500 || *status == 429,
         _ => true,
     }

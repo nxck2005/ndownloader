@@ -1059,3 +1059,46 @@ async fn truncated_part_file_on_disk_fails_before_rename() {
     assert!(!final_path.exists(), "truncated file must never be renamed");
     assert!(part.exists());
 }
+
+#[tokio::test]
+async fn one_hanging_worker_retries_and_finishes_without_stalling_download() {
+    let data = payload(1024 * 1024); // 16 chunks of 64 KiB
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.hang_after = Some(8 * 1024);
+    knob.hang_only_request = Some(2); // only the first ranged request hangs
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(1, srv.url("/one-hang.bin"), dir.path());
+    cfg.threads = 4;
+    cfg.stall_timeout = Duration::from_millis(600); // per-connection idle timeout = 300ms
+    cfg.max_retries = 2;
+    let d = Download::new(cfg);
+
+    tokio::time::timeout(Duration::from_secs(5), d.run(CancellationToken::new()))
+        .await
+        .expect("hung worker stalled the download")
+        .expect("download should recover from one dead connection");
+
+    let final_path = d.info().1.unwrap();
+    assert_eq!(fs::read(&final_path).unwrap(), data);
+    assert_eq!(d.progress_snapshot().done, data.len() as u64);
+    assert!(!part_path(&final_path).exists());
+}
+
+#[tokio::test]
+async fn server_capped_short_206_responses_complete_without_error_backoff() {
+    let data = payload(512 * 1024); // 8 chunks of 64 KiB
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.max_range_bytes = Some(128 * 1024); // server caps every 206 to 2 chunks
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(1, srv.url("/capped.bin"), dir.path());
+    cfg.threads = 2;
+    cfg.max_retries = 0; // any error/retry would fail immediately
+    let d = Download::new(cfg);
+
+    d.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(fs::read(d.info().1.unwrap()).unwrap(), data);
+}

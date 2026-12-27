@@ -156,6 +156,14 @@ impl Limiter {
     }
 }
 
+struct WaitGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Slots {
     fn new(count: usize) -> Self {
         Self {
@@ -169,15 +177,14 @@ impl Slots {
             return Ok(permit);
         }
         self.waiting.fetch_add(1, Ordering::Relaxed);
-        let permit = tokio::select! {
+        let _wait_guard = WaitGuard(&self.waiting);
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(CoreError::Canceled),
             permit = Arc::clone(&self.free).acquire_owned() => {
                 permit.map_err(|_| CoreError::Canceled)
             }
-        };
-        self.waiting.fetch_sub(1, Ordering::Relaxed);
-        permit
+        }
     }
 }
 
@@ -303,6 +310,24 @@ mod tests {
             .expect("host-b permit leaked on cancel")
             .unwrap();
         drop(p_b);
+    }
+
+    #[tokio::test]
+    async fn limiter_waiting_counter_clears_when_acquire_future_is_dropped() {
+        let lim = Limiter::new(0, 1);
+        let cancel = CancellationToken::new();
+        let _held = lim.acquire("example.com", &cancel).await.unwrap();
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(20),
+            lim.acquire("example.com", &cancel),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert!(
+            !lim.others_waiting("example.com"),
+            "dropping acquire future leaked waiting count"
+        );
     }
 
     #[tokio::test]

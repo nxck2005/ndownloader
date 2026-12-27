@@ -232,7 +232,11 @@ impl AppShell {
             open_add_dialog(shell, String::new(), window, cx);
         });
         Self::on_shortcut::<FindInList>(window, cx, |shell, window, cx| {
-            let input = shell.read(cx).search_input.clone();
+            let s = shell.read(cx);
+            if s.section == NavSection::Settings {
+                return;
+            }
+            let input = s.search_input.clone();
             input.update(cx, |input, cx| input.focus(window, cx));
         });
         Self::on_shortcut::<PasteLinks>(window, cx, Self::paste_links);
@@ -614,7 +618,6 @@ impl AppShell {
     ) {
         match browsers::set_up(browser) {
             Ok(steps) => {
-                shell.update(cx, |s, cx| s.set_browser_connected(browser, false, cx));
                 open_browser_dialog(shell, browser, steps, window, cx);
             }
             Err(msg) => shell.update(cx, |s, cx| s.set_status(msg, true, cx)),
@@ -1252,7 +1255,7 @@ impl AppShell {
                         .on_click(cx.listener(|this, _, _, cx| this.pause_all(cx))),
                 )
             })
-            .when(!can_pause && can_resume, |s| {
+            .when(can_resume, |s| {
                 s.child(
                     Button::new("action-resume-all")
                         .ghost()
@@ -2036,6 +2039,94 @@ mod tests {
                 mgr_check.snapshot()[0].request.url,
                 "https://example.com/a.zip"
             );
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn resume_all_is_shown_alongside_pause_all_and_find_skips_settings_and_stepper_clamps(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let mgr_check = manager.clone();
+
+        // One active/queued download and one paused download.
+        let active_id = manager
+            .add(AddOptions::new(
+                RequestSpec::new("https://example.com/active.bin"),
+                PathBuf::from("/tmp"),
+            ))
+            .unwrap();
+        let mut paused_opts = AddOptions::new(
+            RequestSpec::new("https://example.com/paused.bin"),
+            PathBuf::from("/tmp"),
+        );
+        paused_opts.start_paused = true;
+        let paused_id = manager.add(paused_opts).unwrap();
+
+        let mut initial_settings = AppSettings::default();
+        initial_settings.threads_per_download = 64; // out of 1..=32 range
+        store.save_settings(&initial_settings).unwrap();
+
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    initial_settings,
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Both Pause all and Resume all should be present; clicking Resume all
+            // resumes the paused row while leaving the queued row intact.
+            window.click("action-resume-all", cx);
+            let snaps = mgr_check.snapshot();
+            assert_eq!(
+                snaps.iter().find(|r| r.id == active_id).unwrap().state,
+                DownloadState::Queued
+            );
+            assert_eq!(
+                snaps.iter().find(|r| r.id == paused_id).unwrap().state,
+                DownloadState::Queued
+            );
+
+            // Switch to Settings: Ctrl+F / Cmd+F must not focus the unmounted search box.
+            shell.update(cx, |s, cx| s.select_section(NavSection::Settings, cx));
+            window.render_frame(cx);
+            let find = if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            };
+            window.press(find, cx);
+            use gpui_kit::Focusable as _;
+            let search_focused = shell
+                .read(cx)
+                .search_input
+                .focus_handle(cx)
+                .is_focused(window);
+            assert!(
+                !search_focused,
+                "FindInList must not focus unmounted search input on Settings"
+            );
+
+            // Out-of-range stepper value (64) must not lock `-`; clicking `-` clamps to 32.
+            window.click("settings-threads-less", cx);
+            assert_eq!(shell.read(cx).settings().threads_per_download, 32);
         })
         .expect("window update succeeded");
     }

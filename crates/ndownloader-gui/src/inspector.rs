@@ -61,7 +61,8 @@ pub fn render_details(
     p: &Palette,
     cx: &mut Context<AppShell>,
 ) -> Div {
-    let live = row.state == DownloadState::Running && !is_connecting(row);
+    let live =
+        row.state == DownloadState::Running && !is_connecting(row) && row.progress.retry.is_none();
 
     v_flex()
         .h_full()
@@ -131,7 +132,6 @@ fn headline(shell: &AppShell, row: &DownloadSnapshot, live: bool, p: &Palette) -
         .and_then(|total| human_eta(total.checked_sub(row.progress.done)?, speed));
     let failed = matches!(row.state, DownloadState::Failed { .. });
     let retry = retry_text(row);
-    let live = live && retry.is_none();
 
     v_flex()
         .pt(px(12.))

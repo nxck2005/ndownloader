@@ -453,7 +453,8 @@ fn row_strip(
         None if row.progress.done == 0 => 0.0,
         None => return None,
     };
-    let live = row.state == DownloadState::Running && !is_connecting(row);
+    let live =
+        row.state == DownloadState::Running && !is_connecting(row) && row.progress.retry.is_none();
     let saved = (fraction * cells as f64).floor() as usize;
     let colors = (0..cells)
         .map(|i| match (i < saved, live) {

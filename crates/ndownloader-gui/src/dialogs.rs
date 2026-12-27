@@ -425,15 +425,17 @@ fn open_download_dialog(
             .footer(
                 DialogFooter::new()
                     .child(
-                        Button::new("add-paused")
-                            .outline()
-                            .h(px(36.))
-                            .label("Add paused")
-                            .on_click(move |_, window, cx| {
-                                if submit_paused(true, window, cx) {
-                                    window.close_dialog(cx);
-                                }
-                            }),
+                        div().flex_none().child(
+                            Button::new("add-paused")
+                                .outline()
+                                .h(px(36.))
+                                .label("Add paused")
+                                .on_click(move |_, window, cx| {
+                                    if submit_paused(true, window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        ),
                     )
                     .child(
                         div().flex_none().child(

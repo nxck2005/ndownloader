@@ -8,7 +8,7 @@ use crate::{CoreError, DownloadId, RequestSpec};
 use reqwest::{Method, Response};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
@@ -20,6 +20,7 @@ const INSTALLER: &str = "ndownloader-windows-x86_64-setup.exe";
 pub struct Update {
     pub version: String,
     pub installer: PathBuf,
+    pub sha256: String,
 }
 
 /// Returns the installer once it is in `dir`, or `None` when `current` is the
@@ -32,11 +33,18 @@ pub async fn fetch_update(
     releases_url: &str,
     current: &str,
     dir: &Path,
+    cancel: CancellationToken,
 ) -> Result<Option<Update>, CoreError> {
     let latest = format!("{releases_url}/latest");
-    let page = ask(manager, Method::HEAD, &latest).await?;
-    // `/latest` redirects to `/tag/v0.5.1`.
-    let tag = page.url().path().rsplit('/').next().unwrap_or_default();
+    let page = ask(manager, Method::HEAD, &latest, &cancel).await?;
+    // `/latest` redirects to `/tag/v0.5.1`. Refuse non-tag responses (such as
+    // captive portals) without touching any already-verified installer in `dir`.
+    let Some(tag) = tag_from_release_path(page.url().path()) else {
+        return Err(CoreError::Transfer(format!(
+            "unexpected release redirect URL: {}",
+            page.url()
+        )));
+    };
     let version = tag.trim_start_matches('v').to_string();
     if !is_newer(&version, current) {
         let _ = fs::remove_dir_all(dir);
@@ -44,22 +52,32 @@ pub async fn fetch_update(
     }
 
     let files = format!("{releases_url}/download/{tag}");
-    let sums = ask(manager, Method::GET, &format!("{files}/SHA256SUMS.txt")).await?;
-    let sums = sums.text().await?;
+    let sums = ask(
+        manager,
+        Method::GET,
+        &format!("{files}/SHA256SUMS.txt"),
+        &cancel,
+    )
+    .await?;
+    let sums = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CoreError::Canceled),
+        res = sums.text() => res?,
+    };
     let Some(expected) = sums
         .lines()
         .filter_map(|line| line.split_once("  "))
-        .find_map(|(sum, name)| (name == INSTALLER).then_some(sum))
+        .find_map(|(sum, name)| (name == INSTALLER).then_some(sum.to_string()))
     else {
         return Ok(None);
     };
 
     let installer = dir.join(INSTALLER);
-    if !matches!(sha256_hex(&installer), Ok(found) if found == expected) {
+    if !matches!(sha256_file_async(installer.clone()).await, Ok(found) if found == expected) {
         let _ = fs::remove_dir_all(dir);
         fs::create_dir_all(dir)?;
-        let downloaded = download(manager, format!("{files}/{INSTALLER}"), dir).await?;
-        if sha256_hex(&downloaded)? != expected {
+        let downloaded = download(manager, format!("{files}/{INSTALLER}"), dir, cancel).await?;
+        if sha256_file_async(downloaded.clone()).await? != expected {
             let _ = fs::remove_file(&downloaded);
             return Err(CoreError::Transfer(
                 "the downloaded update does not match its checksum".into(),
@@ -67,12 +85,20 @@ pub async fn fetch_update(
         }
         fs::rename(&downloaded, &installer)?;
     }
-    Ok(Some(Update { version, installer }))
+    Ok(Some(Update {
+        version,
+        installer,
+        sha256: expected,
+    }))
 }
 
-async fn ask(manager: &Manager, method: Method, url: &str) -> Result<Response, CoreError> {
-    let cancel = CancellationToken::new();
-    let _permit = manager.limiter().acquire(&host_of(url), &cancel).await?;
+async fn ask(
+    manager: &Manager,
+    method: Method,
+    url: &str,
+    cancel: &CancellationToken,
+) -> Result<Response, CoreError> {
+    let _permit = manager.limiter().acquire(&host_of(url), cancel).await?;
     let request = manager
         .client()
         .request(method, url)
@@ -81,15 +107,24 @@ async fn ask(manager: &Manager, method: Method, url: &str) -> Result<Response, C
         // Fine for these small answers, but never for a file.
         .timeout(manager.header_timeout())
         .send();
-    let response = request.await?;
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CoreError::Canceled),
+        res = request => res?,
+    };
     if !response.status().is_success() {
-        return Err(status_error(response, &cancel).await);
+        return Err(status_error(response, cancel).await);
     }
     Ok(response)
 }
 
 /// Uses the engine itself, but keeps the installer out of the user's list.
-async fn download(manager: &Manager, url: String, dir: &Path) -> Result<PathBuf, CoreError> {
+async fn download(
+    manager: &Manager,
+    url: String,
+    dir: &Path,
+    cancel: CancellationToken,
+) -> Result<PathBuf, CoreError> {
     let mut config = DownloadConfig::new(
         DownloadId(0),
         RequestSpec::new(url),
@@ -99,10 +134,26 @@ async fn download(manager: &Manager, url: String, dir: &Path) -> Result<PathBuf,
     config.threads = 1;
     config.header_timeout = manager.header_timeout();
     config.limiter = Some(manager.limiter());
+    config.global_speed = Some(manager.global_speed());
+    config.space = Some(manager.space());
+    config.retry_waits = Vec::new();
     let download = Download::new(config);
-    download.run(CancellationToken::new()).await?;
+    download.run(cancel).await?;
     let (_, path, _) = download.info();
     path.ok_or_else(|| CoreError::Transfer("the update was not saved".into()))
+}
+
+fn tag_from_release_path(path: &str) -> Option<&str> {
+    let (_, tag) = path.rsplit_once("/tag/")?;
+    if tag.is_empty() || tag.contains('/') {
+        return None;
+    }
+    let version = tag.trim_start_matches('v');
+    version
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit())
+        .then_some(tag)
 }
 
 /// Pre-releases such as `0.6.0-beta.1` never count as newer.
@@ -111,11 +162,30 @@ fn is_newer(version: &str, current: &str) -> bool {
     matches!((numbers(version), numbers(current)), (Some(new), Some(old)) if new > old)
 }
 
-fn sha256_hex(path: &Path) -> io::Result<String> {
-    Ok(Sha256::digest(fs::read(path)?)
+/// Streams a file from disk and returns its lowercase hex SHA-256 digest.
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())
+}
+
+async fn sha256_file_async(path: PathBuf) -> Result<String, CoreError> {
+    tokio::task::spawn_blocking(move || sha256_file(&path))
+        .await
+        .map_err(|e| CoreError::Transfer(format!("checksum task failed: {e}")))?
+        .map_err(CoreError::Io)
 }
 
 #[cfg(test)]

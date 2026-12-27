@@ -140,12 +140,17 @@ fn stepper(
     cx: &mut Context<AppShell>,
     field: fn(&mut AppSettings) -> &mut usize,
 ) -> Div {
-    let step = |suffix: &str, name, tip: &'static str, next: usize, cx: &mut Context<AppShell>| {
+    let step = |suffix: &str,
+                name,
+                tip: &'static str,
+                disabled: bool,
+                next: usize,
+                cx: &mut Context<AppShell>| {
         Button::new(SharedString::from(format!("{id}-{suffix}")))
             .ghost()
             .icon(icon(name, p.fg2).size(px(14.)))
             .tooltip(tip)
-            .disabled(!(1..=32).contains(&next))
+            .disabled(disabled)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.update_settings(|s| *field(s) = next, cx);
             }))
@@ -159,7 +164,8 @@ fn stepper(
             "less",
             IconName::Minus,
             "Fewer",
-            value.saturating_sub(1),
+            value <= 1,
+            value.saturating_sub(1).clamp(1, 32),
             cx,
         ))
         .child(
@@ -169,7 +175,14 @@ fn stepper(
                 .font_weight(FontWeight::MEDIUM)
                 .child(value.to_string()),
         )
-        .child(step("more", IconName::Plus, "More", value + 1, cx))
+        .child(step(
+            "more",
+            IconName::Plus,
+            "More",
+            value >= 32,
+            value.saturating_add(1).clamp(1, 32),
+            cx,
+        ))
 }
 
 fn downloads(shell: &AppShell, p: &Palette, cx: &mut Context<AppShell>) -> Div {

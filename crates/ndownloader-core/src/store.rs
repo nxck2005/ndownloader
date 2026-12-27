@@ -330,8 +330,8 @@ impl Store {
         Ok(stmt.query_row(params![id.0], row_to_record).optional()?)
     }
 
-    /// Persists resolved probe metadata and output paths *before* preallocating
-    /// `<filename>.ndpart` on disk.
+    /// Persists resolved probe metadata and output paths *before* writing chunks
+    /// into `<filename>.ndpart` on disk.
     pub fn save_resolved_target(
         &self,
         id: DownloadId,
@@ -485,6 +485,21 @@ impl Store {
         conn.execute(
             "UPDATE downloads
              SET part_path = NULL, final_path = NULL, updated_at_ms = ?1
+             WHERE id = ?2",
+            params![now_ms(), id.0],
+        )?;
+        Ok(())
+    }
+
+    /// Clears saved chunks and `final_path` while keeping `part_path`, used on
+    /// startup when multiple legacy rows shared one `.ndpart` file so the sole
+    /// remaining owner starts fresh on resume yet can still delete the file.
+    pub fn reset_ambiguous_part_owner(&self, id: DownloadId) -> Result<(), CoreError> {
+        self.clear_completed_chunks(id)?;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE downloads
+             SET final_path = NULL, updated_at_ms = ?1
              WHERE id = ?2",
             params![now_ms(), id.0],
         )?;

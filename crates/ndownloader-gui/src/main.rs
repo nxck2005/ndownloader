@@ -117,7 +117,7 @@ fn main() {
         }
     };
 
-    let updater = Updater::for_installed_app(&data_dir);
+    let updater = Updater::for_installed_app(&data_dir, queue_cancel.clone());
     let updater_gui = updater.clone();
     let manager_gui = manager.clone();
     let grabber_gui = grabber.clone();
@@ -183,9 +183,15 @@ fn main() {
     grabber.cancel_probes();
     queue_cancel.cancel();
     let _ = runtime.block_on(manager.wait());
-    if let Some(updater) = updater
-        && store.load_settings().is_ok_and(|s| s.auto_update)
-    {
+    let should_install = updater.is_some() && store.load_settings().is_ok_and(|s| s.auto_update);
+    // Release SQLite, the Tokio runtime, and the single-instance lock before
+    // launching the installer so it can replace and restart the app cleanly.
+    drop(grabber);
+    drop(manager);
+    drop(store);
+    drop(runtime);
+    drop(_instance_lock);
+    if should_install && let Some(updater) = updater {
         updater.install();
     }
 }

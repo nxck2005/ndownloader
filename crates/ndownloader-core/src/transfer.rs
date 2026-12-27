@@ -5,7 +5,8 @@ use crate::client::{
     SpeedLimiter, host_of,
 };
 use crate::file::{
-    atomic_finish_unique, open_part_file, preallocate, reserve_part_file, write_all_at,
+    SpaceGuard, SpaceReservations, atomic_finish_unique, open_existing_part_file,
+    remove_file_checked, reserve_part_file, set_sparse, write_all_at,
 };
 use crate::plan::{Chunk, Run, WorkPlan, adaptive_chunk_size, plan_chunks};
 use crate::probe::{apply_request_headers, parse_content_range, probe, status_error};
@@ -24,6 +25,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+
+/// Atomically reserves a unique `<filename>.ndpart` file for `id` in `dir`,
+/// skipping paths claimed by other running downloads and clearing stale claims
+/// from non-running downloads under one queue-state lock.
+pub type PartReserveHook =
+    Arc<dyn Fn(DownloadId, &Path, &str) -> std::io::Result<(PathBuf, PathBuf, File)> + Send + Sync>;
 
 /// Configuration for a single `Download` transfer.
 #[derive(Clone)]
@@ -47,6 +54,8 @@ pub struct DownloadConfig {
     pub global_speed: Option<SpeedLimiter>,
     pub download_speed: SpeedLimiter,
     pub store: Option<Store>,
+    pub space: Option<SpaceReservations>,
+    pub reserve_part: Option<PartReserveHook>,
 }
 
 impl DownloadConfig {
@@ -68,6 +77,8 @@ impl DownloadConfig {
             global_speed: None,
             download_speed: SpeedLimiter::new(0),
             store: None,
+            space: None,
+            reserve_part: None,
         }
     }
 }
@@ -108,6 +119,16 @@ pub struct Download {
     cookies_cleared: Arc<AtomicBool>,
     meta: Arc<Mutex<TransferMeta>>,
     work: Arc<Mutex<WorkPlan>>,
+}
+
+struct PreparedPart {
+    final_path: PathBuf,
+    part: PathBuf,
+    chunk_size: Option<u64>,
+    file: File,
+    newly_reserved: bool,
+    sparse: bool,
+    _space_guard: Option<SpaceGuard>,
 }
 
 struct AttemptGuard {
@@ -272,20 +293,44 @@ impl Download {
         self.prog.set_total(None);
     }
 
-    /// Deletes the unfinished file and its saved progress. The name and size stay
-    /// for the list. Only call this while the download is not running.
-    pub fn delete_unfinished_file(&self) {
-        let mut m = self.meta.lock().expect("meta mutex poisoned");
-        if let Some(part) = m.part_path.take() {
-            let _ = std::fs::remove_file(part);
+    /// Clears saved progress and optionally deletes the unfinished `.ndpart` file
+    /// from disk. The name and size stay for the list. Only call this while the
+    /// download is not running.
+    ///
+    /// If deleting from disk fails, saved chunks are still cleared (so a retry
+    /// never resumes stale progress), but `part_path` is kept in memory and
+    /// SQLite so a later Remove can try deleting the file again.
+    pub fn clear_unfinished_file(&self, delete_from_disk: bool) -> Result<(), CoreError> {
+        let part = {
+            let mut m = self.meta.lock().expect("meta mutex poisoned");
+            m.final_path = None;
+            m.completed_chunks.clear();
+            self.prog.reset();
+            self.prog.stop();
+            if !delete_from_disk {
+                m.part_path = None;
+                if let Some(store) = &self.cfg.store {
+                    let _ = store.clear_unfinished_file(self.cfg.id);
+                }
+                None
+            } else {
+                if let Some(store) = &self.cfg.store {
+                    let _ = store.clear_completed_chunks(self.cfg.id);
+                }
+                m.part_path.clone()
+            }
+        };
+        if let Some(part) = part {
+            remove_file_checked(&part)?;
+            let mut m = self.meta.lock().expect("meta mutex poisoned");
+            if m.part_path.as_deref() == Some(part.as_path()) {
+                m.part_path = None;
+                if let Some(store) = &self.cfg.store {
+                    let _ = store.clear_unfinished_file(self.cfg.id);
+                }
+            }
         }
-        m.final_path = None;
-        m.completed_chunks.clear();
-        if let Some(store) = &self.cfg.store {
-            let _ = store.clear_unfinished_file(self.cfg.id);
-        }
-        self.prog.reset();
-        self.prog.stop();
+        Ok(())
     }
 
     /// Stops an active resumable or probing download cleanly: workers unwind,
@@ -343,6 +388,7 @@ impl Download {
     pub async fn run(&self, outer_cancel: CancellationToken) -> Result<(), CoreError> {
         self.restore_saved_progress();
         self.paused.store(false, Ordering::SeqCst);
+        self.stalled.store(false, Ordering::SeqCst);
 
         let inner_cancel = outer_cancel.child_token();
         {
@@ -378,50 +424,88 @@ impl Download {
 
         self.meta.lock().expect("meta mutex poisoned").probing = false;
 
-        let (final_path, part, chunk_size, _, mut file, newly_reserved) =
-            self.prepare_paths(&target)?;
+        let mut prepared = self.prepare_paths(&target)?;
 
-        // Persist target metadata to SQLite *before* preallocating `.ndpart`,
+        // Persist target metadata to SQLite *before* writing bytes into `.ndpart`,
         // so an early crash is always recoverable.
-        if let Some(store) = &self.cfg.store {
-            let category = self.meta.lock().expect("meta mutex poisoned").category;
-            if let Err(err) = store.save_resolved_target(
-                self.cfg.id,
-                &target,
-                &final_path,
-                &part,
-                chunk_size,
-                category,
-            ) {
-                drop(file);
-                if newly_reserved {
-                    let _ = std::fs::remove_file(&part);
-                }
-                return Err(err);
+        if let Err(err) = self.persist_resolved_target(&target, &prepared) {
+            drop(prepared.file);
+            if prepared.newly_reserved {
+                let _ = std::fs::remove_file(&prepared.part);
             }
+            return Err(err);
         }
 
         let mut waits = self.cfg.retry_waits.iter();
         loop {
             let saved = self.saved_chunks().len();
             let result = self
-                .transfer(file, &target, chunk_size, &part, &final_path, &inner_cancel)
+                .transfer(
+                    prepared.file,
+                    &target,
+                    prepared.chunk_size,
+                    prepared.sparse,
+                    &prepared.part,
+                    &prepared.final_path,
+                    &inner_cancel,
+                )
                 .await;
             let Err(err) = self.classify(result, &inner_cancel) else {
                 return Ok(());
             };
+            // Clear the previous try's stall flag before waiting so a user Cancel
+            // or app Quit during `wait_to_retry` is classified as Canceled, not Stalled.
+            self.stalled.store(false, Ordering::SeqCst);
             if self.saved_chunks().len() > saved {
                 waits = self.cfg.retry_waits.iter();
             }
             // Without ranges a new try would throw away everything received so far.
-            if chunk_size.is_none()
+            if prepared.chunk_size.is_none()
                 || !is_temporary(&err)
                 || !self.wait_to_retry(&err, waits.next(), &inner_cancel).await
             {
                 return self.classify(Err(err), &inner_cancel);
             }
-            file = open_part_file(&part)?;
+            match open_existing_part_file(&prepared.part) {
+                Ok(file) => {
+                    prepared.sparse = set_sparse(&file, true);
+                    prepared.file = file;
+                }
+                Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                    // The `.ndpart` was deleted during the retry wait: release the
+                    // old space guard first so dropping it cannot undo the new one,
+                    // then start fresh from chunk 0 through the normal reserve path.
+                    drop(prepared._space_guard.take());
+                    prepared = self.start_fresh_part(&target)?;
+                    if let Err(err) = self.persist_resolved_target(&target, &prepared) {
+                        drop(prepared.file);
+                        let _ = std::fs::remove_file(&prepared.part);
+                        return Err(err);
+                    }
+                    waits = self.cfg.retry_waits.iter();
+                }
+                Err(io_err) => return Err(CoreError::Io(io_err)),
+            }
         }
+    }
+
+    fn persist_resolved_target(
+        &self,
+        target: &DownloadTarget,
+        prepared: &PreparedPart,
+    ) -> Result<(), CoreError> {
+        let Some(store) = &self.cfg.store else {
+            return Ok(());
+        };
+        let category = self.meta.lock().expect("meta mutex poisoned").category;
+        store.save_resolved_target(
+            self.cfg.id,
+            target,
+            &prepared.final_path,
+            &prepared.part,
+            prepared.chunk_size,
+            category,
+        )
     }
 
     fn saved_chunks(&self) -> HashSet<u32> {
@@ -459,11 +543,13 @@ impl Download {
     }
 
     /// Fetches what is still missing and finishes the file.
+    #[allow(clippy::too_many_arguments)]
     async fn transfer(
         &self,
         file: File,
         target: &DownloadTarget,
         chunk_size: Option<u64>,
+        sparse: bool,
         part: &Path,
         final_path: &Path,
         cancel: &CancellationToken,
@@ -496,6 +582,7 @@ impl Download {
                     target,
                     size,
                     cs,
+                    sparse,
                     part,
                     final_path,
                     &active_io,
@@ -514,85 +601,199 @@ impl Download {
         result
     }
 
-    #[allow(clippy::type_complexity)]
-    fn prepare_paths(
+    fn reserve_space(
         &self,
-        target: &DownloadTarget,
-    ) -> Result<(PathBuf, PathBuf, Option<u64>, HashSet<u32>, File, bool), CoreError> {
-        let mut m = self.meta.lock().expect("meta mutex poisoned");
+        part: &Path,
+        size: Option<u64>,
+    ) -> Result<Option<SpaceGuard>, CoreError> {
+        let Some(size) = size else {
+            return Ok(None);
+        };
+        let guard = match &self.cfg.space {
+            Some(space) => space.check_and_reserve(self.cfg.id, &self.cfg.dir, part, size)?,
+            None => SpaceReservations::new().check_and_reserve(
+                self.cfg.id,
+                &self.cfg.dir,
+                part,
+                size,
+            )?,
+        };
+        Ok(Some(guard))
+    }
 
-        let same_entity = m.target.as_ref().is_some_and(|prev| {
-            if prev.size != target.size {
-                return false;
-            }
-            match (&prev.validator, &target.validator) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) => prev.resolved_url == target.resolved_url,
-                _ => false,
-            }
-        });
-
-        let can_reuse = target.resumable
-            && target.size.is_some()
-            && same_entity
-            && m.part_path.as_ref().is_some_and(|p| p.exists())
-            && m.final_path.is_some()
-            && m.chunk_size.is_some();
-
-        if can_reuse {
-            let final_path = m.final_path.clone().unwrap();
-            let part = m.part_path.clone().unwrap();
-            let cs = m.chunk_size;
-            let completed = match &self.cfg.store {
-                Some(store) => store.load_completed_chunks(self.cfg.id)?,
-                None => m.completed_chunks.clone(),
-            };
-            let file = open_part_file(&part)?;
-            m.completed_chunks = completed.clone();
-            m.target = Some(target.clone());
-            return Ok((final_path, part, cs, completed, file, false));
+    fn prepare_paths(&self, target: &DownloadTarget) -> Result<PreparedPart, CoreError> {
+        enum ReuseAction {
+            Reuse {
+                final_path: PathBuf,
+                part: PathBuf,
+                chunk_size: Option<u64>,
+            },
+            Fresh {
+                old_part: Option<PathBuf>,
+            },
         }
 
-        // Protect an existing resumable partial with saved progress: if the server
-        // now answers differently (e.g. captive portal HTML or changed file), fail
-        // loudly without wiping `.ndpart`, chunks, or stored target metadata.
-        //
-        // The sole exception is an unvalidated server (no ETag/Last-Modified on
-        // either probe) whose signed redirect URL rotated while staying resumable
-        // with the exact same known size: there is no validator to prove the old
-        // chunks match, so we restart cleanly from chunk 0 under the original name.
-        let restart_unvalidated_rotation = target.resumable
-            && target.size.is_some()
-            && m.target.as_ref().is_some_and(|prev| {
-                prev.validator.is_none() && target.validator.is_none() && prev.size == target.size
+        let action = {
+            let m = self.meta.lock().expect("meta mutex poisoned");
+
+            let same_entity = m.target.as_ref().is_some_and(|prev| {
+                if prev.size != target.size {
+                    return false;
+                }
+                match (&prev.validator, &target.validator) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => prev.resolved_url == target.resolved_url,
+                    _ => false,
+                }
             });
 
-        let has_resumable_part = m
-            .target
-            .as_ref()
-            .is_some_and(|prev| prev.resumable && prev.size.is_some())
-            && m.part_path.as_ref().is_some_and(|p| p.exists());
-        if has_resumable_part && !restart_unvalidated_rotation {
-            let has_saved_chunks = match &self.cfg.store {
-                Some(store) => !store.load_completed_chunks(self.cfg.id)?.is_empty(),
-                None => !m.completed_chunks.is_empty(),
-            };
-            if has_saved_chunks {
-                return Err(CoreError::ContentChanged);
-            }
-        }
+            let can_reuse = target.resumable
+                && target.size.is_some()
+                && same_entity
+                && m.part_path.as_ref().is_some_and(|p| p.exists())
+                && m.final_path.is_some()
+                && m.chunk_size.is_some();
 
-        // Fresh download, 0-chunk retry, or non-resumable retry: clean up this
-        // download's own old `.ndpart` first so it does not clash with itself.
-        if let Some(old_part) = m.part_path.take() {
+            if can_reuse {
+                ReuseAction::Reuse {
+                    final_path: m.final_path.clone().unwrap(),
+                    part: m.part_path.clone().unwrap(),
+                    chunk_size: m.chunk_size,
+                }
+            } else {
+                // Protect an existing resumable partial with saved progress: if the server
+                // now answers differently (e.g. captive portal HTML or changed file), fail
+                // loudly without wiping `.ndpart`, chunks, or stored target metadata.
+                //
+                // The sole exception is an unvalidated server (no ETag/Last-Modified on
+                // either probe) whose signed redirect URL rotated while staying resumable
+                // with the exact same known size: there is no validator to prove the old
+                // chunks match, so we restart cleanly from chunk 0 under the original name.
+                let restart_unvalidated_rotation = target.resumable
+                    && target.size.is_some()
+                    && m.target.as_ref().is_some_and(|prev| {
+                        prev.validator.is_none()
+                            && target.validator.is_none()
+                            && prev.size == target.size
+                    });
+
+                let has_resumable_part = m
+                    .target
+                    .as_ref()
+                    .is_some_and(|prev| prev.resumable && prev.size.is_some())
+                    && m.part_path.as_ref().is_some_and(|p| p.exists());
+                if has_resumable_part && !restart_unvalidated_rotation {
+                    let has_saved_chunks = match &self.cfg.store {
+                        Some(store) => !store.load_completed_chunks(self.cfg.id)?.is_empty(),
+                        None => !m.completed_chunks.is_empty(),
+                    };
+                    if has_saved_chunks {
+                        return Err(CoreError::ContentChanged);
+                    }
+                }
+                ReuseAction::Fresh {
+                    old_part: m.part_path.clone(),
+                }
+            }
+        };
+
+        if let ReuseAction::Reuse {
+            final_path,
+            part,
+            chunk_size,
+        } = action
+        {
+            match open_existing_part_file(&part) {
+                Ok(file) => {
+                    let space_guard = self.reserve_space(&part, target.size)?;
+                    let completed = match &self.cfg.store {
+                        Some(store) => store.load_completed_chunks(self.cfg.id)?,
+                        None => self
+                            .meta
+                            .lock()
+                            .expect("meta mutex poisoned")
+                            .completed_chunks
+                            .clone(),
+                    };
+                    let sparse = set_sparse(&file, true);
+                    let mut m = self.meta.lock().expect("meta mutex poisoned");
+                    m.completed_chunks = completed;
+                    m.target = Some(target.clone());
+                    return Ok(PreparedPart {
+                        final_path,
+                        part,
+                        chunk_size,
+                        file,
+                        newly_reserved: false,
+                        sparse,
+                        _space_guard: space_guard,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // The `.ndpart` vanished between `.exists()` and `open`: fall
+                    // through to start fresh from chunk 0.
+                }
+                Err(err) => return Err(CoreError::Io(err)),
+            }
+        } else if let ReuseAction::Fresh {
+            old_part: Some(old_part),
+        } = action
+        {
+            // Fresh download, 0-chunk retry, or non-resumable retry: clean up this
+            // download's own old `.ndpart` first so it does not clash with itself.
             let _ = std::fs::remove_file(&old_part);
         }
-        m.completed_chunks.clear();
+
+        self.start_fresh_part(target)
+    }
+
+    /// Clears saved progress in memory and SQLite, atomically reserves a unique
+    /// `.ndpart` without holding `self.meta` across the manager's queue-state
+    /// lock, reserves disk space, and records the new paths.
+    fn start_fresh_part(&self, target: &DownloadTarget) -> Result<PreparedPart, CoreError> {
+        {
+            let mut m = self.meta.lock().expect("meta mutex poisoned");
+            m.completed_chunks.clear();
+            self.prog.reset();
+            self.prog.set_total(target.size);
+        }
         if let Some(store) = &self.cfg.store {
             store.clear_completed_chunks(self.cfg.id)?;
         }
 
-        let (final_path, part, file) = reserve_part_file(&self.cfg.dir, &target.filename)?;
+        // `self.meta` is NOT held here, preserving the global lock order
+        // (`ManagerInner::state` -> `Download::meta` -> `Store::conn`).
+        let reserve_res = match &self.cfg.reserve_part {
+            Some(hook) => hook(self.cfg.id, &self.cfg.dir, &target.filename),
+            None => reserve_part_file(&self.cfg.dir, &target.filename),
+        };
+        let (final_path, part, file) = match reserve_res {
+            Ok(parts) => parts,
+            Err(err) => {
+                let mut m = self.meta.lock().expect("meta mutex poisoned");
+                m.part_path = None;
+                m.final_path = None;
+                if let Some(store) = &self.cfg.store {
+                    let _ = store.clear_unfinished_file(self.cfg.id);
+                }
+                return Err(CoreError::Io(err));
+            }
+        };
+        let space_guard = match self.reserve_space(&part, target.size) {
+            Ok(guard) => guard,
+            Err(err) => {
+                drop(file);
+                let _ = std::fs::remove_file(&part);
+                let mut m = self.meta.lock().expect("meta mutex poisoned");
+                m.part_path = None;
+                m.final_path = None;
+                if let Some(store) = &self.cfg.store {
+                    let _ = store.clear_unfinished_file(self.cfg.id);
+                }
+                return Err(err);
+            }
+        };
+        let sparse = set_sparse(&file, true);
         let cs = if target.resumable {
             target.size.map(|size| {
                 self.cfg
@@ -604,15 +805,26 @@ impl Download {
             None
         };
 
-        if self.cfg.infer_category && m.category == Category::General {
-            m.category = Category::from_filename(&target.filename);
+        {
+            let mut m = self.meta.lock().expect("meta mutex poisoned");
+            if self.cfg.infer_category && m.category == Category::General {
+                m.category = Category::from_filename(&target.filename);
+            }
+            m.target = Some(target.clone());
+            m.final_path = Some(final_path.clone());
+            m.part_path = Some(part.clone());
+            m.chunk_size = cs;
         }
-        m.target = Some(target.clone());
-        m.final_path = Some(final_path.clone());
-        m.part_path = Some(part.clone());
-        m.chunk_size = cs;
 
-        Ok((final_path, part, cs, HashSet::new(), file, true))
+        Ok(PreparedPart {
+            final_path,
+            part,
+            chunk_size: cs,
+            file,
+            newly_reserved: true,
+            sparse,
+            _space_guard: space_guard,
+        })
     }
 
     fn finish_file(&self, part: &Path, desired_final: &Path) -> Result<(), CoreError> {
@@ -682,7 +894,7 @@ impl Download {
         }
 
         let mut offset = 0u64;
-        while let Some(bytes) = next_chunk_cancellable(&mut res, cancel).await? {
+        while let Some(bytes) = next_chunk_cancellable(&mut res, None, cancel).await? {
             let n = bytes.len() as u64;
             throttle(
                 self.cfg.global_speed.as_ref(),
@@ -710,14 +922,25 @@ impl Download {
             )));
         }
 
-        // Truncate in case a pre-existing partial was longer, flush, close, rename.
+        // Truncate in case a pre-existing partial was longer, flush, verify size,
+        // clear NTFS sparse attribute, close, then rename.
         let f_sync = Arc::clone(&file);
-        tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
+        let on_disk = tokio::task::spawn_blocking(move || -> Result<u64, std::io::Error> {
             f_sync.set_len(offset)?;
-            f_sync.sync_all()
+            f_sync.sync_all()?;
+            let len = f_sync.metadata()?.len();
+            if len == offset {
+                let _ = set_sparse(&f_sync, false);
+            }
+            Ok(len)
         })
         .await
         .map_err(|e| CoreError::Transfer(format!("file sync task failed: {e}")))??;
+        if on_disk != offset {
+            return Err(CoreError::Transfer(format!(
+                "file length mismatch on disk: {on_disk} bytes, expected {offset}"
+            )));
+        }
 
         drop(file);
         self.finish_file(part, final_path)?;
@@ -731,6 +954,7 @@ impl Download {
         target: &DownloadTarget,
         size: u64,
         chunk_size: u64,
+        sparse: bool,
         part: &Path,
         final_path: &Path,
         active_io: &Arc<AtomicUsize>,
@@ -738,11 +962,6 @@ impl Download {
     ) -> Result<(), CoreError> {
         let chunks = plan_chunks(size, chunk_size);
         let completed_chunks = self.saved_chunks();
-
-        let f_prealloc = Arc::clone(&file);
-        tokio::task::spawn_blocking(move || preallocate(&f_prealloc, size))
-            .await
-            .map_err(|e| CoreError::Transfer(format!("preallocate task failed: {e}")))??;
 
         let resumed_bytes: u64 = chunks
             .iter()
@@ -764,6 +983,7 @@ impl Download {
                     target,
                     chunks,
                     pending,
+                    sparse,
                     active_io,
                     cancel,
                 )
@@ -780,9 +1000,21 @@ impl Download {
         }
 
         let f_sync = Arc::clone(&file);
-        tokio::task::spawn_blocking(move || f_sync.sync_all())
-            .await
-            .map_err(|e| CoreError::Transfer(format!("sync task failed: {e}")))??;
+        let on_disk = tokio::task::spawn_blocking(move || -> Result<u64, std::io::Error> {
+            f_sync.sync_all()?;
+            let len = f_sync.metadata()?.len();
+            if len == size {
+                let _ = set_sparse(&f_sync, false);
+            }
+            Ok(len)
+        })
+        .await
+        .map_err(|e| CoreError::Transfer(format!("sync task failed: {e}")))??;
+        if on_disk != size {
+            return Err(CoreError::Transfer(format!(
+                "file length mismatch on disk: {on_disk} bytes, expected {size}"
+            )));
+        }
 
         drop(file);
         self.finish_file(part, final_path)?;
@@ -798,12 +1030,14 @@ impl Download {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_workers(
         &self,
         file: Arc<File>,
         target: &DownloadTarget,
         chunks: Vec<Chunk>,
         pending: Vec<u32>,
+        sparse: bool,
         active_io: &Arc<AtomicUsize>,
         cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
@@ -814,10 +1048,19 @@ impl Download {
             .into_iter()
             .flatten()
             .fold(self.cfg.threads.min(pending.len()), usize::min);
-        *self.work.lock().expect("work mutex poisoned") = WorkPlan::new(pending, worker_count);
+        *self.work.lock().expect("work mutex poisoned") = if sparse {
+            WorkPlan::new(pending, worker_count)
+        } else {
+            WorkPlan::new_sequential(pending, worker_count)
+        };
         let chunks: Arc<[Chunk]> = chunks.into();
         let worker_cancel = cancel.child_token();
         let target_host = host_of(&target.resolved_url);
+        // When multiple workers share a download, give each connection its own
+        // idle timeout shorter than `stall_timeout` so one dead socket retries
+        // without waiting for every other worker to finish first.
+        let idle_timeout =
+            (worker_count > 1).then(|| (self.cfg.stall_timeout / 2).max(Duration::from_millis(50)));
         let flusher = Arc::new(ChunkFlusher::new(
             self.cfg.id,
             Arc::clone(&file),
@@ -843,6 +1086,7 @@ impl Download {
                 flusher: Arc::clone(&flusher),
                 max_retries: self.cfg.max_retries,
                 header_timeout: self.cfg.header_timeout,
+                idle_timeout,
                 chunks: Arc::clone(&chunks),
                 work: Arc::clone(&self.work),
                 cancel: worker_cancel.clone(),
@@ -991,6 +1235,7 @@ struct WorkerCtx {
     flusher: Arc<ChunkFlusher>,
     max_retries: usize,
     header_timeout: Duration,
+    idle_timeout: Option<Duration>,
     chunks: Arc<[Chunk]>,
     work: Arc<Mutex<WorkPlan>>,
     cancel: CancellationToken,
@@ -1086,7 +1331,7 @@ async fn fetch_run(ctx: &WorkerCtx, run: Run) -> Result<(), CoreError> {
         .get(CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let Some((got_start, _end, total)) = parse_content_range(hdr) else {
+    let Some((got_start, got_end, total)) = parse_content_range(hdr) else {
         return Err(CoreError::Transfer(format!(
             "invalid Content-Range on 206 response: {hdr:?}"
         )));
@@ -1099,9 +1344,22 @@ async fn fetch_run(ctx: &WorkerCtx, run: Run) -> Result<(), CoreError> {
             "unexpected Content-Range start {got_start}, expected {start}"
         )));
     }
+    // Accept servers that legitimately cap a single 206 response to fewer bytes
+    // than requested, stopping cleanly after the last complete chunk covered.
+    let mut served_run = run;
+    while served_run.end > served_run.next && ctx.chunks[served_run.end as usize - 1].end > got_end
+    {
+        served_run.end -= 1;
+    }
+    if served_run.end == served_run.next {
+        return Err(CoreError::Transfer(format!(
+            "206 Content-Range ended at {got_end}, shorter than chunk {} (end {})",
+            run.next, ctx.chunks[run.next as usize].end
+        )));
+    }
 
     let mut unsaved = 0;
-    let result = save_chunks(ctx, run, res, &mut unsaved).await;
+    let result = save_chunks(ctx, served_run, res, &mut unsaved).await;
     if unsaved > 0 {
         ctx.prog.add(Some(ctx.worker_id), -(unsaved as i64));
     }
@@ -1118,7 +1376,9 @@ async fn save_chunks(
 ) -> Result<(), CoreError> {
     let mut index = run.next;
     loop {
-        let Some(mut bytes) = next_chunk_cancellable(&mut res, &ctx.cancel).await? else {
+        let Some(mut bytes) =
+            next_chunk_cancellable(&mut res, ctx.idle_timeout, &ctx.cancel).await?
+        else {
             return Err(CoreError::Transfer(format!(
                 "connection closed early in chunk {index}"
             )));
@@ -1183,12 +1443,23 @@ async fn send_with_header_timeout(
 
 async fn next_chunk_cancellable(
     res: &mut reqwest::Response,
+    idle_timeout: Option<Duration>,
     cancel: &CancellationToken,
 ) -> Result<Option<bytes::Bytes>, CoreError> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(CoreError::Canceled),
-        chunk = res.chunk() => chunk.map_err(CoreError::Http),
+    match idle_timeout {
+        Some(limit) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CoreError::Canceled),
+            chunk = tokio::time::timeout(limit, res.chunk()) => match chunk {
+                Ok(res) => res.map_err(CoreError::Http),
+                Err(_) => Err(CoreError::Stalled(limit)),
+            },
+        },
+        None => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CoreError::Canceled),
+            chunk = res.chunk() => chunk.map_err(CoreError::Http),
+        },
     }
 }
 
@@ -1207,9 +1478,9 @@ async fn throttle(
 fn is_retryable(err: &CoreError) -> bool {
     match err {
         CoreError::ContentChanged
+        | CoreError::NotEnoughSpace { .. }
         | CoreError::Canceled
-        | CoreError::Paused
-        | CoreError::Stalled(_) => false,
+        | CoreError::Paused => false,
         CoreError::HttpStatus { status, .. } => *status >= 500 || *status == 429,
         _ => true,
     }

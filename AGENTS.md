@@ -155,7 +155,7 @@ Provide only the context needed to direct the agent to the relevant source of tr
 
 - Send `Accept-Encoding: identity` on every HTTP request and disable automatic decompression.
 - Forcing HTTP/1.1 must narrow TLS ALPN to `http/1.1`; verify against a local TLS HTTP/2 server.
-- Write incomplete files to `<filename>.ndpart` and record state in SQLite before preallocating; atomically rename to `<filename>` only after verifying size and syncing.
+- Write incomplete files to sparse `<filename>.ndpart` files (without upfront zero-fill preallocation) and record state in SQLite before writing chunks; atomically rename to `<filename>` only after verifying on-disk size, syncing, and clearing the NTFS sparse attribute.
 - Workers fetch from the resolved post-redirect URL and send `If-Range` on every chunk (`200` where `206` was expected is a fatal content-changed error).
 - Never open output files in append mode; positioned writes (`pwrite` / `seek_write`) require non-append handles.
 - Never set a total-transfer HTTP timeout; cancel dead connections via a stall watchdog covering both parallel and single-stream paths, distinct from user cancel.

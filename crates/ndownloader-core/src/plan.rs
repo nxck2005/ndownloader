@@ -76,11 +76,23 @@ pub struct WorkPlan {
     /// What each worker still has to fetch, starting with the chunk arriving now.
     taken: Vec<Option<Run>>,
     active: usize,
+    /// When true (filesystems without sparse support, e.g. FAT32/exFAT), hand out
+    /// chunks from the front so writes never jump far ahead and trigger zero-fills.
+    sequential: bool,
 }
 
 impl WorkPlan {
     /// `pending` holds the unfinished chunk indices in order.
     pub fn new(pending: impl IntoIterator<Item = u32>, workers: usize) -> Self {
+        Self::with_mode(pending, workers, false)
+    }
+
+    /// Like [`WorkPlan::new`], but keeps workers at the front of the file.
+    pub fn new_sequential(pending: impl IntoIterator<Item = u32>, workers: usize) -> Self {
+        Self::with_mode(pending, workers, true)
+    }
+
+    fn with_mode(pending: impl IntoIterator<Item = u32>, workers: usize, sequential: bool) -> Self {
         let mut free: Vec<Run> = Vec::new();
         for index in pending {
             match free.last_mut() {
@@ -95,6 +107,7 @@ impl WorkPlan {
             free,
             taken: vec![None; workers],
             active: workers,
+            sequential,
         }
     }
 
@@ -111,11 +124,26 @@ impl WorkPlan {
     }
 
     fn take_free(&mut self) -> Option<Run> {
+        if self.sequential {
+            let earliest = (0..self.free.len()).min_by_key(|&i| self.free[i].next)?;
+            let next = self.free[earliest].next;
+            self.free[earliest].next += 1;
+            if self.free[earliest].next == self.free[earliest].end {
+                self.free.swap_remove(earliest);
+            }
+            return Some(Run {
+                next,
+                end: next + 1,
+            });
+        }
         let longest = (0..self.free.len()).max_by_key(|&i| self.free[i].count())?;
         Some(self.free.swap_remove(longest))
     }
 
     fn split_longest(&mut self) -> Option<Run> {
+        if self.sequential {
+            return None;
+        }
         let run = self.taken.iter_mut().flatten().max_by_key(|r| r.count())?;
         let half = run.count() / 2;
         if half == 0 {
@@ -149,9 +177,11 @@ impl WorkPlan {
         }
         self.active -= 1;
         self.free.extend(self.taken[worker].take());
-        for run in self.taken.iter_mut().flatten() {
-            while let Some(i) = self.free.iter().position(|free| free.next == run.end) {
-                run.end = self.free.swap_remove(i).end;
+        if !self.sequential {
+            for run in self.taken.iter_mut().flatten() {
+                while let Some(i) = self.free.iter().position(|free| free.next == run.end) {
+                    run.end = self.free.swap_remove(i).end;
+                }
             }
         }
         true
@@ -205,6 +235,21 @@ mod tests {
         }
         fetched.sort_unstable();
         assert_eq!(fetched, [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn sequential_work_plan_stays_at_front_without_far_splits() {
+        let mut plan = WorkPlan::new_sequential(0..20, 3);
+        assert_eq!(plan.take(0), Some(Run { next: 0, end: 1 }));
+        assert_eq!(plan.take(1), Some(Run { next: 1, end: 2 }));
+        assert_eq!(plan.take(2), Some(Run { next: 2, end: 3 }));
+
+        // If worker 1 leaves without finishing chunk 1, the next worker picks up 1 first.
+        assert!(plan.leave(1));
+        assert!(!plan.finish_chunk(0));
+        assert_eq!(plan.take(0), Some(Run { next: 1, end: 2 }));
+        assert!(!plan.finish_chunk(2));
+        assert_eq!(plan.take(2), Some(Run { next: 3, end: 4 }));
     }
 
     #[test]

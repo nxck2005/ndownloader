@@ -136,6 +136,8 @@ pub struct AppShell {
     inspector_open: bool,
     rates: RateTracker,
     status_banner: Option<(SharedString, bool, Instant)>,
+    firefox_pings: u64,
+    chromium_pings: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -207,6 +209,8 @@ impl AppShell {
             inspector_open: false,
             rates: RateTracker::default(),
             status_banner: None,
+            firefox_pings: 0,
+            chromium_pings: 0,
             _subscriptions: vec![search_sub],
         };
         shell.refresh_snapshot(now);
@@ -232,7 +236,11 @@ impl AppShell {
             open_add_dialog(shell, String::new(), window, cx);
         });
         Self::on_shortcut::<FindInList>(window, cx, |shell, window, cx| {
-            let input = shell.read(cx).search_input.clone();
+            let s = shell.read(cx);
+            if s.section == NavSection::Settings {
+                return;
+            }
+            let input = s.search_input.clone();
             input.update(cx, |input, cx| input.focus(window, cx));
         });
         Self::on_shortcut::<PasteLinks>(window, cx, Self::paste_links);
@@ -428,6 +436,9 @@ impl AppShell {
         {
             self.status_banner = None;
         }
+        if let Some(err) = self.manager.take_cleanup_errors().into_iter().last() {
+            self.status_banner = Some((err.into(), true, now));
+        }
         self.rows = self.manager.snapshot();
         self.grab_packages = self.grabber.snapshot();
         self.rates.update(&self.rows, now);
@@ -592,6 +603,13 @@ impl AppShell {
         }
     }
 
+    pub fn browser_ping_count(&self, browser: Browser) -> u64 {
+        match browser {
+            Browser::Firefox => self.firefox_pings,
+            Browser::Chromium => self.chromium_pings,
+        }
+    }
+
     fn set_browser_connected(&mut self, browser: Browser, on: bool, cx: &mut Context<Self>) {
         if self.browser_connected(browser) == on {
             return;
@@ -614,7 +632,6 @@ impl AppShell {
     ) {
         match browsers::set_up(browser) {
             Ok(steps) => {
-                shell.update(cx, |s, cx| s.set_browser_connected(browser, false, cx));
                 open_browser_dialog(shell, browser, steps, window, cx);
             }
             Err(msg) => shell.update(cx, |s, cx| s.set_status(msg, true, cx)),
@@ -624,11 +641,14 @@ impl AppShell {
     /// `name` is what the extension calls the browser it runs in.
     fn heard_from_browser(&mut self, name: &str, cx: &mut Context<Self>) {
         let browser = if name == "firefox" {
+            self.firefox_pings += 1;
             Browser::Firefox
         } else {
+            self.chromium_pings += 1;
             Browser::Chromium
         };
         self.set_browser_connected(browser, true, cx);
+        cx.notify();
     }
 
     pub fn settings(&self) -> &AppSettings {
@@ -1252,7 +1272,7 @@ impl AppShell {
                         .on_click(cx.listener(|this, _, _, cx| this.pause_all(cx))),
                 )
             })
-            .when(!can_pause && can_resume, |s| {
+            .when(can_resume, |s| {
                 s.child(
                     Button::new("action-resume-all")
                         .ghost()
@@ -2035,6 +2055,135 @@ mod tests {
             assert_eq!(
                 mgr_check.snapshot()[0].request.url,
                 "https://example.com/a.zip"
+            );
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn resume_all_is_shown_alongside_pause_all_and_find_skips_settings_and_stepper_clamps(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let mgr_check = manager.clone();
+
+        // One active/queued download and one paused download.
+        let active_id = manager
+            .add(AddOptions::new(
+                RequestSpec::new("https://example.com/active.bin"),
+                PathBuf::from("/tmp"),
+            ))
+            .unwrap();
+        let mut paused_opts = AddOptions::new(
+            RequestSpec::new("https://example.com/paused.bin"),
+            PathBuf::from("/tmp"),
+        );
+        paused_opts.start_paused = true;
+        let paused_id = manager.add(paused_opts).unwrap();
+
+        let initial_settings = AppSettings {
+            threads_per_download: 64, // out of 1..=32 range
+            ..AppSettings::default()
+        };
+        store.save_settings(&initial_settings).unwrap();
+
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1160.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    initial_settings,
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Both Pause all and Resume all should be present; clicking Resume all
+            // resumes the paused row while leaving the queued row intact.
+            window.click("action-resume-all", cx);
+            let snaps = mgr_check.snapshot();
+            assert_eq!(
+                snaps.iter().find(|r| r.id == active_id).unwrap().state,
+                DownloadState::Queued
+            );
+            assert_eq!(
+                snaps.iter().find(|r| r.id == paused_id).unwrap().state,
+                DownloadState::Queued
+            );
+
+            // Switch to Settings: Ctrl+F / Cmd+F must not focus the unmounted search box.
+            shell.update(cx, |s, cx| s.select_section(NavSection::Settings, cx));
+            window.render_frame(cx);
+            let find = if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            };
+            window.press(find, cx);
+            use gpui_kit::Focusable as _;
+            let search_focused = shell
+                .read(cx)
+                .search_input
+                .focus_handle(cx)
+                .is_focused(window);
+            assert!(
+                !search_focused,
+                "FindInList must not focus unmounted search input on Settings"
+            );
+
+            // Out-of-range stepper value (64) must not lock `-`; clicking `-` clamps to 32.
+            window.click("settings-threads-less", cx);
+            assert_eq!(shell.read(cx).settings().threads_per_download, 32);
+
+            // Re-opening setup for an already-connected browser keeps Settings connected
+            // while showing "Waiting for the extension" until a fresh ping arrives.
+            AppShell::handle_ipc_request(
+                &shell,
+                ndownloader_ipc::IpcRequest::Ping {
+                    browser: Some("firefox".into()),
+                },
+                window,
+                cx,
+            );
+            assert!(shell.read(cx).browser_connected(Browser::Firefox));
+
+            super::open_browser_dialog(shell.clone(), Browser::Firefox, Vec::new(), window, cx);
+            window.render_frame(cx);
+            assert!(
+                shell.read(cx).browser_connected(Browser::Firefox),
+                "re-opening browser setup must not wipe the saved connected flag"
+            );
+            assert_eq!(
+                window.find("browser-dialog-status").label(),
+                Some("Waiting for the extension"),
+                "re-opened dialog must show waiting text until a new ping arrives"
+            );
+
+            AppShell::handle_ipc_request(
+                &shell,
+                ndownloader_ipc::IpcRequest::Ping {
+                    browser: Some("firefox".into()),
+                },
+                window,
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("browser-dialog-status").label(),
+                Some("Connected"),
+                "dialog must switch to Connected after a fresh ping arrives"
             );
         })
         .expect("window update succeeded");

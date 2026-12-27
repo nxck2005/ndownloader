@@ -78,6 +78,10 @@ pub struct ServerKnob {
     pub corrupt_content_range_after: usize,
     pub truncate_single_stream_get_to: Option<usize>,
     pub hang_after: Option<usize>,
+    /// If set, only request number `n` hangs (using `hang_after`).
+    pub hang_only_request: Option<usize>,
+    /// Caps any 206 range response to at most this many bytes.
+    pub max_range_bytes: Option<u64>,
     pub content_disposition: Option<String>,
     pub raw_content_disposition: Option<Vec<u8>>,
     pub redirect_from: Option<String>,
@@ -119,6 +123,8 @@ impl ServerKnob {
             corrupt_content_range_after: 0,
             truncate_single_stream_get_to: None,
             hang_after: None,
+            hang_only_request: None,
+            max_range_bytes: None,
             content_disposition: None,
             raw_content_disposition: None,
             redirect_from: None,
@@ -329,6 +335,8 @@ async fn handle(
         corrupt_content_range_after,
         truncate_single_stream_get_to,
         mut hang_after,
+        hang_only_request,
+        max_range_bytes,
         disposition,
         raw_disposition,
         redirect,
@@ -388,6 +396,8 @@ async fn handle(
             st.corrupt_content_range_after,
             st.truncate_single_stream_get_to,
             st.hang_after,
+            st.hang_only_request,
+            st.max_range_bytes,
             st.content_disposition.clone(),
             st.raw_content_disposition.clone(),
             redirect,
@@ -446,7 +456,7 @@ async fn handle(
             .body(body)
             .unwrap());
     }
-    if n <= 1 {
+    if n <= 1 || hang_only_request.is_some_and(|only| only != n) {
         hang_after = None;
     }
 
@@ -500,12 +510,17 @@ async fn handle(
         }
     }
 
-    let Some((start, end)) = parse_range(&range_str, data.len() as u64) else {
+    let Some((start, mut end)) = parse_range(&range_str, data.len() as u64) else {
         return Ok(Response::builder()
             .status(StatusCode::RANGE_NOT_SATISFIABLE)
             .body(full_body(Bytes::new()))
             .unwrap());
     };
+    if let Some(cap) = max_range_bytes
+        && cap > 0
+    {
+        end = end.min(start.saturating_add(cap - 1));
+    }
 
     let slice = data[start as usize..=end as usize].to_vec();
     let cr_header = if corrupt_content_range_after > 0 && n > corrupt_content_range_after {

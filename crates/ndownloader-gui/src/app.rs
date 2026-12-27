@@ -136,6 +136,8 @@ pub struct AppShell {
     inspector_open: bool,
     rates: RateTracker,
     status_banner: Option<(SharedString, bool, Instant)>,
+    firefox_pings: u64,
+    chromium_pings: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -207,6 +209,8 @@ impl AppShell {
             inspector_open: false,
             rates: RateTracker::default(),
             status_banner: None,
+            firefox_pings: 0,
+            chromium_pings: 0,
             _subscriptions: vec![search_sub],
         };
         shell.refresh_snapshot(now);
@@ -432,6 +436,9 @@ impl AppShell {
         {
             self.status_banner = None;
         }
+        if let Some(err) = self.manager.take_cleanup_errors().into_iter().last() {
+            self.status_banner = Some((err.into(), true, now));
+        }
         self.rows = self.manager.snapshot();
         self.grab_packages = self.grabber.snapshot();
         self.rates.update(&self.rows, now);
@@ -596,6 +603,13 @@ impl AppShell {
         }
     }
 
+    pub fn browser_ping_count(&self, browser: Browser) -> u64 {
+        match browser {
+            Browser::Firefox => self.firefox_pings,
+            Browser::Chromium => self.chromium_pings,
+        }
+    }
+
     fn set_browser_connected(&mut self, browser: Browser, on: bool, cx: &mut Context<Self>) {
         if self.browser_connected(browser) == on {
             return;
@@ -627,11 +641,14 @@ impl AppShell {
     /// `name` is what the extension calls the browser it runs in.
     fn heard_from_browser(&mut self, name: &str, cx: &mut Context<Self>) {
         let browser = if name == "firefox" {
+            self.firefox_pings += 1;
             Browser::Firefox
         } else {
+            self.chromium_pings += 1;
             Browser::Chromium
         };
         self.set_browser_connected(browser, true, cx);
+        cx.notify();
     }
 
     pub fn settings(&self) -> &AppSettings {
@@ -2065,8 +2082,10 @@ mod tests {
         paused_opts.start_paused = true;
         let paused_id = manager.add(paused_opts).unwrap();
 
-        let mut initial_settings = AppSettings::default();
-        initial_settings.threads_per_download = 64; // out of 1..=32 range
+        let initial_settings = AppSettings {
+            threads_per_download: 64, // out of 1..=32 range
+            ..AppSettings::default()
+        };
         store.save_settings(&initial_settings).unwrap();
 
         let mut shell: Option<Entity<AppShell>> = None;
@@ -2127,6 +2146,45 @@ mod tests {
             // Out-of-range stepper value (64) must not lock `-`; clicking `-` clamps to 32.
             window.click("settings-threads-less", cx);
             assert_eq!(shell.read(cx).settings().threads_per_download, 32);
+
+            // Re-opening setup for an already-connected browser keeps Settings connected
+            // while tracking a fresh ping count for the dialog.
+            AppShell::handle_ipc_request(
+                &shell,
+                ndownloader_ipc::IpcRequest::Ping {
+                    browser: Some("firefox".into()),
+                },
+                window,
+                cx,
+            );
+            assert!(shell.read(cx).browser_connected(Browser::Firefox));
+            let before = shell.read(cx).browser_ping_count(Browser::Firefox);
+            assert_eq!(before, 1);
+
+            super::open_browser_dialog(shell.clone(), Browser::Firefox, Vec::new(), window, cx);
+            window.render_frame(cx);
+            assert!(
+                shell.read(cx).browser_connected(Browser::Firefox),
+                "re-opening browser setup must not wipe the saved connected flag"
+            );
+            assert_eq!(
+                shell.read(cx).browser_ping_count(Browser::Firefox),
+                before,
+                "dialog waits until a fresh ping arrives after opening"
+            );
+
+            AppShell::handle_ipc_request(
+                &shell,
+                ndownloader_ipc::IpcRequest::Ping {
+                    browser: Some("firefox".into()),
+                },
+                window,
+                cx,
+            );
+            assert_eq!(
+                shell.read(cx).browser_ping_count(Browser::Firefox),
+                before + 1
+            );
         })
         .expect("window update succeeded");
     }

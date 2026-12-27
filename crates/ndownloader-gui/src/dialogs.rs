@@ -716,10 +716,11 @@ pub fn open_browser_dialog(
         Browser::Firefox => "Set up Firefox",
         Browser::Chromium => "Set up Chrome, Brave or Edge",
     };
+    let initial_pings = shell.read(cx).browser_ping_count(browser);
 
     window.open_dialog(cx, move |dialog, _, cx| {
         let p = Palette::of(cx);
-        let status = if shell.read(cx).browser_connected(browser) {
+        let status = if shell.read(cx).browser_ping_count(browser) > initial_pings {
             connected_mark(&p)
         } else {
             div()

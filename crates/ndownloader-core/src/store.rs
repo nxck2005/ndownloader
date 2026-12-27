@@ -330,8 +330,8 @@ impl Store {
         Ok(stmt.query_row(params![id.0], row_to_record).optional()?)
     }
 
-    /// Persists resolved probe metadata and output paths *before* preallocating
-    /// `<filename>.ndpart` on disk.
+    /// Persists resolved probe metadata and output paths *before* writing chunks
+    /// into `<filename>.ndpart` on disk.
     pub fn save_resolved_target(
         &self,
         id: DownloadId,

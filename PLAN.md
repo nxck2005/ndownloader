@@ -23,8 +23,9 @@ LinkGrabber and browser integration.
 3. **Storage and resume:** SQLite in OS app-data (`~/.local/share/ndownloader`
    on Linux, `%APPDATA%\ndownloader` on Windows) for queue, packages,
    categories, settings, history, and chunk completion state. Active files
-   write to preallocated `<filename>.ndpart` via positioned writes and
-   atomically rename to `<filename>` at 100%.
+   write to sparse `<filename>.ndpart` files via positioned writes (without
+   upfront preallocation) and atomically rename to `<filename>` at 100% after
+   syncing and checking on-disk size.
 4. **Adaptive chunking:** Dynamic chunk queue with chunk size scaled to file
    size (256 KiB–4 MiB).
 5. **Lifecycle and tray:** Single-instance desktop app with System Tray
@@ -50,7 +51,7 @@ LinkGrabber and browser integration.
 - Parallel ranged workers (`pwrite`/`seek_write`) and single-stream fallback,
   `If-Range` check, backoff retries, stall watchdog, host-first-then-global
   connection limiter, and token-bucket speed caps (global and per-download).
-- SQLite persistence and `<filename>.ndpart` preallocation + atomic rename.
+- SQLite persistence and sparse `<filename>.ndpart` writes + atomic rename.
 - Queue `Manager` (`Add`, `Pause`, `Resume`, `Retry`, `Cancel`, `Remove`,
   `Snapshot`).
 - **Verify:** ported `v0.2-go` regression suite plus tests for SQLite restart

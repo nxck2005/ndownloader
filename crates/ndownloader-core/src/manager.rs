@@ -15,7 +15,7 @@ use reqwest::Client;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -103,6 +103,7 @@ struct QueueState {
     started: bool,
     stopped: bool,
     active_tasks: usize,
+    cleanup_errors: Vec<String>,
 }
 
 impl QueueState {
@@ -451,6 +452,19 @@ impl Manager {
         self.inner.header_timeout
     }
 
+    /// Returns and clears any file-cleanup errors reported after a running
+    /// download was canceled or removed.
+    pub fn take_cleanup_errors(&self) -> Vec<String> {
+        std::mem::take(
+            &mut self
+                .inner
+                .state
+                .lock()
+                .expect("queue mutex poisoned")
+                .cleanup_errors,
+        )
+    }
+
     pub fn set_download_speed_limit_bps(
         &self,
         id: DownloadId,
@@ -536,7 +550,7 @@ impl Manager {
 impl ManagerInner {
     #[allow(clippy::too_many_arguments)]
     fn build_download_config(
-        &self,
+        self: &Arc<Self>,
         id: DownloadId,
         request: RequestSpec,
         dir: PathBuf,
@@ -546,6 +560,7 @@ impl ManagerInner {
         chunk_size_override: Option<u64>,
         speed_limit_bps: u64,
     ) -> DownloadConfig {
+        let weak: Weak<Self> = Arc::downgrade(self);
         DownloadConfig {
             id,
             request,
@@ -564,10 +579,32 @@ impl ManagerInner {
             download_speed: SpeedLimiter::new(speed_limit_bps),
             store: Some(self.store.clone()),
             space: Some(self.space.clone()),
+            on_part_created: Some(Arc::new(move |owner, part| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.clear_stale_part_owners(owner, part);
+                }
+            })),
         }
     }
 
-    fn restore_from_store(&self) -> Result<(), CoreError> {
+    /// When `owner` atomically creates a new `.ndpart` file, any other non-running
+    /// row still pointing at that path is stale (its file had already been deleted
+    /// from disk). Clear its path and saved chunks in memory and SQLite so it can
+    /// neither block cleanup nor resume stale chunks into `owner`'s file.
+    fn clear_stale_part_owners(&self, owner: DownloadId, part: &Path) {
+        let st = self.state.lock().expect("queue mutex poisoned");
+        for (&other_id, other) in &st.items {
+            if other_id != owner
+                && other.state != DownloadState::Running
+                && other.state != DownloadState::Done
+                && other.download.part_path().as_deref() == Some(part)
+            {
+                let _ = other.download.clear_unfinished_file(false);
+            }
+        }
+    }
+
+    fn restore_from_store(self: &Arc<Self>) -> Result<(), CoreError> {
         let records = self.store.load_all()?;
         let mut st = self.state.lock().expect("queue mutex poisoned");
         for rec in records {
@@ -585,7 +622,9 @@ impl ManagerInner {
             let restored = RestoredState {
                 target: rec.target,
                 final_path: rec.final_path,
-                part_path: rec.part_path,
+                part_path: (rec.state != DownloadState::Done)
+                    .then_some(rec.part_path)
+                    .flatten(),
                 chunk_size: rec.chunk_size,
                 completed_chunks,
                 is_done: rec.state == DownloadState::Done,
@@ -712,17 +751,24 @@ impl ManagerInner {
                     }
                 };
 
+                let mut cleanup_err = None;
                 if clear_part && let Err(err) = download.clear_unfinished_file(delete_part) {
                     eprintln!("ndownloader: failed to remove unfinished file: {err}");
+                    cleanup_err = Some(format!("Could not delete unfinished file: {err}"));
                 }
                 if let Some(final_path) = final_to_delete
                     && let Err(err) = remove_files(None, Some(&final_path))
                 {
                     eprintln!("ndownloader: failed to remove finished file: {err}");
+                    cleanup_err
+                        .get_or_insert_with(|| format!("Could not delete finished file: {err}"));
                 }
 
                 {
                     let mut st = inner.state.lock().expect("queue mutex poisoned");
+                    if let Some(msg) = cleanup_err {
+                        st.cleanup_errors.push(msg);
+                    }
                     st.active_tasks = st.active_tasks.saturating_sub(1);
                 }
                 inner.wakeup.notify_waiters();

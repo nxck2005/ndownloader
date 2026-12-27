@@ -1240,7 +1240,155 @@ async fn cancel_surfaces_error_when_unfinished_file_cannot_be_deleted() {
         "expected Io error when delete fails, got {err:?}"
     );
 
-    let _ = fs::remove_dir_all(&part);
+    // Part path was kept after the failed delete, so unlocking and calling Remove cleans it up.
+    fs::remove_dir_all(&part).unwrap();
+    fs::write(&part, b"leftover").unwrap();
+    m.remove(id, false).unwrap();
+    assert!(
+        !part.exists(),
+        "Remove should retry deleting the kept .ndpart path"
+    );
+
     quit.cancel();
     let _ = m.wait().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_running_download_surfaces_cleanup_error_and_keeps_part_path_for_remove() {
+    let data = payload(2 * 1024 * 1024);
+    let mut knob = ServerKnob::ranged(data);
+    knob.delay = Duration::from_millis(40);
+    let srv = FakeServer::start_http(knob).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let m = Manager::new(ManagerOptions::with_store(Store::open_in_memory().unwrap())).unwrap();
+    let quit = CancellationToken::new();
+    m.start(quit.clone());
+
+    let id = m
+        .add(add_opts(srv.url("/running-locked.bin"), dir.path()))
+        .unwrap();
+    wait_for_completed_chunk(&m, id).await;
+
+    // While the download is still running, swap the .ndpart path for a non-empty dir
+    // so the background cancel cleanup fails with EISDIR/EPERM.
+    let part = dir.path().join("running-locked.bin.ndpart");
+    fs::remove_file(&part).unwrap();
+    fs::create_dir(&part).unwrap();
+    fs::write(part.join("blocker"), b"x").unwrap();
+
+    m.cancel(id).unwrap();
+    wait_for_state(&m, id, |s| *s == DownloadState::Canceled).await;
+    // Wait briefly for post-state cleanup inside the background task to push its error.
+    let mut errs = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        errs = m.take_cleanup_errors();
+        if !errs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !errs.is_empty(),
+        "background delete failure after canceling a running download must be reported"
+    );
+
+    // Replace the blocker directory with a regular file: Remove must still know the path and delete it.
+    fs::remove_dir_all(&part).unwrap();
+    fs::write(&part, b"leftover").unwrap();
+    m.remove(id, false).unwrap();
+    assert!(
+        !part.exists(),
+        "Remove should delete the .ndpart whose path was preserved after failed cancel cleanup"
+    );
+
+    quit.cancel();
+    let _ = m.wait().await;
+}
+
+#[tokio::test]
+async fn manual_part_delete_then_cancel_or_remove_second_download_never_corrupts_first() {
+    for remove_second in [false, true] {
+        let data = payload(1024 * 1024); // 16 chunks of 64 KiB
+        let mut knob = ServerKnob::ranged(data.clone());
+        knob.delay = Duration::from_millis(20);
+        let srv = FakeServer::start_http(knob).await;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stale-owner.sqlite");
+
+        let store = Store::open(&db_path).unwrap();
+        let m = Manager::new(ManagerOptions::with_store(store.clone())).unwrap();
+        let quit = CancellationToken::new();
+        m.start(quit.clone());
+
+        // 1. Download A makes partial progress and pauses.
+        let id_a = m.add(add_opts(srv.url("/same.bin"), dir.path())).unwrap();
+        wait_for_completed_chunk(&m, id_a).await;
+        m.pause(id_a).unwrap();
+        wait_for_state(&m, id_a, |s| *s == DownloadState::Paused).await;
+
+        let part = dir.path().join("same.bin.ndpart");
+        assert!(part.exists());
+        assert!(
+            !store.load_completed_chunks(id_a).unwrap().is_empty(),
+            "A should have saved chunks before manual delete"
+        );
+
+        // 2. User deletes A's .ndpart by hand.
+        fs::remove_file(&part).unwrap();
+
+        // 3. User adds the same link as B, which creates a fresh `same.bin.ndpart`.
+        let id_b = m.add(add_opts(srv.url("/same.bin"), dir.path())).unwrap();
+        wait_for_completed_chunk(&m, id_b).await;
+
+        // A's stale claim and saved chunks must already be cleared in memory and SQLite.
+        let rec_a = store.load_download(id_a).unwrap().unwrap();
+        assert!(
+            rec_a.part_path.is_none(),
+            "A's stale part_path should be cleared when B creates the file"
+        );
+        assert!(
+            store.load_completed_chunks(id_a).unwrap().is_empty(),
+            "A's stale completed chunks should be cleared in SQLite"
+        );
+
+        // 4. Cancel or remove B: B's .ndpart must actually be removed from disk.
+        if remove_second {
+            m.remove(id_b, false).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while part.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } else {
+            m.cancel(id_b).unwrap();
+            wait_for_state(&m, id_b, |s| *s == DownloadState::Canceled).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while part.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        assert!(
+            !part.exists(),
+            "B's .ndpart must be deleted when B is {} (remove_second={remove_second})",
+            if remove_second { "removed" } else { "canceled" }
+        );
+
+        // 5. Resume A: A must re-download cleanly from scratch and finish byte-exact.
+        srv.state.lock().unwrap().delay = Duration::ZERO;
+        m.resume(id_a).unwrap();
+        wait_for_state(&m, id_a, |s| *s == DownloadState::Done).await;
+
+        let final_path = dir.path().join("same.bin");
+        assert_eq!(
+            fs::read(&final_path).unwrap(),
+            data,
+            "resumed A must be 100% byte-exact (remove_second={remove_second})"
+        );
+        assert!(!part.exists());
+
+        quit.cancel();
+        let _ = m.wait().await;
+    }
 }

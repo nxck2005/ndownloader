@@ -26,6 +26,10 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+/// Called right after a download creates a brand-new `.ndpart` file so a queue
+/// manager can clear any other row's stale claim to that path.
+pub type PartClaimHook = Arc<dyn Fn(DownloadId, &Path) + Send + Sync>;
+
 /// Configuration for a single `Download` transfer.
 #[derive(Clone)]
 pub struct DownloadConfig {
@@ -49,6 +53,7 @@ pub struct DownloadConfig {
     pub download_speed: SpeedLimiter,
     pub store: Option<Store>,
     pub space: Option<SpaceReservations>,
+    pub on_part_created: Option<PartClaimHook>,
 }
 
 impl DownloadConfig {
@@ -71,6 +76,7 @@ impl DownloadConfig {
             download_speed: SpeedLimiter::new(0),
             store: None,
             space: None,
+            on_part_created: None,
         }
     }
 }
@@ -288,21 +294,39 @@ impl Download {
     /// Clears saved progress and optionally deletes the unfinished `.ndpart` file
     /// from disk. The name and size stay for the list. Only call this while the
     /// download is not running.
+    ///
+    /// If deleting from disk fails, saved chunks are still cleared (so a retry
+    /// never resumes stale progress), but `part_path` is kept in memory and
+    /// SQLite so a later Remove can try deleting the file again.
     pub fn clear_unfinished_file(&self, delete_from_disk: bool) -> Result<(), CoreError> {
         let part = {
             let mut m = self.meta.lock().expect("meta mutex poisoned");
-            let part = m.part_path.take();
             m.final_path = None;
             m.completed_chunks.clear();
-            if let Some(store) = &self.cfg.store {
-                let _ = store.clear_unfinished_file(self.cfg.id);
-            }
             self.prog.reset();
             self.prog.stop();
-            part
+            if !delete_from_disk {
+                m.part_path = None;
+                if let Some(store) = &self.cfg.store {
+                    let _ = store.clear_unfinished_file(self.cfg.id);
+                }
+                None
+            } else {
+                if let Some(store) = &self.cfg.store {
+                    let _ = store.clear_completed_chunks(self.cfg.id);
+                }
+                m.part_path.clone()
+            }
         };
-        if delete_from_disk && let Some(part) = part {
+        if let Some(part) = part {
             remove_file_checked(&part)?;
+            let mut m = self.meta.lock().expect("meta mutex poisoned");
+            if m.part_path.as_deref() == Some(part.as_path()) {
+                m.part_path = None;
+                if let Some(store) = &self.cfg.store {
+                    let _ = store.clear_unfinished_file(self.cfg.id);
+                }
+            }
         }
         Ok(())
     }
@@ -399,6 +423,12 @@ impl Download {
         self.meta.lock().expect("meta mutex poisoned").probing = false;
 
         let mut prepared = self.prepare_paths(&target)?;
+
+        if prepared.newly_reserved
+            && let Some(on_claim) = &self.cfg.on_part_created
+        {
+            on_claim(self.cfg.id, &prepared.part);
+        }
 
         // Persist target metadata to SQLite *before* writing bytes into `.ndpart`,
         // so an early crash is always recoverable.

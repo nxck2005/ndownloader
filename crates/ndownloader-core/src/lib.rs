@@ -230,6 +230,8 @@ pub enum CoreError {
     NoSuchDownload(DownloadId),
     #[error("remote content changed (partial file kept; remove and re-add the link to start over)")]
     ContentChanged,
+    #[error("not enough disk space (need {needed} bytes, {available} bytes available)")]
+    NotEnoughSpace { needed: u64, available: u64 },
     #[error("HTTP {status}{}{detail}", if detail.is_empty() { "" } else { ": " })]
     HttpStatus {
         status: u16,

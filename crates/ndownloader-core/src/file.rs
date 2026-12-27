@@ -1,12 +1,16 @@
-//! Cross-platform positioned file I/O for `.ndpart` files.
+//! Cross-platform positioned file I/O, NTFS sparse handling, and disk-space checks
+//! for `.ndpart` files.
 //!
 //! Files are never opened in append mode because positioned concurrent writes
 //! (`pwrite` / `seek_write`) require non-append handles.
 
 use crate::filename::{numbered_path, part_path};
+use crate::{CoreError, DownloadId};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Opens or creates `<filename>.ndpart` for random-access read/write.
 pub fn open_part_file(part_path: &Path) -> io::Result<File> {
@@ -58,9 +62,294 @@ pub fn reserve_part_file(dir: &Path, name: &str) -> io::Result<(PathBuf, PathBuf
     unreachable!("u64 counter exhausted")
 }
 
-/// Preallocates (as a sparse file where supported) so workers can write at any offset.
-pub fn preallocate(file: &File, size: u64) -> io::Result<()> {
-    file.set_len(size)
+/// Marks or unmarks `file` as sparse on Windows NTFS/ReFS (`FSCTL_SET_SPARSE`).
+///
+/// Returns `true` if sparse storage is supported for this file (`true` on Unix
+/// where positioned writes leave holes automatically; on Windows `false` for
+/// filesystems like FAT32/exFAT that do not support sparse files).
+pub fn set_sparse(file: &File, sparse: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::{FILE_SET_SPARSE_BUFFER, FSCTL_SET_SPARSE};
+
+        let buf = FILE_SET_SPARSE_BUFFER { SetSparse: sparse };
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                (&buf as *const FILE_SET_SPARSE_BUFFER).cast::<c_void>(),
+                std::mem::size_of::<FILE_SET_SPARSE_BUFFER>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        ok != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (file, sparse);
+        true
+    }
+}
+
+/// Deletes `path`, treating an already-missing file as `Ok(())` and surfacing
+/// real filesystem errors (such as a locked file on Windows or permission error).
+pub fn remove_file_checked(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Returns the actual disk space currently occupied by `path` (`0` if missing).
+///
+/// For sparse files on NTFS and Unix, this reports allocated bytes rather than
+/// logical file length so free-space accounting never double-counts sparse holes.
+pub fn allocated_size(path: &Path) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GetLastError};
+        use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut high = 0u32;
+        let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+        if low == INVALID_FILE_SIZE && unsafe { GetLastError() } != ERROR_SUCCESS {
+            return fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        }
+        (u64::from(high) << 32) | u64::from(low)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path)
+            .map(|m| m.blocks().saturating_mul(512))
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    }
+}
+
+/// Best-effort query of free bytes available to the current user at `dir`.
+///
+/// Walks up to the nearest existing ancestor when `dir` does not exist yet.
+/// Returns `None` if the OS cannot report free space so callers can carry on.
+pub fn available_space(dir: &Path) -> Option<u64> {
+    let probe = nearest_existing_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        if unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let stat = unsafe { stat.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        let unit = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        #[allow(clippy::unnecessary_cast)]
+        Some((stat.f_bavail as u64).saturating_mul(unit))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let wide: Vec<u16> = probe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_available = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free_available)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = probe;
+        None
+    }
+}
+
+fn nearest_existing_dir(dir: &Path) -> Option<PathBuf> {
+    let mut cur = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    loop {
+        if cur.exists() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+        if cur.as_os_str().is_empty() {
+            return Some(PathBuf::from("."));
+        }
+    }
+}
+
+fn same_volume(a: &Path, b: &Path) -> bool {
+    let (Some(pa), Some(pb)) = (nearest_existing_dir(a), nearest_existing_dir(b)) else {
+        return true;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(&pa), fs::metadata(&pb)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+            _ => true,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let root = |p: &Path| {
+            p.canonicalize()
+                .ok()
+                .or_else(|| Some(p.to_path_buf()))
+                .and_then(|p| match p.components().next()? {
+                    Component::Prefix(pre) => {
+                        Some(pre.as_os_str().to_string_lossy().to_ascii_lowercase())
+                    }
+                    _ => None,
+                })
+        };
+        match (root(&pa), root(&pb)) {
+            (Some(ra), Some(rb)) => ra == rb,
+            _ => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pa, pb);
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SpaceEntry {
+    dir: PathBuf,
+    part: PathBuf,
+    total_size: u64,
+}
+
+/// Shared best-effort disk-space ledger across concurrent downloads so multiple
+/// large downloads cannot together over-commit the free space on one volume.
+#[derive(Clone, Default, Debug)]
+pub struct SpaceReservations {
+    inner: Arc<Mutex<HashMap<DownloadId, SpaceEntry>>>,
+    available_cap: Option<u64>,
+}
+
+/// RAII release handle for one download's disk-space reservation.
+pub struct SpaceGuard {
+    id: DownloadId,
+    inner: Arc<Mutex<HashMap<DownloadId, SpaceEntry>>>,
+}
+
+impl Drop for SpaceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.inner.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
+impl SpaceReservations {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Caps the reported free space to `cap` bytes (used by tests to exercise
+    /// out-of-space handling without filling a real disk).
+    pub fn with_available_cap(cap: u64) -> Self {
+        Self {
+            inner: Arc::default(),
+            available_cap: Some(cap),
+        }
+    }
+
+    /// Checks that `dir` has enough free space for `total_size` minus bytes
+    /// already allocated in `part` and minus what other active downloads on the
+    /// same volume still need, then records this download until the returned
+    /// guard drops.
+    ///
+    /// If the OS cannot report free space, this succeeds and still tracks the
+    /// reservation so subsequent checks stay conservative.
+    pub fn check_and_reserve(
+        &self,
+        id: DownloadId,
+        dir: &Path,
+        part: &Path,
+        total_size: u64,
+    ) -> Result<SpaceGuard, CoreError> {
+        let mut map = self
+            .inner
+            .lock()
+            .expect("space reservations mutex poisoned");
+        let already = allocated_size(part);
+        let needed = total_size.saturating_sub(already);
+
+        let free = available_space(dir).map(|real| match self.available_cap {
+            Some(cap) => real.min(cap),
+            None => real,
+        });
+
+        if let Some(free) = free {
+            let other_reserved: u64 = map
+                .iter()
+                .filter(|&(&other_id, entry)| other_id != id && same_volume(dir, &entry.dir))
+                .map(|(_, entry)| entry.total_size.saturating_sub(allocated_size(&entry.part)))
+                .fold(0u64, u64::saturating_add);
+            let remaining_free = free.saturating_sub(other_reserved);
+            if needed > remaining_free {
+                return Err(CoreError::NotEnoughSpace {
+                    needed,
+                    available: remaining_free,
+                });
+            }
+        }
+
+        map.insert(
+            id,
+            SpaceEntry {
+                dir: dir.to_path_buf(),
+                part: part.to_path_buf(),
+                total_size,
+            },
+        );
+        Ok(SpaceGuard {
+            id,
+            inner: Arc::clone(&self.inner),
+        })
+    }
 }
 
 /// Writes the full buffer at `offset` without mutating any shared file cursor.
@@ -147,7 +436,7 @@ mod tests {
             .map(|i| ((i * 13 + 7) & 0xff) as u8)
             .collect();
         let file = Arc::new(open_part_file(&part).unwrap());
-        preallocate(&file, expected.len() as u64).unwrap();
+        let _ = set_sparse(&file, true);
 
         std::thread::scope(|s| {
             for chunk_idx in 0..8usize {
@@ -161,6 +450,8 @@ mod tests {
         });
 
         file.sync_all().unwrap();
+        assert_eq!(file.metadata().unwrap().len(), expected.len() as u64);
+        let _ = set_sparse(&file, false);
         drop(file);
         let written = atomic_finish_unique(&part, &final_path).unwrap();
 
@@ -188,5 +479,85 @@ mod tests {
 
         drop(f1);
         drop(f2);
+    }
+
+    #[test]
+    fn space_reservations_count_concurrent_downloads_and_already_allocated_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_a = dir.path().join("a.bin.ndpart");
+        let part_b = dir.path().join("b.bin.ndpart");
+        let budget = SpaceReservations::with_available_cap(40 * 1024 * 1024);
+
+        // First 30 MiB download fits in 40 MiB cap.
+        let guard_a = budget
+            .check_and_reserve(DownloadId(1), dir.path(), &part_a, 30 * 1024 * 1024)
+            .unwrap();
+
+        // Second 30 MiB download sees only 10 MiB left and is refused.
+        let err = budget
+            .check_and_reserve(DownloadId(2), dir.path(), &part_b, 30 * 1024 * 1024)
+            .err()
+            .expect("second 30 MiB download should not fit");
+        assert!(matches!(
+            err,
+            CoreError::NotEnoughSpace {
+                needed: 31_457_280,
+                available: 10_485_760
+            }
+        ));
+
+        // Once the first finishes/drops, the second fits.
+        drop(guard_a);
+        let _guard_b = budget
+            .check_and_reserve(DownloadId(2), dir.path(), &part_b, 30 * 1024 * 1024)
+            .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sparse_part_avoids_zero_fill_and_clears_attribute_on_finish() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_SPARSE_FILE, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+        };
+
+        let attrs = |p: &Path| {
+            let wide: Vec<u16> = p
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let a = unsafe { GetFileAttributesW(wide.as_ptr()) };
+            assert_ne!(a, INVALID_FILE_ATTRIBUTES);
+            a
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_final_p, part_sparse, f_sparse) = reserve_part_file(dir.path(), "huge.bin").unwrap();
+        assert!(
+            set_sparse(&f_sparse, true),
+            "NTFS temp volume should support FSCTL_SET_SPARSE"
+        );
+        assert_ne!(attrs(&part_sparse) & FILE_ATTRIBUTE_SPARSE_FILE, 0);
+
+        // Writing 4 KiB at 64 MiB must not allocate 64 MiB of zeros on disk.
+        write_all_at(&f_sparse, &[0xAB; 4096], 64 * 1024 * 1024).unwrap();
+        f_sparse.sync_all().unwrap();
+        let on_disk = allocated_size(&part_sparse);
+        assert!(
+            on_disk < 1024 * 1024,
+            "sparse file allocated {on_disk} bytes for a 4 KiB far-offset write"
+        );
+        drop(f_sparse);
+
+        // A fully written file clears the sparse attribute cleanly.
+        let (final_full, part_full, f_full) = reserve_part_file(dir.path(), "full.bin").unwrap();
+        assert!(set_sparse(&f_full, true));
+        write_all_at(&f_full, &[0xCD; 128 * 1024], 0).unwrap();
+        f_full.sync_all().unwrap();
+        assert!(set_sparse(&f_full, false));
+        drop(f_full);
+        let done = atomic_finish_unique(&part_full, &final_full).unwrap();
+        assert_eq!(attrs(&done) & FILE_ATTRIBUTE_SPARSE_FILE, 0);
     }
 }

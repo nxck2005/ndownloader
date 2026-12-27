@@ -5,6 +5,7 @@ use crate::client::{
     ClientOptions, DEFAULT_HEADER_TIMEOUT, DEFAULT_RETRY_WAITS, DEFAULT_STALL_TIMEOUT,
     DEFAULT_THREADS, Limiter, SpeedLimiter, build_client,
 };
+use crate::file::{SpaceReservations, remove_file_checked};
 use crate::store::{NewDownloadRecord, Store};
 use crate::transfer::{Download, DownloadConfig, RestoredState};
 use crate::{
@@ -12,7 +13,6 @@ use crate::{
 };
 use reqwest::Client;
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,7 @@ pub struct ManagerOptions {
     pub stall_timeout: Duration,
     pub retry_waits: Vec<Duration>,
     pub client: Option<Client>,
+    pub space: Option<SpaceReservations>,
     pub store: Store,
 }
 
@@ -50,6 +51,7 @@ impl ManagerOptions {
             stall_timeout: DEFAULT_STALL_TIMEOUT,
             retry_waits: DEFAULT_RETRY_WAITS.to_vec(),
             client: None,
+            space: None,
             store,
         }
     }
@@ -103,10 +105,25 @@ struct QueueState {
     active_tasks: usize,
 }
 
+impl QueueState {
+    fn part_owned_by_other(&self, exclude: DownloadId, part: &Path) -> bool {
+        self.items.iter().any(|(&other_id, other)| {
+            other_id != exclude && other.download.part_path().as_deref() == Some(part)
+        })
+    }
+
+    fn final_owned_by_other(&self, exclude: DownloadId, final_path: &Path) -> bool {
+        self.items.iter().any(|(&other_id, other)| {
+            other_id != exclude && other.download.info().1.as_deref() == Some(final_path)
+        })
+    }
+}
+
 struct ManagerInner {
     client: Client,
     limiter: Limiter,
     global_speed: SpeedLimiter,
+    space: SpaceReservations,
     store: Store,
     max_active: usize,
     default_threads: usize,
@@ -140,6 +157,7 @@ impl Manager {
             client,
             limiter,
             global_speed,
+            space: opts.space.unwrap_or_default(),
             store: opts.store,
             max_active,
             default_threads,
@@ -299,34 +317,49 @@ impl Manager {
     /// Stops a download terminally and deletes its unfinished file, so a later
     /// `retry` starts from the beginning. `pause` keeps the file.
     pub fn cancel(&self, id: DownloadId) -> Result<(), CoreError> {
-        let cancel_token = {
+        let action = {
             let mut st = self.inner.state.lock().expect("queue mutex poisoned");
-            let item = st.items.get_mut(&id).ok_or(CoreError::NoSuchDownload(id))?;
-            if item.state.is_terminal() {
-                return Ok(());
-            }
-            if item.state == DownloadState::Running {
+            let is_running = {
+                let item = st.items.get(&id).ok_or(CoreError::NoSuchDownload(id))?;
+                if item.state.is_terminal() {
+                    return Ok(());
+                }
+                item.state == DownloadState::Running
+            };
+
+            if is_running {
+                let item = st.items.get_mut(&id).expect("checked above");
                 if let Some(flag) = &item.user_canceled {
                     flag.store(true, Ordering::SeqCst);
                 }
-                item.run_cancel.clone()
+                (item.run_cancel.clone(), None)
             } else {
+                let part = st.items[&id].download.part_path();
+                let delete_disk = part
+                    .as_deref()
+                    .is_some_and(|p| !st.part_owned_by_other(id, p));
+                let item = st.items.get_mut(&id).expect("checked above");
                 item.state = DownloadState::Canceled;
                 self.inner
                     .store
                     .update_state(id, &DownloadState::Canceled)?;
-                item.download.delete_unfinished_file();
-                None
+                (None, Some((Arc::clone(&item.download), delete_disk)))
             }
         };
 
-        if let Some(tok) = cancel_token {
+        if let Some(tok) = action.0 {
             tok.cancel();
             return Ok(());
         }
 
+        let delete_res = if let Some((download, delete_disk)) = action.1 {
+            download.clear_unfinished_file(delete_disk)
+        } else {
+            Ok(())
+        };
+
         self.inner.wakeup.notify_waiters();
-        Ok(())
+        delete_res
     }
 
     /// Removes a download from the queue and SQLite. An unfinished file is always
@@ -353,19 +386,14 @@ impl Manager {
             // Never delete a `.ndpart` file for a completed download (even for
             // legacy rows loaded from older DBs that still stored `part_path`).
             // Nor one that another row now owns, if this one's was deleted by hand.
-            let part = item.download.part_path().filter(|part| {
-                !was_done
-                    && !st
-                        .items
-                        .values()
-                        .any(|other| other.download.part_path().as_ref() == Some(part))
-            });
+            let part = item
+                .download
+                .part_path()
+                .filter(|part| !was_done && !st.part_owned_by_other(id, part));
             let (_, final_path, _) = item.download.info();
-            let final_shared = final_path.as_ref().is_some_and(|fp| {
-                st.items
-                    .values()
-                    .any(|other| other.download.info().1.as_ref() == Some(fp))
-            });
+            let final_shared = final_path
+                .as_deref()
+                .is_some_and(|fp| st.final_owned_by_other(id, fp));
             (
                 was_running,
                 was_done,
@@ -382,15 +410,17 @@ impl Manager {
             tok.cancel();
         }
 
-        if !was_running {
+        let delete_res = if !was_running {
             let completed_path = (delete_files && was_done && !final_shared)
                 .then_some(final_path)
                 .flatten();
-            remove_files(part.as_deref(), completed_path.as_deref());
-        }
+            remove_files(part.as_deref(), completed_path.as_deref())
+        } else {
+            Ok(())
+        };
 
         self.inner.wakeup.notify_waiters();
-        Ok(())
+        delete_res
     }
 
     pub fn set_global_speed_limit_bps(&self, limit_bps: u64) {
@@ -525,6 +555,7 @@ impl ManagerInner {
             global_speed: Some(self.global_speed.clone()),
             download_speed: SpeedLimiter::new(speed_limit_bps),
             store: Some(self.store.clone()),
+            space: Some(self.space.clone()),
         }
     }
 
@@ -645,12 +676,12 @@ impl ManagerInner {
                 };
 
                 // `download.run` has unwound, so its file handles are closed.
-                if next_state == DownloadState::Canceled {
-                    download.delete_unfinished_file();
-                }
-
-                let (removed, delete_finished) = {
+                let (clear_part, delete_part, final_to_delete) = {
                     let mut st = inner.state.lock().expect("queue mutex poisoned");
+                    let part_shared = download
+                        .part_path()
+                        .as_deref()
+                        .is_some_and(|p| st.part_owned_by_other(id, p));
                     if let Some(it) = st.items.get_mut(&id) {
                         it.run_cancel = None;
                         it.user_canceled = None;
@@ -661,24 +692,25 @@ impl ManagerInner {
                             download.clear_cookies();
                         }
                         let _ = inner.store.update_state(id, &next_state);
-                        (false, false)
+                        let is_canceled = next_state == DownloadState::Canceled;
+                        (is_canceled, is_canceled && !part_shared, None)
                     } else {
-                        (true, delete_after_run.load(Ordering::SeqCst))
+                        let delete_finished = delete_after_run.load(Ordering::SeqCst);
+                        let final_path = (delete_finished && completed)
+                            .then(|| download.info().1)
+                            .flatten()
+                            .filter(|fp| !st.final_owned_by_other(id, fp));
+                        (!completed, !completed && !part_shared, final_path)
                     }
                 };
 
-                if removed && !completed {
-                    download.delete_unfinished_file();
+                if clear_part && let Err(err) = download.clear_unfinished_file(delete_part) {
+                    eprintln!("ndownloader: failed to remove unfinished file: {err}");
                 }
-                if delete_finished && completed {
-                    // Never delete `final_path` if another row now owns that path.
-                    let final_path = download.info().1.filter(|fp| {
-                        let st = inner.state.lock().expect("queue mutex poisoned");
-                        !st.items
-                            .values()
-                            .any(|other| other.download.info().1.as_ref() == Some(fp))
-                    });
-                    remove_files(None, final_path.as_deref());
+                if let Some(final_path) = final_to_delete
+                    && let Err(err) = remove_files(None, Some(&final_path))
+                {
+                    eprintln!("ndownloader: failed to remove finished file: {err}");
                 }
 
                 {
@@ -711,11 +743,17 @@ fn summarize_queue(st: &QueueState) -> Result<(), CoreError> {
     }
 }
 
-fn remove_files(part: Option<&Path>, final_path: Option<&Path>) {
-    if let Some(p) = part {
-        let _ = fs::remove_file(p);
+fn remove_files(part: Option<&Path>, final_path: Option<&Path>) -> Result<(), CoreError> {
+    let mut first_err: Option<std::io::Error> = None;
+    for path in [part, final_path].into_iter().flatten() {
+        if let Err(err) = remove_file_checked(path)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
     }
-    if let Some(p) = final_path {
-        let _ = fs::remove_file(p);
+    match first_err {
+        Some(err) => Err(CoreError::Io(err)),
+        None => Ok(()),
     }
 }

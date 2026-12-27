@@ -963,3 +963,284 @@ async fn unvalidated_rotating_redirect_with_changed_size_fails_and_keeps_partial
     cancel.cancel();
     let _ = m.wait().await;
 }
+
+#[tokio::test]
+async fn cancel_and_quit_during_post_stall_retry_wait_and_probe_are_not_stalled() {
+    let data = payload(512 * 1024); // 8 chunks
+    let mut knob = ServerKnob::ranged(data);
+    knob.hang_after = Some(16 * 1024);
+    let srv = FakeServer::start_http(knob).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Cancel during post-stall retry wait -> Canceled + .ndpart deleted.
+    {
+        let mut mopts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+        mopts.stall_timeout = Duration::from_millis(200);
+        mopts.retry_waits = vec![Duration::from_secs(30)];
+        let m = Manager::new(mopts).unwrap();
+        let quit = CancellationToken::new();
+        m.start(quit.clone());
+
+        let mut opts = add_opts(srv.url("/stall-cancel.bin"), dir.path());
+        opts.threads = Some(1);
+        let id = m.add(opts).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if m.snapshot()
+                .into_iter()
+                .find(|r| r.id == id)
+                .is_some_and(|r| r.progress.retry.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let part = dir.path().join("stall-cancel.bin.ndpart");
+        assert!(part.exists());
+
+        m.cancel(id).unwrap();
+        wait_for_state(&m, id, |s| *s == DownloadState::Canceled).await;
+        assert!(!part.exists(), "cancel during retry wait left .ndpart");
+
+        quit.cancel();
+        let _ = m.wait().await;
+    }
+
+    // 2. App quit during post-stall retry wait -> saved as Paused, keeping .ndpart.
+    {
+        let db_path = dir.path().join("stall-quit.sqlite");
+        let mut mopts = ManagerOptions::with_store(Store::open(&db_path).unwrap());
+        mopts.stall_timeout = Duration::from_millis(200);
+        mopts.retry_waits = vec![Duration::from_secs(30)];
+        let m = Manager::new(mopts).unwrap();
+        let quit = CancellationToken::new();
+        m.start(quit.clone());
+
+        let mut opts = add_opts(srv.url("/stall-quit.bin"), dir.path());
+        opts.threads = Some(1);
+        let id = m.add(opts).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if m.snapshot()
+                .into_iter()
+                .find(|r| r.id == id)
+                .is_some_and(|r| r.progress.retry.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        quit.cancel();
+        let _ = m.wait().await;
+        let snap = m.snapshot().into_iter().find(|r| r.id == id).unwrap();
+        assert_eq!(snap.state, DownloadState::Paused);
+        assert!(dir.path().join("stall-quit.bin.ndpart").exists());
+    }
+
+    // 3. Cancel during probe after an earlier stall -> Canceled, not Stalled.
+    {
+        let mut mopts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+        mopts.stall_timeout = Duration::from_millis(200);
+        mopts.retry_waits = Vec::new();
+        let m = Manager::new(mopts).unwrap();
+        let quit = CancellationToken::new();
+        m.start(quit.clone());
+
+        let mut opts = add_opts(srv.url("/stall-then-probe.bin"), dir.path());
+        opts.threads = Some(1);
+        let id = m.add(opts).unwrap();
+        wait_for_state(&m, id, |s| matches!(s, DownloadState::Failed { .. })).await;
+
+        {
+            let mut st = srv.state.lock().unwrap();
+            st.served = 0;
+            st.probe_delay = Duration::from_secs(5);
+        }
+        m.retry(id).unwrap();
+        wait_for_state(&m, id, |s| *s == DownloadState::Running).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        m.cancel(id).unwrap();
+        wait_for_state(&m, id, |s| *s == DownloadState::Canceled).await;
+
+        quit.cancel();
+        let _ = m.wait().await;
+    }
+}
+
+#[tokio::test]
+async fn canceling_paused_row_never_deletes_newer_downloads_part_file() {
+    let data = payload(512 * 1024);
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(25);
+    let srv = FakeServer::start_http(knob).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let m = Manager::new(ManagerOptions::with_store(Store::open_in_memory().unwrap())).unwrap();
+    let quit = CancellationToken::new();
+    m.start(quit.clone());
+
+    let old = m.add(add_opts(srv.url("/same.bin"), dir.path())).unwrap();
+    wait_for_completed_chunk(&m, old).await;
+    m.pause(old).unwrap();
+    wait_for_state(&m, old, |s| *s == DownloadState::Paused).await;
+
+    // User deletes the paused download's .ndpart by hand and starts a new one.
+    let part = dir.path().join("same.bin.ndpart");
+    fs::remove_file(&part).unwrap();
+
+    let newer = m.add(add_opts(srv.url("/same.bin"), dir.path())).unwrap();
+    wait_for_completed_chunk(&m, newer).await;
+    m.pause(newer).unwrap();
+    wait_for_state(&m, newer, |s| *s == DownloadState::Paused).await;
+    assert!(part.exists());
+
+    // Canceling the old row must NOT delete the newer row's live .ndpart.
+    m.cancel(old).unwrap();
+    assert!(part.exists(), "cancel deleted another download's .ndpart");
+
+    srv.state.lock().unwrap().delay = Duration::ZERO;
+    m.resume(newer).unwrap();
+    wait_for_state(&m, newer, |s| *s == DownloadState::Done).await;
+    assert_eq!(fs::read(dir.path().join("same.bin")).unwrap(), data);
+
+    quit.cancel();
+    let _ = m.wait().await;
+}
+
+#[tokio::test]
+async fn concurrent_downloads_share_free_space_budget() {
+    let data = payload(1024 * 1024); // 1 MiB each
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(40);
+    let srv = FakeServer::start_http(knob).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut mopts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+    mopts.max_active = 2;
+    mopts.space = Some(ndownloader_core::file::SpaceReservations::with_available_cap(1_500_000));
+    let m = Manager::new(mopts).unwrap();
+    let quit = CancellationToken::new();
+    m.start(quit.clone());
+
+    let a = m.add(add_opts(srv.url("/first.bin"), dir.path())).unwrap();
+    let b = m.add(add_opts(srv.url("/second.bin"), dir.path())).unwrap();
+    let _ = m.wait().await;
+    quit.cancel();
+
+    let snaps = m.snapshot();
+    let sa = &snaps.iter().find(|r| r.id == a).unwrap().state;
+    let sb = &snaps.iter().find(|r| r.id == b).unwrap().state;
+    let done_count = [sa, sb]
+        .into_iter()
+        .filter(|s| **s == DownloadState::Done)
+        .count();
+    let space_failed = [sa, sb]
+        .into_iter()
+        .filter(|s| matches!(s, DownloadState::Failed { message } if message.contains("not enough disk space")))
+        .count();
+    assert_eq!(done_count, 1, "states: a={sa:?}, b={sb:?}");
+    assert_eq!(space_failed, 1, "states: a={sa:?}, b={sb:?}");
+    assert!(!dir.path().join("first.bin.ndpart").exists());
+    assert!(!dir.path().join("second.bin.ndpart").exists());
+}
+
+#[tokio::test]
+async fn resuming_preallocated_v0_5_1_partial_file_finishes_byte_exact() {
+    let data = payload(512 * 1024); // 8 chunks of 64 KiB
+    let srv = FakeServer::start_http(ServerKnob::ranged(data.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("v051.sqlite");
+    let final_path = dir.path().join("legacy.bin");
+    let part = part_path(&final_path);
+
+    // Build an unfinished v0.5.1 state: full-length non-sparse preallocated .ndpart
+    // with chunk 0 written (writes real blocks on Unix too, matching Windows NTFS v0.5.1).
+    let mut prealloc = vec![0u8; data.len()];
+    prealloc[..64 * 1024].copy_from_slice(&data[..64 * 1024]);
+    fs::write(&part, &prealloc).unwrap();
+
+    let store = Store::open(&db_path).unwrap();
+    let id = store
+        .insert_download(&ndownloader_core::store::NewDownloadRecord {
+            package_id: None,
+            category: ndownloader_core::Category::General,
+            request: RequestSpec::new(srv.url("/legacy.bin")),
+            dir: dir.path().to_path_buf(),
+            threads: 4,
+            chunk_size_override: Some(64 * 1024),
+            speed_limit_bps: 0,
+        })
+        .unwrap();
+    store
+        .save_resolved_target(
+            id,
+            &ndownloader_core::DownloadTarget {
+                resolved_url: srv.url("/legacy.bin"),
+                filename: "legacy.bin".into(),
+                size: Some(data.len() as u64),
+                resumable: true,
+                validator: Some("\"v1\"".into()),
+            },
+            &final_path,
+            &part,
+            Some(64 * 1024),
+            ndownloader_core::Category::General,
+        )
+        .unwrap();
+    store.mark_chunks_complete(id, &[0]).unwrap();
+    store.update_state(id, &DownloadState::Paused).unwrap();
+    drop(store);
+
+    // Even with a tight free-space cap (< file size), the already-allocated v0.5.1
+    // file needs 0 extra bytes and resumes cleanly to byte-exact completion.
+    let mut mopts = ManagerOptions::with_store(Store::open(&db_path).unwrap());
+    mopts.space = Some(ndownloader_core::file::SpaceReservations::with_available_cap(64 * 1024));
+    let m = Manager::new(mopts).unwrap();
+    let quit = CancellationToken::new();
+    m.start(quit.clone());
+    m.resume(id).unwrap();
+    wait_for_state(&m, id, |s| *s == DownloadState::Done).await;
+    quit.cancel();
+    let _ = m.wait().await;
+
+    assert_eq!(fs::read(&final_path).unwrap(), data);
+    assert!(!part.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_surfaces_error_when_unfinished_file_cannot_be_deleted() {
+    let data = payload(1024 * 1024);
+    let mut knob = ServerKnob::ranged(data);
+    knob.delay = Duration::from_millis(30);
+    let srv = FakeServer::start_http(knob).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let m = Manager::new(ManagerOptions::with_store(Store::open_in_memory().unwrap())).unwrap();
+    let quit = CancellationToken::new();
+    m.start(quit.clone());
+
+    let id = m.add(add_opts(srv.url("/locked.bin"), dir.path())).unwrap();
+    wait_for_completed_chunk(&m, id).await;
+    m.pause(id).unwrap();
+    wait_for_state(&m, id, |s| *s == DownloadState::Paused).await;
+
+    // Replace the .ndpart path with a non-empty directory so `remove_file` fails with EISDIR/EPERM.
+    let part = dir.path().join("locked.bin.ndpart");
+    fs::remove_file(&part).unwrap();
+    fs::create_dir(&part).unwrap();
+    fs::write(part.join("blocker"), b"x").unwrap();
+
+    let err = m.cancel(id).unwrap_err();
+    assert!(
+        matches!(err, ndownloader_core::CoreError::Io(_)),
+        "expected Io error when delete fails, got {err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&part);
+    quit.cancel();
+    let _ = m.wait().await;
+}

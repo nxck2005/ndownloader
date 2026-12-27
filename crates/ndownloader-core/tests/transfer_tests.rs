@@ -1019,3 +1019,43 @@ async fn url_login_sent_on_same_origin_percent_decoded_and_not_leaked_cross_orig
         );
     }
 }
+
+#[tokio::test]
+async fn truncated_part_file_on_disk_fails_before_rename() {
+    let data = payload(256 * 1024); // 4 chunks of 64 KiB
+    let srv = FakeServer::start_http(ServerKnob::ranged(data.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let final_path = dir.path().join("trunc.bin");
+    let part = part_path(&final_path);
+
+    // Seed a restored download claiming the final chunk (index 3) is already done,
+    // while the .ndpart on disk is empty (0 bytes). After chunks 0..2 are written,
+    // `prog.done()` == 256 KiB, but the file on disk is only 192 KiB -> must fail!
+    fs::write(&part, b"").unwrap();
+    let restored = ndownloader_core::transfer::RestoredState {
+        target: Some(ndownloader_core::DownloadTarget {
+            resolved_url: srv.url("/trunc.bin"),
+            filename: "trunc.bin".into(),
+            size: Some(data.len() as u64),
+            resumable: true,
+            validator: Some("\"v1\"".into()),
+        }),
+        final_path: Some(final_path.clone()),
+        part_path: Some(part.clone()),
+        chunk_size: Some(64 * 1024),
+        completed_chunks: [3].into_iter().collect(),
+        is_done: false,
+    };
+
+    let d = Download::with_restored(
+        test_config(1, srv.url("/trunc.bin"), dir.path()),
+        Some(restored),
+    );
+    let err = d.run(CancellationToken::new()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Transfer(ref msg) if msg.contains("file length mismatch on disk")),
+        "expected on-disk file length mismatch error, got {err:?}"
+    );
+    assert!(!final_path.exists(), "truncated file must never be renamed");
+    assert!(part.exists());
+}

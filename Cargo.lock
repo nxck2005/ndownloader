@@ -4699,6 +4699,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "rcgen",
  "reqwest 0.13.5",
  "rusqlite",
@@ -4712,6 +4713,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

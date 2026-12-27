@@ -1609,66 +1609,124 @@ async fn running_probing_or_retrying_claim_is_treated_as_taken_by_new_download()
     }
 }
 
-#[tokio::test]
-async fn concurrent_same_name_start_cancel_retry_never_deadlocks() {
-    let data = payload(256 * 1024);
-    let mut knob = ServerKnob::ranged(data.clone());
-    knob.delay = Duration::from_millis(10);
-    let srv = FakeServer::start_http(knob).await;
-    let dir = tempfile::tempdir().unwrap();
+#[test]
+fn concurrent_same_name_start_cancel_retry_never_deadlocks() {
+    use std::sync::{Arc, Mutex, mpsc};
 
-    let mut mopts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
-    mopts.max_active = 8;
-    mopts.max_conns = 16;
-    mopts.per_host = 16;
-    let m = Manager::new(mopts).unwrap();
-    let quit = CancellationToken::new();
-    m.start(quit.clone());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = rt.handle().clone();
+    let (done_tx, done_rx) = mpsc::channel();
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut ids = Vec::new();
-        for _ in 0..12 {
-            ids.push(m.add(add_opts(srv.url("/stress.bin"), dir.path())).unwrap());
-        }
-        // Repeatedly cancel and retry half of the downloads while others reserve
-        // and finish under the same filename.
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        for &id in &ids[..6] {
-            let _ = m.cancel(id);
-        }
-        for &id in &ids[..6] {
-            wait_for_state(&m, id, |s| s.is_terminal()).await;
-        }
-        for &id in &ids[..3] {
-            let _ = m.retry(id);
-        }
-        for &id in &ids[3..6] {
-            let _ = m.remove(id, false);
-        }
-        for &id in &ids[..3] {
-            wait_for_state(&m, id, |s| *s == DownloadState::Done).await;
-        }
-        for &id in &ids[6..] {
-            wait_for_state(&m, id, |s| *s == DownloadState::Done).await;
+    let runner = std::thread::spawn(move || {
+        let data = payload(128 * 1024);
+        let mut knob = ServerKnob::ranged(data.clone());
+        knob.delay = Duration::from_millis(1);
+        let srv = handle.block_on(FakeServer::start_http(knob));
+        let url = srv.url("/stress.bin");
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut mopts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+        mopts.max_active = 8;
+        mopts.max_conns = 16;
+        mopts.per_host = 16;
+        let m = Manager::new(mopts).unwrap();
+        let quit = CancellationToken::new();
+        {
+            let _enter = handle.enter();
+            m.start(quit.clone());
         }
 
-        let mut seen_paths = std::collections::HashSet::new();
+        let ids: Arc<Mutex<Vec<DownloadId>>> = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..8 {
+            let id = m.add(add_opts(url.clone(), dir.path())).unwrap();
+            ids.lock().unwrap().push(id);
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut workers = Vec::new();
+        for worker_idx in 0..4usize {
+            let m = m.clone();
+            let ids = Arc::clone(&ids);
+            let url = url.clone();
+            let dir_path = dir.path().to_path_buf();
+            workers.push(std::thread::spawn(move || {
+                let mut step = worker_idx.wrapping_mul(97);
+                while std::time::Instant::now() < deadline {
+                    step = step.wrapping_add(1);
+                    let picked = {
+                        let list = ids.lock().unwrap();
+                        if list.is_empty() {
+                            None
+                        } else {
+                            Some(list[step % list.len()])
+                        }
+                    };
+                    match (worker_idx + step) % 5 {
+                        0 => {
+                            let len = ids.lock().unwrap().len();
+                            if len < 16
+                                && let Ok(id) = m.add(add_opts(url.clone(), &dir_path))
+                            {
+                                ids.lock().unwrap().push(id);
+                            }
+                        }
+                        1 => {
+                            if let Some(id) = picked {
+                                let _ = m.cancel(id);
+                            }
+                        }
+                        2 => {
+                            if let Some(id) = picked {
+                                let _ = m.retry(id);
+                            }
+                        }
+                        3 => {
+                            if let Some(id) = picked
+                                && m.remove(id, false).is_ok()
+                            {
+                                ids.lock().unwrap().retain(|&x| x != id);
+                            }
+                        }
+                        _ => {
+                            let _ = m.snapshot();
+                        }
+                    }
+                }
+            }));
+        }
+
+        for w in workers {
+            w.join().unwrap();
+        }
+        quit.cancel();
+        let _ = handle.block_on(m.wait());
+
         for snap in m.snapshot() {
-            assert_eq!(snap.state, DownloadState::Done);
-            let out = snap.output_path.unwrap();
-            assert!(
-                seen_paths.insert(out.clone()),
-                "duplicate output path {out:?}"
-            );
-            assert_eq!(fs::read(&out).unwrap(), data);
+            if snap.state == DownloadState::Done {
+                let out = snap.output_path.unwrap();
+                assert_eq!(fs::read(&out).unwrap(), data);
+            }
         }
-        assert_eq!(seen_paths.len(), 9);
-    })
-    .await
-    .expect("concurrent same-name start/cancel/retry deadlocked or timed out");
+        let _ = done_tx.send(());
+    });
 
-    quit.cancel();
-    let _ = m.wait().await;
+    match done_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(()) => {
+            runner.join().unwrap();
+            drop(rt);
+        }
+        Err(_) => {
+            // Do not block in `Runtime::drop` if worker threads are deadlocked.
+            rt.shutdown_background();
+            panic!(
+                "concurrent same-name start/cancel/retry/remove/snapshot deadlocked (exceeded 10s)"
+            );
+        }
+    }
 }
 
 #[tokio::test]

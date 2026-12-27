@@ -1280,16 +1280,8 @@ async fn cancel_running_download_surfaces_cleanup_error_and_keeps_part_path_for_
 
     m.cancel(id).unwrap();
     wait_for_state(&m, id, |s| *s == DownloadState::Canceled).await;
-    // Wait briefly for post-state cleanup inside the background task to push its error.
-    let mut errs = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        errs = m.take_cleanup_errors();
-        if !errs.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // Cleanup now finishes before transitioning to Canceled, so the error is ready immediately.
+    let errs = m.take_cleanup_errors();
     assert!(
         !errs.is_empty(),
         "background delete failure after canceling a running download must be reported"
@@ -1702,6 +1694,11 @@ fn concurrent_same_name_start_cancel_retry_never_deadlocks() {
         for w in workers {
             w.join().unwrap();
         }
+        // Guarantee at least one file completes even on slow runners where the
+        // hammer threads canceled every download during the 2-second burst.
+        let final_id = m.add(add_opts(url, dir.path())).unwrap();
+        handle.block_on(wait_for_state(&m, final_id, |s| *s == DownloadState::Done));
+
         quit.cancel();
         let _ = handle.block_on(m.wait());
 
@@ -1845,4 +1842,79 @@ async fn startup_deduplicates_legacy_shared_part_path_for_cancel_and_resume() {
         quit.cancel();
         let _ = m.wait().await;
     }
+}
+
+#[tokio::test]
+async fn cancel_then_retry_and_cancel_remove_readd_finish_without_cleanup_race() {
+    let data = payload(1024 * 1024); // 16 chunks of 64 KiB so it never finishes before cancel
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(20);
+    let srv = FakeServer::start_http(knob).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let m = Manager::new(ManagerOptions::with_store(Store::open_in_memory().unwrap())).unwrap();
+    let quit = CancellationToken::new();
+    m.start(quit.clone());
+
+    // 1. Cancel then immediate Retry: `.ndpart` must already be deleted the instant
+    // state reaches `Canceled`, so Retry never races with the previous cancel cleanup.
+    for round in 0..6 {
+        srv.state.lock().unwrap().delay = Duration::from_millis(20);
+        let name = format!("/retry-race-{round}.bin");
+        let part = dir.path().join(format!("retry-race-{round}.bin.ndpart"));
+        let id = m.add(add_opts(srv.url(&name), dir.path())).unwrap();
+        wait_for_completed_chunk(&m, id).await;
+        assert!(part.exists());
+
+        m.cancel(id).unwrap();
+        wait_for_state(&m, id, |s| *s == DownloadState::Canceled).await;
+        assert!(
+            !part.exists(),
+            ".ndpart must already be deleted before state becomes Canceled"
+        );
+
+        srv.state.lock().unwrap().delay = Duration::ZERO;
+        m.retry(id).unwrap();
+        wait_for_state(&m, id, |s| *s == DownloadState::Done).await;
+        let out = m
+            .snapshot()
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .output_path
+            .unwrap();
+        assert_eq!(fs::read(&out).unwrap(), data);
+    }
+
+    // 2. Cancel, immediate Remove (while still Running/cleaning up), then Add again:
+    // only one cleanup deletes the old `.ndpart`, and the new download finishes byte-exact.
+    for round in 0..6 {
+        srv.state.lock().unwrap().delay = Duration::from_millis(20);
+        let name = format!("/readd-race-{round}.bin");
+        let id1 = m.add(add_opts(srv.url(&name), dir.path())).unwrap();
+        wait_for_completed_chunk(&m, id1).await;
+
+        srv.state.lock().unwrap().delay = Duration::ZERO;
+        m.cancel(id1).unwrap();
+        m.remove(id1, false).unwrap();
+        let id2 = m.add(add_opts(srv.url(&name), dir.path())).unwrap();
+
+        wait_for_state(&m, id2, |s| *s == DownloadState::Done).await;
+        let out = m
+            .snapshot()
+            .into_iter()
+            .find(|r| r.id == id2)
+            .unwrap()
+            .output_path
+            .unwrap();
+        assert_eq!(fs::read(&out).unwrap(), data);
+    }
+
+    assert!(
+        m.take_cleanup_errors().is_empty(),
+        "concurrent cancel/remove must not trigger double-delete cleanup errors"
+    );
+
+    quit.cancel();
+    let _ = m.wait().await;
 }

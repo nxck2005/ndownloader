@@ -769,31 +769,37 @@ impl ManagerInner {
                 };
 
                 // `download.run` has unwound, so its file handles are closed.
-                let (clear_part, delete_part, final_to_delete) = {
+                // If a still-present row ended as `Canceled`, keep it `Running`
+                // until its `.ndpart` is deleted below so `remove()`, `retry()`,
+                // and other downloads cannot race with the delete.
+                let (defer_canceled, clear_part, delete_part, final_to_delete) = {
                     let mut st = inner.state.lock().expect("queue mutex poisoned");
                     let part_shared = download
                         .part_path()
                         .as_deref()
                         .is_some_and(|p| st.part_owned_by_other(id, p));
                     if let Some(it) = st.items.get_mut(&id) {
-                        it.run_cancel = None;
-                        it.user_canceled = None;
-                        it.delete_after_run = None;
-                        it.state = next_state.clone();
-                        if next_state == DownloadState::Done {
-                            it.request.cookies = None;
-                            download.clear_cookies();
+                        if next_state == DownloadState::Canceled {
+                            (true, true, !part_shared, None)
+                        } else {
+                            it.run_cancel = None;
+                            it.user_canceled = None;
+                            it.delete_after_run = None;
+                            it.state = next_state.clone();
+                            if next_state == DownloadState::Done {
+                                it.request.cookies = None;
+                                download.clear_cookies();
+                            }
+                            let _ = inner.store.update_state(id, &next_state);
+                            (false, false, false, None)
                         }
-                        let _ = inner.store.update_state(id, &next_state);
-                        let is_canceled = next_state == DownloadState::Canceled;
-                        (is_canceled, is_canceled && !part_shared, None)
                     } else {
                         let delete_finished = delete_after_run.load(Ordering::SeqCst);
                         let final_path = (delete_finished && completed)
                             .then(|| download.info().1)
                             .flatten()
                             .filter(|fp| !st.final_owned_by_other(id, fp));
-                        (!completed, !completed && !part_shared, final_path)
+                        (false, !completed, !completed && !part_shared, final_path)
                     }
                 };
 
@@ -821,6 +827,13 @@ impl ManagerInner {
 
                 {
                     let mut st = inner.state.lock().expect("queue mutex poisoned");
+                    if defer_canceled && let Some(it) = st.items.get_mut(&id) {
+                        it.run_cancel = None;
+                        it.user_canceled = None;
+                        it.delete_after_run = None;
+                        it.state = DownloadState::Canceled;
+                        let _ = inner.store.update_state(id, &DownloadState::Canceled);
+                    }
                     if let Some(msg) = cleanup_err {
                         st.cleanup_errors.push(msg);
                     }

@@ -38,6 +38,9 @@ pub struct AppSettings {
     pub global_speed_limit_bps: u64,
     pub force_http1: bool,
     pub minimize_to_tray: bool,
+    /// Only used by copies that were installed with the Windows installer.
+    #[serde(default = "on")]
+    pub auto_update: bool,
     #[serde(default)]
     pub clipboard_monitor: bool,
     #[serde(default)]
@@ -52,6 +55,10 @@ pub struct AppSettings {
     pub chromium_connected: bool,
 }
 
+fn on() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -61,6 +68,7 @@ impl Default for AppSettings {
             global_speed_limit_bps: 0,
             force_http1: true,
             minimize_to_tray: true,
+            auto_update: true,
             clipboard_monitor: false,
             list_layout: ListLayout::default(),
             theme: ThemeChoice::default(),
@@ -470,6 +478,19 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets a deleted unfinished file, whose path another download may now use.
+    pub fn clear_unfinished_file(&self, id: DownloadId) -> Result<(), CoreError> {
+        self.clear_completed_chunks(id)?;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE downloads
+             SET part_path = NULL, final_path = NULL, updated_at_ms = ?1
+             WHERE id = ?2",
+            params![now_ms(), id.0],
+        )?;
+        Ok(())
+    }
+
     /// Resets target paths and chunk map when retrying an already-completed
     /// download so the fresh attempt probes again and forks into a new filename.
     pub fn reset_for_fresh_download(&self, id: DownloadId) -> Result<(), CoreError> {
@@ -746,6 +767,7 @@ mod tests {
             global_speed_limit_bps: 2_500_000,
             force_http1: false,
             minimize_to_tray: false,
+            auto_update: false,
             clipboard_monitor: true,
             list_layout: ListLayout::Compact,
             theme: ThemeChoice::Dark,
@@ -777,5 +799,6 @@ mod tests {
         assert_eq!(loaded.max_active, 7);
         assert_eq!(loaded.list_layout, ListLayout::Roomy);
         assert_eq!(loaded.theme, ThemeChoice::System);
+        assert!(loaded.auto_update);
     }
 }

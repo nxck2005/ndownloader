@@ -176,8 +176,11 @@ async fn manager_pause_frees_slot_cancel_and_retry_work_and_done_retry_forks() {
     srv.state.lock().unwrap().delay = Duration::from_millis(30);
     let third = m.add(add_opts(srv.url("/third.bin"), dir.path())).unwrap();
     wait_for_bytes(&m, third).await;
+    let third_part = dir.path().join("third.bin.ndpart");
+    assert!(third_part.exists());
     m.cancel(third).unwrap();
     wait_for_state(&m, third, |s| *s == DownloadState::Canceled).await;
+    assert!(!third_part.exists(), "cancel left the unfinished file");
 
     srv.state.lock().unwrap().delay = Duration::ZERO;
     m.retry(third).unwrap();
@@ -413,6 +416,50 @@ async fn remove_running_from_outside_tokio_cleans_only_its_own_files_without_clo
     assert_eq!(fs::read(&paused_final).unwrap(), b"keep me");
 
     cancel.cancel();
+}
+
+#[tokio::test]
+async fn canceled_and_removed_downloads_free_their_space_but_never_touch_a_newer_download() {
+    let mut knob = ServerKnob::ranged(payload(1024 * 1024));
+    knob.delay = Duration::from_millis(30);
+    let srv = FakeServer::start_http(knob).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("queue.sqlite");
+    let part = dir.path().join("movie.bin.ndpart");
+    let start = || {
+        let m = Manager::new(ManagerOptions::with_store(Store::open(&db_path).unwrap())).unwrap();
+        let cancel = CancellationToken::new();
+        m.start(cancel.clone());
+        (m, cancel)
+    };
+
+    // Cancel a paused download, then download the same file again.
+    let (m, quit) = start();
+    let old = m.add(add_opts(srv.url("/movie.bin"), dir.path())).unwrap();
+    wait_for_bytes(&m, old).await;
+    m.pause(old).unwrap();
+    wait_for_state(&m, old, |s| *s == DownloadState::Paused).await;
+    assert!(part.exists());
+    m.cancel(old).unwrap();
+    assert!(!part.exists());
+    let new = m.add(add_opts(srv.url("/movie.bin"), dir.path())).unwrap();
+    wait_for_completed_chunk(&m, new).await;
+    m.pause(new).unwrap();
+    wait_for_state(&m, new, |s| *s == DownloadState::Paused).await;
+    assert!(part.exists());
+    quit.cancel();
+    let _ = m.wait().await;
+    drop(m);
+
+    // The old row must not claim the new download's file, also after a restart.
+    let (m, quit) = start();
+    m.remove(old, true).unwrap();
+    assert!(part.exists());
+
+    // Removing an unfinished download frees its space without being asked to.
+    m.remove(new, false).unwrap();
+    assert!(!part.exists());
+    quit.cancel();
 }
 
 #[tokio::test]

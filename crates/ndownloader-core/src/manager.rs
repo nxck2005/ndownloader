@@ -296,8 +296,8 @@ impl Manager {
         Ok(())
     }
 
-    /// Stops a download terminally while keeping its `.ndpart` and SQLite chunks
-    /// intact so a later `retry` can resume it.
+    /// Stops a download terminally and deletes its unfinished file, so a later
+    /// `retry` starts from the beginning. `pause` keeps the file.
     pub fn cancel(&self, id: DownloadId) -> Result<(), CoreError> {
         let cancel_token = {
             let mut st = self.inner.state.lock().expect("queue mutex poisoned");
@@ -315,6 +315,7 @@ impl Manager {
                 self.inner
                     .store
                     .update_state(id, &DownloadState::Canceled)?;
+                item.download.delete_unfinished_file();
                 None
             }
         };
@@ -328,8 +329,9 @@ impl Manager {
         Ok(())
     }
 
-    /// Removes a download from the queue and SQLite, optionally deleting its
-    /// `.ndpart` and (only if completed) finished output file from disk.
+    /// Removes a download from the queue and SQLite. An unfinished file is always
+    /// deleted, since nothing can resume it any more. `delete_files` also deletes
+    /// the finished file.
     ///
     /// Safe to call from any thread, including outside a Tokio runtime.
     pub fn remove(&self, id: DownloadId, delete_files: bool) -> Result<(), CoreError> {
@@ -350,11 +352,14 @@ impl Manager {
             let cancel_token = item.run_cancel;
             // Never delete a `.ndpart` file for a completed download (even for
             // legacy rows loaded from older DBs that still stored `part_path`).
-            let part = if was_done {
-                None
-            } else {
-                item.download.part_path()
-            };
+            // Nor one that another row now owns, if this one's was deleted by hand.
+            let part = item.download.part_path().filter(|part| {
+                !was_done
+                    && !st
+                        .items
+                        .values()
+                        .any(|other| other.download.part_path().as_ref() == Some(part))
+            });
             let (_, final_path, _) = item.download.info();
             let final_shared = final_path.as_ref().is_some_and(|fp| {
                 st.items
@@ -377,8 +382,10 @@ impl Manager {
             tok.cancel();
         }
 
-        if delete_files && !was_running {
-            let completed_path = (was_done && !final_shared).then_some(final_path).flatten();
+        if !was_running {
+            let completed_path = (delete_files && was_done && !final_shared)
+                .then_some(final_path)
+                .flatten();
             remove_files(part.as_deref(), completed_path.as_deref());
         }
 
@@ -637,7 +644,12 @@ impl ManagerInner {
                     },
                 };
 
-                let should_delete = {
+                // `download.run` has unwound, so its file handles are closed.
+                if next_state == DownloadState::Canceled {
+                    download.delete_unfinished_file();
+                }
+
+                let (removed, delete_finished) = {
                     let mut st = inner.state.lock().expect("queue mutex poisoned");
                     if let Some(it) = st.items.get_mut(&id) {
                         it.run_cancel = None;
@@ -649,28 +661,24 @@ impl ManagerInner {
                             download.clear_cookies();
                         }
                         let _ = inner.store.update_state(id, &next_state);
-                        false
+                        (false, false)
                     } else {
-                        delete_after_run.load(Ordering::SeqCst)
+                        (true, delete_after_run.load(Ordering::SeqCst))
                     }
                 };
 
-                if should_delete {
-                    // Read paths after `download.run` has unwound and closed handles.
-                    // Never delete `.ndpart` for a finished download, and never delete
-                    // `final_path` if another row now owns that path.
-                    let part = if completed {
-                        None
-                    } else {
-                        download.part_path()
-                    };
-                    let final_path = completed.then(|| download.info().1).flatten().filter(|fp| {
+                if removed && !completed {
+                    download.delete_unfinished_file();
+                }
+                if delete_finished && completed {
+                    // Never delete `final_path` if another row now owns that path.
+                    let final_path = download.info().1.filter(|fp| {
                         let st = inner.state.lock().expect("queue mutex poisoned");
                         !st.items
                             .values()
                             .any(|other| other.download.info().1.as_ref() == Some(fp))
                     });
-                    remove_files(part.as_deref(), final_path.as_deref());
+                    remove_files(None, final_path.as_deref());
                 }
 
                 {

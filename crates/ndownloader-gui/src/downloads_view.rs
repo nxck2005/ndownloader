@@ -1,7 +1,7 @@
 //! Downloads page: the roomy list, the compact table, and the empty screen.
 
 use crate::app::{AppShell, NavSection, on_click_open, page_title};
-use crate::dialogs::{open_remove_dialog, open_speed_limit_dialog};
+use crate::dialogs::{open_cancel_dialog, open_remove_dialog, open_speed_limit_dialog};
 use crate::format::{
     count_of, display_name, human_bytes, human_duration_secs, human_eta, human_rate, is_connecting,
     progress_fraction, status_text,
@@ -511,6 +511,12 @@ fn row_menu(menu: PopupMenu, shell: &Entity<AppShell>, id: DownloadId, cx: &App)
             .icon(name)
             .on_click(move |_, _, cx| shell.update(cx, |s, cx| act(s, id, cx)))
     };
+    let (cancel_shell, cancel_row) = (shell.clone(), row.clone());
+    let cancel = PopupMenuItem::new("Cancel")
+        .icon(IconName::X)
+        .on_click(move |_, window, cx| {
+            open_cancel_dialog(cancel_shell.clone(), cancel_row.clone(), window, cx);
+        });
     let menu = match row.state {
         DownloadState::Done => menu
             .item(item(
@@ -524,10 +530,10 @@ fn row_menu(menu: PopupMenu, shell: &Entity<AppShell>, id: DownloadId, cx: &App)
         }
         DownloadState::Paused => menu
             .item(item("Resume", IconName::Play, AppShell::toggle_pause))
-            .item(item("Cancel", IconName::X, AppShell::cancel)),
+            .item(cancel),
         _ => menu
             .item(item("Pause", IconName::Pause, AppShell::toggle_pause))
-            .item(item("Cancel", IconName::X, AppShell::cancel)),
+            .item(cancel),
     };
 
     let url = row.request.url.clone();

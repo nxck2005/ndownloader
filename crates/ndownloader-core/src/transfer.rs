@@ -272,6 +272,22 @@ impl Download {
         self.prog.set_total(None);
     }
 
+    /// Deletes the unfinished file and its saved progress. The name and size stay
+    /// for the list. Only call this while the download is not running.
+    pub fn delete_unfinished_file(&self) {
+        let mut m = self.meta.lock().expect("meta mutex poisoned");
+        if let Some(part) = m.part_path.take() {
+            let _ = std::fs::remove_file(part);
+        }
+        m.final_path = None;
+        m.completed_chunks.clear();
+        if let Some(store) = &self.cfg.store {
+            let _ = store.clear_unfinished_file(self.cfg.id);
+        }
+        self.prog.reset();
+        self.prog.stop();
+    }
+
     /// Stops an active resumable or probing download cleanly: workers unwind,
     /// limiter tokens are released, progress is persisted, and `run` returns `CoreError::Paused`.
     pub fn pause(&self) -> Result<(), CoreError> {

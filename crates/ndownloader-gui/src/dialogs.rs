@@ -23,7 +23,9 @@ use gpui_kit::{
 use ndownloader_core::grabber::extract_urls;
 use ndownloader_core::probe::same_origin;
 use ndownloader_core::store::home_dir;
-use ndownloader_core::{Category, DownloadId, DownloadSnapshot, PackageId, RequestSpec};
+use ndownloader_core::{
+    Category, DownloadId, DownloadSnapshot, DownloadState, PackageId, RequestSpec,
+};
 use ndownloader_ipc::BrowserCapture;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -232,13 +234,16 @@ fn error_line(error: &ErrorSlot, p: &Palette) -> Option<Div> {
 
 /// Cancel and one main button, which runs the dialog's `on_ok`.
 fn footer(cancel_id: &'static str, confirm: Button) -> DialogFooter {
+    footer_with_dismiss(Button::new(cancel_id).label("Cancel"), confirm)
+}
+
+fn footer_with_dismiss(dismiss: Button, confirm: Button) -> DialogFooter {
     DialogFooter::new()
         .child(
             // The kit stretches both to equal halves unless something holds them.
-            div().flex_none().child(
-                DialogClose::new()
-                    .child(Button::new(cancel_id).outline().h(px(36.)).label("Cancel")),
-            ),
+            div()
+                .flex_none()
+                .child(DialogClose::new().child(dismiss.outline().h(px(36.)))),
         )
         .child(
             div()
@@ -546,7 +551,46 @@ pub fn open_speed_limit_dialog(
     });
 }
 
-/// Asks before removing a download, with the choice to delete its file too.
+/// Asks before cancelling, since that throws away what has arrived so far.
+pub fn open_cancel_dialog(
+    shell: Entity<AppShell>,
+    row: DownloadSnapshot,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let name = display_name(&row);
+    let id = row.id;
+
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let p = Palette::of(cx);
+        let shell_ok = shell.clone();
+
+        framed(dialog, 460., &p)
+            .title(heading(
+                IconName::X,
+                "Cancel download".into(),
+                name.clone(),
+                &p,
+            ))
+            .child(
+                div()
+                    .text_color(p.fg2)
+                    .child("This deletes the unfinished file. Pause it to carry on later."),
+            )
+            .footer(footer_with_dismiss(
+                Button::new("cancel-dismiss").label("Keep it"),
+                Button::new("cancel-confirm")
+                    .danger()
+                    .label("Cancel download"),
+            ))
+            .on_ok(move |_, _, cx| {
+                shell_ok.update(cx, |s, cx| s.cancel(id, cx));
+                true
+            })
+    });
+}
+
+/// Asks before removing a download, with the choice to delete a finished file too.
 pub fn open_remove_dialog(
     shell: Entity<AppShell>,
     row: DownloadSnapshot,
@@ -556,10 +600,11 @@ pub fn open_remove_dialog(
     let delete_files = Rc::new(Cell::new(false));
     let name = display_name(&row);
     let id = row.id;
-    let note = if row.state.is_terminal() {
+    let done = row.state == DownloadState::Done;
+    let note = if done {
         "It leaves the list. The file stays where it is."
     } else {
-        "This stops the download and takes it off the list."
+        "It leaves the list, and its unfinished file is deleted."
     };
 
     window.open_dialog(cx, move |dialog, _, cx| {
@@ -578,15 +623,15 @@ pub fn open_remove_dialog(
                 v_flex()
                     .gap(px(16.))
                     .child(div().text_color(p.fg2).child(note))
-                    .child(
+                    .children(done.then(|| {
                         Checkbox::new("remove-delete-files")
                             .label("Also delete the file from disk")
                             .checked(del_flag.get())
                             .on_click(move |checked, window, _| {
                                 del_flag.set(*checked);
                                 window.refresh();
-                            }),
-                    ),
+                            })
+                    })),
             )
             .footer(footer(
                 "remove-cancel",

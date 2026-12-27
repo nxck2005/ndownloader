@@ -1,7 +1,7 @@
 //! Details panel for the selected download: its piece map, connections, and facts.
 
 use crate::app::{AppShell, on_click_open};
-use crate::dialogs::{open_remove_dialog, open_speed_limit_dialog};
+use crate::dialogs::{open_cancel_dialog, open_remove_dialog, open_speed_limit_dialog};
 use crate::format::{
     display_name, human_bytes, human_eta, human_rate, is_connecting, progress_fraction, retry_text,
     share_fraction, short_dir, status_text, url_host,
@@ -380,15 +380,17 @@ fn actions(row: &DownloadSnapshot, p: &Palette, cx: &mut Context<AppShell>) -> i
         _ => button("action-pause-resume", IconName::Pause, "Pause")
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_pause(id, cx))),
     };
+    let row = row.clone();
     let second = if row.state.is_terminal() {
-        let row = row.clone();
         button("action-remove", IconName::Trash, "Remove")
             .on_click(on_click_open(cx, move |shell, window, cx| {
                 open_remove_dialog(shell, row.clone(), window, cx)
             }))
     } else {
         button("action-cancel", IconName::X, "Cancel")
-            .on_click(cx.listener(move |this, _, _, cx| this.cancel(id, cx)))
+            .on_click(on_click_open(cx, move |shell, window, cx| {
+                open_cancel_dialog(shell, row.clone(), window, cx)
+            }))
     };
 
     h_flex()

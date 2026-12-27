@@ -439,6 +439,14 @@ impl Manager {
         self.inner.limiter.clone()
     }
 
+    pub fn global_speed(&self) -> SpeedLimiter {
+        self.inner.global_speed.clone()
+    }
+
+    pub fn space(&self) -> SpaceReservations {
+        self.inner.space.clone()
+    }
+
     pub fn header_timeout(&self) -> Duration {
         self.inner.header_timeout
     }

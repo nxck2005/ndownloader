@@ -1294,6 +1294,11 @@ async fn cancel_running_download_surfaces_cleanup_error_and_keeps_part_path_for_
         !errs.is_empty(),
         "background delete failure after canceling a running download must be reported"
     );
+    assert!(
+        errs[0].contains("running-locked.bin.ndpart"),
+        "cleanup error should include file name, got {:?}",
+        errs[0]
+    );
 
     // Replace the blocker directory with a regular file: Remove must still know the path and delete it.
     fs::remove_dir_all(&part).unwrap();
@@ -1387,6 +1392,379 @@ async fn manual_part_delete_then_cancel_or_remove_second_download_never_corrupts
             "resumed A must be 100% byte-exact (remove_second={remove_second})"
         );
         assert!(!part.exists());
+
+        quit.cancel();
+        let _ = m.wait().await;
+    }
+}
+
+#[tokio::test]
+async fn deleting_part_during_retry_wait_restarts_from_zero_byte_exact() {
+    let data = payload(512 * 1024); // 8 chunks of 64 KiB
+    let mut knob = ServerKnob::ranged(data.clone());
+    // Finish chunk 0, then stall partway through chunk 1 so the download saves chunk 0
+    // and enters `wait_to_retry`.
+    knob.hang_after = Some(100 * 1024);
+    let srv = FakeServer::start_http(knob).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("retry-delete.sqlite");
+    let store = Store::open(&db_path).unwrap();
+
+    let mut mopts = ManagerOptions::with_store(store.clone());
+    mopts.stall_timeout = Duration::from_millis(250);
+    mopts.retry_waits = vec![Duration::from_millis(300)];
+    mopts.max_retries = 0;
+    let m = Manager::new(mopts).unwrap();
+    let quit = CancellationToken::new();
+    m.start(quit.clone());
+
+    let mut opts = add_opts(srv.url("/retry-del.bin"), dir.path());
+    opts.threads = Some(1);
+    let id = m.add(opts).unwrap();
+
+    // Wait until the download stalls and enters the retry countdown.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(snap) = m.snapshot().into_iter().find(|r| r.id == id)
+            && snap.progress.retry.is_some()
+        {
+            assert!(
+                !snap.progress.completed_chunks.is_empty(),
+                "expected at least one saved chunk before deleting .ndpart"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for retry wait"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Delete the .ndpart by hand while waiting to retry, then unstall the server.
+    let part = dir.path().join("retry-del.bin.ndpart");
+    assert!(part.exists());
+    fs::remove_file(&part).unwrap();
+    srv.state.lock().unwrap().hang_after = None;
+
+    wait_for_state(&m, id, |s| *s == DownloadState::Done).await;
+    let final_path = m
+        .snapshot()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap()
+        .output_path
+        .unwrap();
+    assert_eq!(
+        fs::read(&final_path).unwrap(),
+        data,
+        "deleted .ndpart during retry wait must restart from chunk 0 without zeroed bytes"
+    );
+    assert!(!part.exists());
+
+    quit.cancel();
+    let _ = m.wait().await;
+}
+
+#[tokio::test]
+async fn running_probing_or_retrying_claim_is_treated_as_taken_by_new_download() {
+    let data_a: Vec<u8> = payload(512 * 1024);
+    let data_b: Vec<u8> = data_a.iter().map(|b| b ^ 0xFF).collect();
+    assert_ne!(data_a, data_b);
+
+    // Case 1: Row A is Running and probing after its .ndpart was deleted by hand;
+    // Row B from a second server with the same filename must get "same (1).bin".
+    {
+        let mut knob_a = ServerKnob::ranged(data_a.clone());
+        knob_a.etag = Some("\"server-a\"".into());
+        knob_a.delay = Duration::from_millis(15);
+        let srv_a = FakeServer::start_http(knob_a).await;
+
+        let mut knob_b = ServerKnob::ranged(data_b.clone());
+        knob_b.etag = Some("\"server-b\"".into());
+        let srv_b = FakeServer::start_http(knob_b).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let m = Manager::new(ManagerOptions::with_store(Store::open_in_memory().unwrap())).unwrap();
+        let quit = CancellationToken::new();
+        m.start(quit.clone());
+
+        let id_a = m.add(add_opts(srv_a.url("/same.bin"), dir.path())).unwrap();
+        wait_for_completed_chunk(&m, id_a).await;
+        m.pause(id_a).unwrap();
+        wait_for_state(&m, id_a, |s| *s == DownloadState::Paused).await;
+
+        let part = dir.path().join("same.bin.ndpart");
+        fs::remove_file(&part).unwrap();
+
+        // Hold A in its resumed probe while B starts and reserves a file.
+        {
+            let mut st = srv_a.state.lock().unwrap();
+            st.served = 0;
+            st.probe_delay = Duration::from_millis(350);
+            st.delay = Duration::ZERO;
+        }
+        m.resume(id_a).unwrap();
+        wait_for_state(&m, id_a, |s| *s == DownloadState::Running).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let id_b = m.add(add_opts(srv_b.url("/same.bin"), dir.path())).unwrap();
+        wait_for_state(&m, id_b, |s| *s == DownloadState::Done).await;
+        wait_for_state(&m, id_a, |s| *s == DownloadState::Done).await;
+
+        let snaps = m.snapshot();
+        let out_a = snaps
+            .iter()
+            .find(|r| r.id == id_a)
+            .unwrap()
+            .output_path
+            .clone()
+            .unwrap();
+        let out_b = snaps
+            .iter()
+            .find(|r| r.id == id_b)
+            .unwrap()
+            .output_path
+            .clone()
+            .unwrap();
+        assert_ne!(out_a, out_b);
+        assert_eq!(out_b.file_name().unwrap(), "same (1).bin");
+        assert_eq!(fs::read(&out_a).unwrap(), data_a);
+        assert_eq!(fs::read(&out_b).unwrap(), data_b);
+
+        quit.cancel();
+        let _ = m.wait().await;
+    }
+
+    // Case 2: Row A is Running and waiting to retry after its .ndpart was deleted;
+    // Row B from a second server with the same filename must get "same (1).bin".
+    {
+        let mut knob_a = ServerKnob::ranged(data_a.clone());
+        knob_a.etag = Some("\"retry-a\"".into());
+        knob_a.hang_after = Some(100 * 1024);
+        let srv_a = FakeServer::start_http(knob_a).await;
+
+        let mut knob_b = ServerKnob::ranged(data_b.clone());
+        knob_b.etag = Some("\"retry-b\"".into());
+        let srv_b = FakeServer::start_http(knob_b).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut mopts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+        mopts.stall_timeout = Duration::from_millis(250);
+        mopts.retry_waits = vec![Duration::from_millis(400)];
+        mopts.max_retries = 0;
+        let m = Manager::new(mopts).unwrap();
+        let quit = CancellationToken::new();
+        m.start(quit.clone());
+
+        let mut opts_a = add_opts(srv_a.url("/same.bin"), dir.path());
+        opts_a.threads = Some(1);
+        let id_a = m.add(opts_a).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(snap) = m.snapshot().into_iter().find(|r| r.id == id_a)
+                && snap.progress.retry.is_some()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for A's retry wait"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let part = dir.path().join("same.bin.ndpart");
+        fs::remove_file(&part).unwrap();
+
+        let id_b = m.add(add_opts(srv_b.url("/same.bin"), dir.path())).unwrap();
+        wait_for_state(&m, id_b, |s| *s == DownloadState::Done).await;
+
+        srv_a.state.lock().unwrap().hang_after = None;
+        wait_for_state(&m, id_a, |s| *s == DownloadState::Done).await;
+
+        let snaps = m.snapshot();
+        let out_a = snaps
+            .iter()
+            .find(|r| r.id == id_a)
+            .unwrap()
+            .output_path
+            .clone()
+            .unwrap();
+        let out_b = snaps
+            .iter()
+            .find(|r| r.id == id_b)
+            .unwrap()
+            .output_path
+            .clone()
+            .unwrap();
+        assert_ne!(out_a, out_b);
+        assert_eq!(out_b.file_name().unwrap(), "same (1).bin");
+        assert_eq!(fs::read(&out_a).unwrap(), data_a);
+        assert_eq!(fs::read(&out_b).unwrap(), data_b);
+
+        quit.cancel();
+        let _ = m.wait().await;
+    }
+}
+
+#[tokio::test]
+async fn concurrent_same_name_start_cancel_retry_never_deadlocks() {
+    let data = payload(256 * 1024);
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.delay = Duration::from_millis(10);
+    let srv = FakeServer::start_http(knob).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut mopts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+    mopts.max_active = 8;
+    mopts.max_conns = 16;
+    mopts.per_host = 16;
+    let m = Manager::new(mopts).unwrap();
+    let quit = CancellationToken::new();
+    m.start(quit.clone());
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut ids = Vec::new();
+        for _ in 0..12 {
+            ids.push(m.add(add_opts(srv.url("/stress.bin"), dir.path())).unwrap());
+        }
+        // Repeatedly cancel and retry half of the downloads while others reserve
+        // and finish under the same filename.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        for &id in &ids[..6] {
+            let _ = m.cancel(id);
+        }
+        for &id in &ids[..6] {
+            wait_for_state(&m, id, |s| s.is_terminal()).await;
+        }
+        for &id in &ids[..3] {
+            let _ = m.retry(id);
+        }
+        for &id in &ids[3..6] {
+            let _ = m.remove(id, false);
+        }
+        for &id in &ids[..3] {
+            wait_for_state(&m, id, |s| *s == DownloadState::Done).await;
+        }
+        for &id in &ids[6..] {
+            wait_for_state(&m, id, |s| *s == DownloadState::Done).await;
+        }
+
+        let mut seen_paths = std::collections::HashSet::new();
+        for snap in m.snapshot() {
+            assert_eq!(snap.state, DownloadState::Done);
+            let out = snap.output_path.unwrap();
+            assert!(
+                seen_paths.insert(out.clone()),
+                "duplicate output path {out:?}"
+            );
+            assert_eq!(fs::read(&out).unwrap(), data);
+        }
+        assert_eq!(seen_paths.len(), 9);
+    })
+    .await
+    .expect("concurrent same-name start/cancel/retry deadlocked or timed out");
+
+    quit.cancel();
+    let _ = m.wait().await;
+}
+
+#[tokio::test]
+async fn startup_deduplicates_legacy_shared_part_path_for_cancel_and_resume() {
+    let data = payload(512 * 1024); // 8 chunks of 64 KiB
+    let srv = FakeServer::start_http(ServerKnob::ranged(data.clone())).await;
+
+    for cancel_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-shared.sqlite");
+        let shared_final = dir.path().join("legacy.bin");
+        let shared_part = dir.path().join("legacy.bin.ndpart");
+        // Write bogus bytes (and a larger size) into the ambiguous shared .ndpart.
+        fs::write(&shared_part, vec![0xEE; data.len() + 4096]).unwrap();
+
+        let store = Store::open(&db_path).unwrap();
+        let url = srv.url("/legacy.bin");
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let id = store
+                .insert_download(&ndownloader_core::store::NewDownloadRecord {
+                    package_id: None,
+                    category: ndownloader_core::Category::General,
+                    request: RequestSpec::new(&url),
+                    dir: dir.path().to_path_buf(),
+                    threads: 2,
+                    chunk_size_override: Some(64 * 1024),
+                    speed_limit_bps: 0,
+                })
+                .unwrap();
+            store
+                .save_resolved_target(
+                    id,
+                    &ndownloader_core::DownloadTarget {
+                        resolved_url: url.clone(),
+                        filename: "legacy.bin".into(),
+                        size: Some(data.len() as u64),
+                        resumable: true,
+                        validator: Some("\"v1\"".into()),
+                    },
+                    &shared_final,
+                    &shared_part,
+                    Some(64 * 1024),
+                    ndownloader_core::Category::General,
+                )
+                .unwrap();
+            store.mark_chunks_complete(id, &[0, 1, 2]).unwrap();
+            store.update_state(id, &DownloadState::Paused).unwrap();
+            ids.push(id);
+        }
+        drop(store);
+
+        let store2 = Store::open(&db_path).unwrap();
+        let m = Manager::new(ManagerOptions::with_store(store2.clone())).unwrap();
+
+        // Both rows must have cleared chunks, and only the first keeps part_path.
+        assert!(store2.load_completed_chunks(ids[0]).unwrap().is_empty());
+        assert!(store2.load_completed_chunks(ids[1]).unwrap().is_empty());
+        assert_eq!(
+            store2.load_download(ids[0]).unwrap().unwrap().part_path,
+            Some(shared_part.clone())
+        );
+        assert!(
+            store2
+                .load_download(ids[1])
+                .unwrap()
+                .unwrap()
+                .part_path
+                .is_none()
+        );
+
+        let quit = CancellationToken::new();
+        m.start(quit.clone());
+
+        let (to_cancel, to_resume) = if cancel_first {
+            (ids[0], ids[1])
+        } else {
+            (ids[1], ids[0])
+        };
+        m.cancel(to_cancel).unwrap();
+        m.resume(to_resume).unwrap();
+        wait_for_state(&m, to_resume, |s| *s == DownloadState::Done).await;
+
+        let out = m
+            .snapshot()
+            .into_iter()
+            .find(|r| r.id == to_resume)
+            .unwrap()
+            .output_path
+            .unwrap();
+        assert_eq!(
+            fs::read(&out).unwrap(),
+            data,
+            "resumed row must be byte-exact after startup dedup (cancel_first={cancel_first})"
+        );
+        assert!(!shared_part.exists());
 
         quit.cancel();
         let _ = m.wait().await;

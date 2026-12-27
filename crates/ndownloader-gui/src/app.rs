@@ -2148,7 +2148,7 @@ mod tests {
             assert_eq!(shell.read(cx).settings().threads_per_download, 32);
 
             // Re-opening setup for an already-connected browser keeps Settings connected
-            // while tracking a fresh ping count for the dialog.
+            // while showing "Waiting for the extension" until a fresh ping arrives.
             AppShell::handle_ipc_request(
                 &shell,
                 ndownloader_ipc::IpcRequest::Ping {
@@ -2158,8 +2158,6 @@ mod tests {
                 cx,
             );
             assert!(shell.read(cx).browser_connected(Browser::Firefox));
-            let before = shell.read(cx).browser_ping_count(Browser::Firefox);
-            assert_eq!(before, 1);
 
             super::open_browser_dialog(shell.clone(), Browser::Firefox, Vec::new(), window, cx);
             window.render_frame(cx);
@@ -2168,9 +2166,9 @@ mod tests {
                 "re-opening browser setup must not wipe the saved connected flag"
             );
             assert_eq!(
-                shell.read(cx).browser_ping_count(Browser::Firefox),
-                before,
-                "dialog waits until a fresh ping arrives after opening"
+                window.find("browser-dialog-status").label(),
+                Some("Waiting for the extension"),
+                "re-opened dialog must show waiting text until a new ping arrives"
             );
 
             AppShell::handle_ipc_request(
@@ -2181,9 +2179,11 @@ mod tests {
                 window,
                 cx,
             );
+            window.render_frame(cx);
             assert_eq!(
-                shell.read(cx).browser_ping_count(Browser::Firefox),
-                before + 1
+                window.find("browser-dialog-status").label(),
+                Some("Connected"),
+                "dialog must switch to Connected after a fresh ping arrives"
             );
         })
         .expect("window update succeeded");

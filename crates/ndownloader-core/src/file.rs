@@ -28,10 +28,32 @@ pub fn open_part_file(part_path: &Path) -> io::Result<File> {
         .open(part_path)
 }
 
+/// Opens an already-existing `<filename>.ndpart` for random-access read/write
+/// without creating a new empty file if it disappeared from disk.
+pub fn open_existing_part_file(part_path: &Path) -> io::Result<File> {
+    // Never use `.append(true)`: positioned writes ignore or fail on append fds.
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(part_path)
+}
+
 /// Atomically reserves a unique `<filename>.ndpart` file in `dir` via
 /// `create_new(true)` so concurrent downloads with the same filename never
 /// pick or corrupt the same partial file.
 pub fn reserve_part_file(dir: &Path, name: &str) -> io::Result<(PathBuf, PathBuf, File)> {
+    reserve_part_file_with(dir, name, |_| false)
+}
+
+/// Like [`reserve_part_file`], also skipping any candidate `.ndpart` path for
+/// which `is_claimed` returns `true` (for example, a path claimed by another
+/// running download that is currently probing or waiting to retry).
+pub fn reserve_part_file_with(
+    dir: &Path,
+    name: &str,
+    mut is_claimed: impl FnMut(&Path) -> bool,
+) -> io::Result<(PathBuf, PathBuf, File)> {
     if !dir.as_os_str().is_empty() {
         fs::create_dir_all(dir)?;
     }
@@ -41,6 +63,9 @@ pub fn reserve_part_file(dir: &Path, name: &str) -> io::Result<(PathBuf, PathBuf
             continue;
         }
         let part = part_path(&final_path);
+        if is_claimed(&part) {
+            continue;
+        }
         match OpenOptions::new()
             .read(true)
             .write(true)

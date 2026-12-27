@@ -491,6 +491,21 @@ impl Store {
         Ok(())
     }
 
+    /// Clears saved chunks and `final_path` while keeping `part_path`, used on
+    /// startup when multiple legacy rows shared one `.ndpart` file so the sole
+    /// remaining owner starts fresh on resume yet can still delete the file.
+    pub fn reset_ambiguous_part_owner(&self, id: DownloadId) -> Result<(), CoreError> {
+        self.clear_completed_chunks(id)?;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE downloads
+             SET final_path = NULL, updated_at_ms = ?1
+             WHERE id = ?2",
+            params![now_ms(), id.0],
+        )?;
+        Ok(())
+    }
+
     /// Resets target paths and chunk map when retrying an already-completed
     /// download so the fresh attempt probes again and forks into a new filename.
     pub fn reset_for_fresh_download(&self, id: DownloadId) -> Result<(), CoreError> {

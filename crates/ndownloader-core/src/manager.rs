@@ -5,7 +5,7 @@ use crate::client::{
     ClientOptions, DEFAULT_HEADER_TIMEOUT, DEFAULT_RETRY_WAITS, DEFAULT_STALL_TIMEOUT,
     DEFAULT_THREADS, Limiter, SpeedLimiter, build_client,
 };
-use crate::file::{SpaceReservations, remove_file_checked};
+use crate::file::{SpaceReservations, remove_file_checked, reserve_part_file_with};
 use crate::store::{NewDownloadRecord, Store};
 use crate::transfer::{Download, DownloadConfig, RestoredState};
 use crate::{
@@ -579,36 +579,82 @@ impl ManagerInner {
             download_speed: SpeedLimiter::new(speed_limit_bps),
             store: Some(self.store.clone()),
             space: Some(self.space.clone()),
-            on_part_created: Some(Arc::new(move |owner, part| {
-                if let Some(inner) = weak.upgrade() {
-                    inner.clear_stale_part_owners(owner, part);
-                }
+            reserve_part: Some(Arc::new(move |owner, dir, name| match weak.upgrade() {
+                Some(inner) => inner.reserve_part_for(owner, dir, name),
+                None => reserve_part_file_with(dir, name, |_| false),
             })),
         }
     }
 
-    /// When `owner` atomically creates a new `.ndpart` file, any other non-running
-    /// row still pointing at that path is stale (its file had already been deleted
-    /// from disk). Clear its path and saved chunks in memory and SQLite so it can
-    /// neither block cleanup nor resume stale chunks into `owner`'s file.
-    fn clear_stale_part_owners(&self, owner: DownloadId, part: &Path) {
+    /// Under a single hold of the queue-state lock: skips any `.ndpart` name
+    /// claimed by another `Running` download (including probing or waiting to
+    /// retry), atomically creates the new `.ndpart`, and clears stale claims
+    /// from any non-running rows still pointing at that path.
+    fn reserve_part_for(
+        &self,
+        owner: DownloadId,
+        dir: &Path,
+        name: &str,
+    ) -> std::io::Result<(PathBuf, PathBuf, std::fs::File)> {
         let st = self.state.lock().expect("queue mutex poisoned");
+        let (final_path, part, file) = reserve_part_file_with(dir, name, |candidate_part| {
+            st.items.iter().any(|(&other_id, other)| {
+                other_id != owner
+                    && other.state == DownloadState::Running
+                    && other.download.part_path().as_deref() == Some(candidate_part)
+            })
+        })?;
         for (&other_id, other) in &st.items {
             if other_id != owner
                 && other.state != DownloadState::Running
                 && other.state != DownloadState::Done
-                && other.download.part_path().as_deref() == Some(part)
+                && other.download.part_path().as_deref() == Some(part.as_path())
             {
                 let _ = other.download.clear_unfinished_file(false);
             }
         }
+        Ok((final_path, part, file))
     }
 
     fn restore_from_store(self: &Arc<Self>) -> Result<(), CoreError> {
-        let records = self.store.load_all()?;
+        let mut records = self.store.load_all()?;
+
+        // Legacy databases (e.g. from v0.5.1) may contain multiple non-Done rows
+        // claiming the same `.ndpart` path. Since we cannot know which row wrote
+        // the bytes on disk, clear saved chunks on all of them and let only the
+        // first row keep `part_path` (with `final_path` cleared so resume starts
+        // fresh while cancel/remove can still delete the leftover file).
+        let mut by_part: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        for (idx, rec) in records.iter().enumerate() {
+            if rec.state != DownloadState::Done
+                && let Some(part) = &rec.part_path
+            {
+                by_part.entry(part.clone()).or_default().push(idx);
+            }
+        }
+        let mut cleared_chunks_ids = std::collections::HashSet::new();
+        for indices in by_part.values().filter(|v| v.len() > 1) {
+            for (pos, &idx) in indices.iter().enumerate() {
+                let rec = &mut records[idx];
+                cleared_chunks_ids.insert(rec.id);
+                if pos == 0 {
+                    rec.final_path = None;
+                    self.store.reset_ambiguous_part_owner(rec.id)?;
+                } else {
+                    rec.part_path = None;
+                    rec.final_path = None;
+                    self.store.clear_unfinished_file(rec.id)?;
+                }
+            }
+        }
+
         let mut st = self.state.lock().expect("queue mutex poisoned");
         for rec in records {
-            let completed_chunks = self.store.load_completed_chunks(rec.id)?;
+            let completed_chunks = if cleared_chunks_ids.contains(&rec.id) {
+                std::collections::HashSet::new()
+            } else {
+                self.store.load_completed_chunks(rec.id)?
+            };
             let cfg = self.build_download_config(
                 rec.id,
                 rec.request.clone(),
@@ -751,17 +797,26 @@ impl ManagerInner {
                     }
                 };
 
+                let part_for_msg = download.part_path();
                 let mut cleanup_err = None;
                 if clear_part && let Err(err) = download.clear_unfinished_file(delete_part) {
-                    eprintln!("ndownloader: failed to remove unfinished file: {err}");
-                    cleanup_err = Some(format!("Could not delete unfinished file: {err}"));
+                    let name = part_for_msg
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "unfinished file".into());
+                    eprintln!("ndownloader: failed to remove {name}: {err}");
+                    cleanup_err = Some(format!("Could not delete {name}: {err}"));
                 }
                 if let Some(final_path) = final_to_delete
                     && let Err(err) = remove_files(None, Some(&final_path))
                 {
-                    eprintln!("ndownloader: failed to remove finished file: {err}");
-                    cleanup_err
-                        .get_or_insert_with(|| format!("Could not delete finished file: {err}"));
+                    let name = final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "finished file".into());
+                    eprintln!("ndownloader: failed to remove {name}: {err}");
+                    cleanup_err.get_or_insert_with(|| format!("Could not delete {name}: {err}"));
                 }
 
                 {

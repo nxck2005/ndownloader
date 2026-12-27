@@ -17,8 +17,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Div, Entity, Focusable as _, FontWeight, IntoElement, ParentElement as _,
-    PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, AppContext as _, Div, Entity, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
 };
 use ndownloader_core::grabber::extract_urls;
 use ndownloader_core::probe::same_origin;
@@ -720,13 +721,11 @@ pub fn open_browser_dialog(
 
     window.open_dialog(cx, move |dialog, _, cx| {
         let p = Palette::of(cx);
-        let status = if shell.read(cx).browser_ping_count(browser) > initial_pings {
-            connected_mark(&p)
+        let (status_text, status) = if shell.read(cx).browser_ping_count(browser) > initial_pings {
+            ("Connected", connected_mark(&p))
         } else {
-            div()
-                .text_size(px(13.))
-                .text_color(p.fg2)
-                .child("Waiting for the extension")
+            let text = "Waiting for the extension";
+            (text, div().text_size(px(13.)).text_color(p.fg2).child(text))
         };
 
         framed(dialog, 500., &p)
@@ -743,7 +742,14 @@ pub fn open_browser_dialog(
             )
             .footer(
                 DialogFooter::new()
-                    .child(h_flex().flex_1().child(status))
+                    .child(
+                        h_flex()
+                            .id("browser-dialog-status")
+                            .aria_label(status_text)
+                            .test_support()
+                            .flex_1()
+                            .child(status),
+                    )
                     .child(
                         div().flex_none().child(
                             DialogClose::new().child(

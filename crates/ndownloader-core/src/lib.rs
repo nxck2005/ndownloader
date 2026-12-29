@@ -209,6 +209,7 @@ pub struct DownloadSnapshot {
     pub output_path: Option<PathBuf>,
     pub state: DownloadState,
     pub progress: DownloadProgress,
+    pub active_ms: u64,
     pub speed_limit_bps: u64,
 }
 

@@ -505,6 +505,10 @@ impl AppShell {
         self.rates.speed_of(id)
     }
 
+    pub fn eta_speed_of(&self, id: DownloadId) -> f64 {
+        self.rates.eta_speed_of(id)
+    }
+
     pub fn worker_speeds_of(&self, id: DownloadId) -> &[f64] {
         self.rates.worker_speeds_of(id)
     }

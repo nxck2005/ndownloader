@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -91,6 +91,8 @@ struct QueueItem {
     request: RequestSpec,
     download: Arc<Download>,
     state: DownloadState,
+    active_ms: u64,
+    run_started: Option<Instant>,
     run_cancel: Option<CancellationToken>,
     user_canceled: Option<Arc<AtomicBool>>,
     delete_after_run: Option<Arc<AtomicBool>>,
@@ -217,6 +219,8 @@ impl Manager {
                     request: opts.request,
                     download,
                     state: initial_state,
+                    active_ms: 0,
+                    run_started: None,
                     run_cancel: None,
                     user_canceled: None,
                     delete_after_run: None,
@@ -488,6 +492,8 @@ impl Manager {
             package_id: Option<PackageId>,
             request: RequestSpec,
             state: DownloadState,
+            active_ms: u64,
+            run_started: Option<Instant>,
             download: Arc<Download>,
         }
 
@@ -501,6 +507,8 @@ impl Manager {
                     package_id: it.package_id,
                     request: it.request.clone(),
                     state: it.state.clone(),
+                    active_ms: it.active_ms,
+                    run_started: it.run_started,
                     download: Arc::clone(&it.download),
                 })
                 .collect()
@@ -519,6 +527,10 @@ impl Manager {
                     output_path,
                     state: p.state,
                     progress: p.download.progress_snapshot(),
+                    active_ms: p.active_ms.saturating_add(
+                        p.run_started
+                            .map_or(0, |start| start.elapsed().as_millis() as u64),
+                    ),
                     speed_limit_bps: p.download.speed_limit_bps(),
                 }
             })
@@ -685,6 +697,8 @@ impl ManagerInner {
                     request: rec.request,
                     download,
                     state: rec.state,
+                    active_ms: rec.active_ms,
+                    run_started: None,
                     run_cancel: None,
                     user_canceled: None,
                     delete_after_run: None,
@@ -731,6 +745,7 @@ impl ManagerInner {
                 continue;
             }
             item.state = DownloadState::Running;
+            item.run_started = Some(Instant::now());
             let item_cancel = cancel.child_token();
             let user_canceled = Arc::new(AtomicBool::new(false));
             let delete_after_run = Arc::new(AtomicBool::new(false));
@@ -779,6 +794,12 @@ impl ManagerInner {
                         .as_deref()
                         .is_some_and(|p| st.part_owned_by_other(id, p));
                     if let Some(it) = st.items.get_mut(&id) {
+                        if let Some(started) = it.run_started.take() {
+                            it.active_ms = it
+                                .active_ms
+                                .saturating_add(started.elapsed().as_millis() as u64);
+                            let _ = inner.store.update_active_ms(id, it.active_ms);
+                        }
                         if next_state == DownloadState::Canceled {
                             (true, true, !part_shared, None)
                         } else {

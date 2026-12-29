@@ -4691,7 +4691,7 @@ dependencies = [
 
 [[package]]
 name = "ndownloader-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytes",
  "dirs 6.0.0",
@@ -4718,7 +4718,7 @@ dependencies = [
 
 [[package]]
 name = "ndownloader-gui"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "gpui-kit",
  "ndownloader-core",
@@ -4734,14 +4734,14 @@ dependencies = [
 
 [[package]]
 name = "ndownloader-host"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "ndownloader-ipc",
 ]
 
 [[package]]
 name = "ndownloader-ipc"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",

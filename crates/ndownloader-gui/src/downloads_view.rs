@@ -250,6 +250,7 @@ fn render_row(
     } else {
         0.0
     };
+    let left = time_left(row, shell.eta_speed_of(id));
     let base = h_flex()
         .id(SharedString::from(format!("download-row-{}", id.0)))
         .test_support()
@@ -265,8 +266,8 @@ fn render_row(
         })
         .on_click(cx.listener(move |this, _, _, cx| this.select_row(id, cx)));
     let filled = match layout {
-        ListLayout::Roomy => roomy_row(base, row, speed, p),
-        ListLayout::Compact => compact_row(base, row, speed, fit, p),
+        ListLayout::Roomy => roomy_row(base, row, speed, left, p),
+        ListLayout::Compact => compact_row(base, row, speed, left, fit, p),
     };
     let entity = cx.entity();
     div()
@@ -284,10 +285,10 @@ fn roomy_row<E: ParentElement + Styled + FluentBuilder>(
     base: E,
     row: &DownloadSnapshot,
     speed: f64,
+    left: Option<String>,
     p: &Palette,
 ) -> E {
     let ended = row.state.is_terminal();
-    let time_left = time_left(row, speed);
 
     base.h(px(if ended { 64. } else { 76. }))
         .gap(px(14.))
@@ -309,7 +310,7 @@ fn roomy_row<E: ParentElement + Styled + FluentBuilder>(
                     .flex_shrink_0()
                     .items_end()
                     .when(speed > 0.0, |s| s.child(human_rate(speed)))
-                    .children(time_left.map(|left| {
+                    .children(left.map(|left| {
                         div()
                             .text_size(px(13.))
                             .text_color(p.fg2)
@@ -323,6 +324,7 @@ fn compact_row<E: ParentElement + Styled + FluentBuilder>(
     base: E,
     row: &DownloadSnapshot,
     speed: f64,
+    left: Option<String>,
     fit: TableFit,
     p: &Palette,
 ) -> E {
@@ -385,7 +387,7 @@ fn compact_row<E: ParentElement + Styled + FluentBuilder>(
             s.child(number_cell(112., rate, p.fg))
         })
         .when(fit == TableFit::All, |s| {
-            s.child(number_cell(104., time_left(row, speed), p.fg2))
+            s.child(number_cell(104., left, p.fg2))
         })
 }
 

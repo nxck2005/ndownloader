@@ -319,6 +319,48 @@ async fn sqlite_restart_recovers_and_resumes_in_progress_download() {
 }
 
 #[tokio::test]
+async fn active_ms_ticks_live_and_persists_across_restart() {
+    let data = payload(2 * 1024 * 1024);
+    let mut knob = ServerKnob::ranged(data);
+    knob.delay = Duration::from_millis(25);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ndownloader.sqlite");
+
+    let id;
+    let saved_active_ms;
+    {
+        let store = Store::open(&db_path).unwrap();
+        let m1 = Manager::new(ManagerOptions::with_store(store)).unwrap();
+        id = m1
+            .add(add_opts(srv.url("/active.bin"), dir.path()))
+            .unwrap();
+        let cancel1 = CancellationToken::new();
+        m1.start(cancel1.clone());
+
+        wait_for_completed_chunk(&m1, id).await;
+        let live = m1.snapshot().into_iter().find(|r| r.id == id).unwrap();
+        assert!(live.active_ms > 0, "active_ms should tick while running");
+
+        m1.pause(id).unwrap();
+        wait_for_state(&m1, id, |s| *s == DownloadState::Paused).await;
+        let paused = m1.snapshot().into_iter().find(|r| r.id == id).unwrap();
+        saved_active_ms = paused.active_ms;
+        assert!(saved_active_ms > 0);
+
+        cancel1.cancel();
+        m1.wait().await.unwrap_or(());
+    }
+
+    let store2 = Store::open(&db_path).unwrap();
+    let m2 = Manager::new(ManagerOptions::with_store(store2)).unwrap();
+    let restored = m2.snapshot().into_iter().find(|r| r.id == id).unwrap();
+    assert_eq!(restored.state, DownloadState::Paused);
+    assert_eq!(restored.active_ms, saved_active_ms);
+}
+
+#[tokio::test]
 async fn remove_running_from_outside_tokio_cleans_only_its_own_files_without_clobbering_user_file()
 {
     let data = payload(512 * 1024);

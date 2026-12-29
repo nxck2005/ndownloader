@@ -3,8 +3,8 @@
 use crate::app::{AppShell, on_click_open};
 use crate::dialogs::{open_cancel_dialog, open_remove_dialog, open_speed_limit_dialog};
 use crate::format::{
-    display_name, human_bytes, human_eta, human_rate, is_connecting, progress_fraction, retry_text,
-    share_fraction, short_dir, status_text, url_host,
+    display_name, human_bytes, human_duration_secs, human_eta, human_rate, is_connecting,
+    progress_fraction, retry_text, share_fraction, short_dir, status_text, url_host,
 };
 use crate::ui::{Palette, icon, piece_grid};
 use gpui_kit::assets::IconName;
@@ -126,10 +126,15 @@ fn headline(shell: &AppShell, row: &DownloadSnapshot, live: bool, p: &Palette) -
         progress_fraction(row.progress.done, row.progress.total)
     };
     let speed = if live { shell.speed_of(row.id) } else { 0.0 };
+    let eta_speed = if live {
+        shell.eta_speed_of(row.id)
+    } else {
+        0.0
+    };
     let left = row
         .progress
         .total
-        .and_then(|total| human_eta(total.checked_sub(row.progress.done)?, speed));
+        .and_then(|total| human_eta(total.checked_sub(row.progress.done)?, eta_speed));
     let failed = matches!(row.state, DownloadState::Failed { .. });
     let retry = retry_text(row);
 
@@ -327,6 +332,7 @@ fn facts(row: &DownloadSnapshot, p: &Palette, cx: &mut Context<AppShell>) -> Div
     };
     let size = row.progress.total.filter(|&t| t > 0).map(human_bytes);
     let folder = row.output_path.as_deref().and_then(|path| path.parent());
+    let active = (row.active_ms >= 1000).then(|| human_duration_secs(row.active_ms / 1000));
     let limit = if row.speed_limit_bps > 0 {
         human_rate(row.speed_limit_bps as f64)
     } else {
@@ -344,6 +350,7 @@ fn facts(row: &DownloadSnapshot, p: &Palette, cx: &mut Context<AppShell>) -> Div
         .child(line("Size", size.unwrap_or_else(|| "Unknown".into())))
         .child(line("From", url_host(&row.request.url).to_string()))
         .children(folder.map(|dir| line("Folder", short_dir(dir))))
+        .children(active.map(|time| line("Time active", time)))
         .when(!row.state.is_terminal(), |s| {
             s.child(
                 line("Speed limit", limit)

@@ -376,6 +376,7 @@ mod tests {
             output_path: Some(PathBuf::from("/tmp/setup (1).zip")),
             state: DownloadState::Done,
             progress: DownloadProgress::default(),
+            active_ms: 0,
             speed_limit_bps: 0,
         };
         snap.request.suggested_filename = Some("suggested.zip".into());

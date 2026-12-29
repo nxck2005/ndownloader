@@ -126,6 +126,7 @@ pub struct DownloadRecord {
     pub chunk_size: Option<u64>,
     pub state: DownloadState,
     pub speed_limit_bps: u64,
+    pub active_ms: u64,
 }
 
 #[derive(Clone)]
@@ -181,6 +182,7 @@ impl Store {
                  state TEXT NOT NULL,
                  error_message TEXT,
                  speed_limit_bps INTEGER NOT NULL DEFAULT 0,
+                 active_ms INTEGER NOT NULL DEFAULT 0,
                  created_at_ms INTEGER NOT NULL,
                  updated_at_ms INTEGER NOT NULL
              );
@@ -197,6 +199,18 @@ impl Store {
                  value TEXT NOT NULL
              );",
         )?;
+
+        let has_active_ms: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('downloads') WHERE name = 'active_ms'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_active_ms == 0 {
+            conn.execute(
+                "ALTER TABLE downloads ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -308,7 +322,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, package_id, category, request_json, dir, threads, chunk_size_override,
                     resolved_url, filename, final_path, part_path, size, resumable, validator,
-                    chunk_size, state, error_message, speed_limit_bps
+                    chunk_size, state, error_message, speed_limit_bps, active_ms
              FROM downloads
              ORDER BY id ASC",
         )?;
@@ -323,7 +337,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, package_id, category, request_json, dir, threads, chunk_size_override,
                     resolved_url, filename, final_path, part_path, size, resumable, validator,
-                    chunk_size, state, error_message, speed_limit_bps
+                    chunk_size, state, error_message, speed_limit_bps, active_ms
              FROM downloads
              WHERE id = ?1",
         )?;
@@ -433,6 +447,15 @@ impl Store {
         conn.execute(
             "UPDATE downloads SET speed_limit_bps = ?1, updated_at_ms = ?2 WHERE id = ?3",
             params![speed_limit_bps as i64, now_ms(), id.0],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_active_ms(&self, id: DownloadId, active_ms: u64) -> Result<(), CoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE downloads SET active_ms = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![active_ms as i64, now_ms(), id.0],
         )?;
         Ok(())
     }
@@ -592,6 +615,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
     let state_str: String = row.get(15)?;
     let error_message: Option<String> = row.get(16)?;
     let speed_limit_bps = row.get::<_, i64>(17)?.max(0) as u64;
+    let active_ms = row.get::<_, i64>(18)?.max(0) as u64;
 
     let target = match (resolved_url, filename) {
         (Some(resolved_url), Some(filename)) => Some(DownloadTarget {
@@ -618,6 +642,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         chunk_size,
         state: decode_state(&state_str, error_message),
         speed_limit_bps,
+        active_ms,
     })
 }
 
@@ -815,5 +840,61 @@ mod tests {
         assert_eq!(loaded.list_layout, ListLayout::Roomy);
         assert_eq!(loaded.theme, ThemeChoice::System);
         assert!(loaded.auto_update);
+    }
+
+    #[test]
+    fn store_open_migrates_old_downloads_table_and_saves_active_ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("old.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE downloads (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     package_id INTEGER,
+                     category TEXT NOT NULL,
+                     request_json TEXT NOT NULL,
+                     dir TEXT NOT NULL,
+                     threads INTEGER NOT NULL,
+                     chunk_size_override INTEGER,
+                     resolved_url TEXT,
+                     filename TEXT,
+                     final_path TEXT,
+                     part_path TEXT,
+                     size INTEGER,
+                     resumable INTEGER NOT NULL DEFAULT 0,
+                     validator TEXT,
+                     chunk_size INTEGER,
+                     state TEXT NOT NULL,
+                     error_message TEXT,
+                     speed_limit_bps INTEGER NOT NULL DEFAULT 0,
+                     created_at_ms INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            let request =
+                serde_json::to_string(&RequestSpec::new("https://example.com/old.bin")).unwrap();
+            conn.execute(
+                "INSERT INTO downloads
+                     (category, request_json, dir, threads, state, created_at_ms, updated_at_ms)
+                 VALUES ('general', ?1, ?2, 4, 'paused', 0, 0)",
+                rusqlite::params![request, dir.path().to_string_lossy()],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let record = store.load_download(DownloadId(1)).unwrap().unwrap();
+        assert_eq!(record.active_ms, 0);
+        store.update_active_ms(DownloadId(1), 1234).unwrap();
+        assert_eq!(
+            store
+                .load_download(DownloadId(1))
+                .unwrap()
+                .unwrap()
+                .active_ms,
+            1234
+        );
     }
 }

@@ -1,11 +1,11 @@
-//! NaN-safe bar fractions, human-readable units, and EWMA transfer rate smoothing.
+//! NaN-safe bar fractions, human-readable units, and averaged transfer rates.
 
 use ndownloader_core::filename::resolve_filename;
 use ndownloader_core::store::home_dir;
 use ndownloader_core::{DownloadId, DownloadSnapshot, DownloadState};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{MAIN_SEPARATOR, Path};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Single guard for every rendered fraction. Collapses `NaN`, negative values,
 /// and zero safely to `0.0`.
@@ -177,46 +177,72 @@ pub fn display_name(row: &DownloadSnapshot) -> String {
     row.request.url.clone()
 }
 
-/// Exponentially smoothed bytes/sec tracker per download and per worker.
+/// The speed shown is the average over this long, as in curl.
+const SPEED_WINDOW: Duration = Duration::from_secs(5);
+/// Time left uses a longer average, so it does not swing with every dip.
+const ETA_WINDOW: Duration = Duration::from_secs(30);
+/// Shown numbers change at most this often, as wget's time left does.
+const RATE_REFRESH: Duration = Duration::from_secs(1);
+
+/// Averaged bytes/sec per download and per worker.
 #[derive(Default)]
 pub struct RateTracker {
-    downloads: HashMap<DownloadId, Ewma>,
-    workers: HashMap<(DownloadId, usize), Ewma>,
-    speeds: HashMap<DownloadId, f64>,
+    downloads: HashMap<DownloadId, Rate>,
+    workers: HashMap<(DownloadId, usize), Rate>,
     worker_speeds: HashMap<DownloadId, Vec<f64>>,
 }
 
 #[derive(Default)]
-struct Ewma {
-    last_done: u64,
-    last_at: Option<Instant>,
+struct Rate {
+    /// `(when, bytes done)`, oldest first, going back about `ETA_WINDOW`.
+    samples: VecDeque<(Instant, u64)>,
+    shown_at: Option<Instant>,
     speed: f64,
+    eta_speed: f64,
 }
 
-impl Ewma {
-    fn sample(&mut self, done: u64, now: Instant) -> f64 {
-        // Resuming or retrying resets progress counters to zero; sampling across
-        // a backwards jump would poison the smoother with a negative rate.
-        if done < self.last_done {
-            self.speed = 0.0;
-            self.last_done = done;
-            self.last_at = Some(now);
-            return 0.0;
+impl Rate {
+    fn sample(&mut self, done: u64, now: Instant) {
+        // No new bytes in the whole window (connecting, stalled) or a counter
+        // that went back (a retry) starts the average again from here.
+        if self
+            .samples
+            .front()
+            .is_some_and(|&(_, first)| done <= first)
+        {
+            self.samples.clear();
         }
-        if let Some(prev) = self.last_at {
-            let dt = now.saturating_duration_since(prev).as_secs_f64();
-            if dt > 0.0 {
-                let instant = (done - self.last_done) as f64 / dt;
-                self.speed = if self.speed == 0.0 {
-                    instant
-                } else {
-                    0.7 * self.speed + 0.3 * instant
-                };
+        self.samples.push_back((now, done));
+        while self.samples.len() > 2
+            && now.saturating_duration_since(self.samples[1].0) >= ETA_WINDOW
+        {
+            self.samples.pop_front();
+        }
+
+        let shown_at = *self.shown_at.get_or_insert(now);
+        if now.saturating_duration_since(shown_at) < RATE_REFRESH {
+            return;
+        }
+        self.shown_at = Some(now);
+        let average_over = |window: Duration| {
+            let older = self
+                .samples
+                .partition_point(|&(at, _)| now.saturating_duration_since(at) >= window);
+            let (at, from) = self.samples[older.saturating_sub(1)];
+            let secs = now.saturating_duration_since(at).as_secs_f64();
+            if secs > 0.0 {
+                done.saturating_sub(from) as f64 / secs
+            } else {
+                0.0
             }
-        }
-        self.last_done = done;
-        self.last_at = Some(now);
-        self.speed
+        };
+        self.speed = average_over(SPEED_WINDOW);
+        // A download that has stopped shows no time left, not an old guess.
+        self.eta_speed = if self.speed > 0.0 {
+            average_over(ETA_WINDOW)
+        } else {
+            0.0
+        };
     }
 }
 
@@ -224,36 +250,39 @@ impl RateTracker {
     pub fn update(&mut self, rows: &[DownloadSnapshot], now: Instant) {
         let mut live = HashSet::with_capacity(rows.len());
         for row in rows {
+            // Forgetting a download that is not moving makes its average start
+            // afresh, so time spent paused or waiting to retry doesn't count.
+            if row.state != DownloadState::Running || row.progress.retry.is_some() {
+                continue;
+            }
             live.insert(row.id);
 
-            let rate = self.downloads.entry(row.id).or_default();
-            rate.sample(row.progress.done, now);
-            if row.progress.retry.is_some() {
-                rate.speed = 0.0;
-            }
-            self.speeds.insert(row.id, rate.speed);
+            self.downloads
+                .entry(row.id)
+                .or_default()
+                .sample(row.progress.done, now);
 
             let mut ws = Vec::with_capacity(row.progress.worker_bytes.len());
             for (idx, &bytes) in row.progress.worker_bytes.iter().enumerate() {
-                let sp = self
-                    .workers
-                    .entry((row.id, idx))
-                    .or_default()
-                    .sample(bytes, now);
-                ws.push(sp);
+                let rate = self.workers.entry((row.id, idx)).or_default();
+                rate.sample(bytes, now);
+                ws.push(rate.speed);
             }
             self.worker_speeds.insert(row.id, ws);
         }
 
-        // Prune bookkeeping for removed downloads so memory never leaks.
         self.downloads.retain(|id, _| live.contains(id));
-        self.speeds.retain(|id, _| live.contains(id));
         self.worker_speeds.retain(|id, _| live.contains(id));
         self.workers.retain(|(id, _), _| live.contains(id));
     }
 
     pub fn speed_of(&self, id: DownloadId) -> f64 {
-        self.speeds.get(&id).copied().unwrap_or(0.0)
+        self.downloads.get(&id).map_or(0.0, |r| r.speed)
+    }
+
+    /// The speed to work out time left from.
+    pub fn eta_speed_of(&self, id: DownloadId) -> f64 {
+        self.downloads.get(&id).map_or(0.0, |r| r.eta_speed)
     }
 
     pub fn worker_speeds_of(&self, id: DownloadId) -> &[f64] {
@@ -264,7 +293,6 @@ impl RateTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn fraction_guards_handle_nan_zero_total_and_overflow() {
@@ -300,18 +328,30 @@ mod tests {
     }
 
     #[test]
-    fn ewma_resets_cleanly_when_counter_goes_backwards() {
-        let mut r = Ewma::default();
+    fn rate_averages_bursts_changes_once_a_second_and_restarts_after_a_reset() {
+        let mut r = Rate::default();
         let t0 = Instant::now();
-        for i in 1..=4u64 {
-            r.sample(i * 100_000, t0 + Duration::from_millis(i * 100));
-        }
-        assert!(r.speed > 0.0);
+        let at = |poll: u64| t0 + Duration::from_millis(poll * 100);
+        let near = |speed: f64, want: f64| (speed - want).abs() <= want * 0.1;
 
-        // Simulated resume/retry counter reset.
-        let reset_at = t0 + Duration::from_millis(500);
-        assert_eq!(r.sample(0, reset_at), 0.0);
-        assert!(r.sample(50_000, reset_at + Duration::from_millis(100)) > 0.0);
+        // 300 KB in one burst every 300 ms is 1 MB/s, polled every 100 ms.
+        let mut shown = Vec::new();
+        for poll in 0..=100 {
+            r.sample(poll / 3 * 300_000, at(poll));
+            shown.push(r.speed);
+            if poll >= 20 {
+                assert!(near(r.speed, 1e6), "poll {poll}: {}", r.speed);
+                assert!(near(r.eta_speed, 1e6), "poll {poll}: {}", r.eta_speed);
+            }
+        }
+        assert!(shown.windows(2).filter(|w| w[0] != w[1]).count() <= 10);
+
+        // A retry resets the counter; the old bytes must not drag the average.
+        r.sample(0, at(101));
+        for poll in 102..=121 {
+            r.sample((poll - 101) * 200_000, at(poll));
+        }
+        assert!(near(r.speed, 2e6), "{}", r.speed);
     }
 
     #[test]

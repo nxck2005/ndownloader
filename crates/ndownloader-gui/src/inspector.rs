@@ -126,10 +126,15 @@ fn headline(shell: &AppShell, row: &DownloadSnapshot, live: bool, p: &Palette) -
         progress_fraction(row.progress.done, row.progress.total)
     };
     let speed = if live { shell.speed_of(row.id) } else { 0.0 };
+    let eta_speed = if live {
+        shell.eta_speed_of(row.id)
+    } else {
+        0.0
+    };
     let left = row
         .progress
         .total
-        .and_then(|total| human_eta(total.checked_sub(row.progress.done)?, speed));
+        .and_then(|total| human_eta(total.checked_sub(row.progress.done)?, eta_speed));
     let failed = matches!(row.state, DownloadState::Failed { .. });
     let retry = retry_text(row);
 

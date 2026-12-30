@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -132,6 +133,7 @@ pub struct DownloadRecord {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    settings_load_failed: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -214,6 +216,7 @@ impl Store {
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            settings_load_failed: Arc::new(AtomicBool::new(false)),
         };
         store.recover_unclean_shutdown()?;
         store.scrub_done_rows()?;
@@ -566,29 +569,107 @@ impl Store {
 
     pub fn load_settings(&self) -> Result<AppSettings, CoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let raw: Option<String> = conn
+        let raw: Option<String> = match conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'app_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+        {
+            Ok(raw) => raw,
+            Err(err) => {
+                self.settings_load_failed.store(true, Ordering::SeqCst);
+                return Err(err.into());
+            }
+        };
+        let Some(json) = raw else {
+            self.settings_load_failed.store(false, Ordering::SeqCst);
+            return Ok(AppSettings::default());
+        };
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&json)
+        else {
+            self.settings_load_failed.store(true, Ordering::SeqCst);
+            return Err(CoreError::Transfer(
+                "stored app settings are unreadable".into(),
+            ));
+        };
+
+        let mut s = AppSettings::default();
+        take_field(&map, "default_dir", &mut s.default_dir);
+        take_field(&map, "max_active", &mut s.max_active);
+        take_field(&map, "threads_per_download", &mut s.threads_per_download);
+        take_field(
+            &map,
+            "global_speed_limit_bps",
+            &mut s.global_speed_limit_bps,
+        );
+        take_field(&map, "force_http1", &mut s.force_http1);
+        take_field(&map, "minimize_to_tray", &mut s.minimize_to_tray);
+        take_field(&map, "auto_update", &mut s.auto_update);
+        take_field(&map, "clipboard_monitor", &mut s.clipboard_monitor);
+        take_field(&map, "list_layout", &mut s.list_layout);
+        take_field(&map, "theme", &mut s.theme);
+        take_field(&map, "firefox_connected", &mut s.firefox_connected);
+        take_field(&map, "chromium_connected", &mut s.chromium_connected);
+
+        self.settings_load_failed.store(false, Ordering::SeqCst);
+        Ok(s)
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
+        if self.settings_load_failed.load(Ordering::SeqCst) {
+            return Err(CoreError::Transfer(
+                "refusing to overwrite stored settings that failed to load".into(),
+            ));
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let existing: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = 'app_settings'",
                 [],
                 |row| row.get(0),
             )
             .optional()?;
-        match raw {
-            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
-            None => Ok(AppSettings::default()),
-        }
-    }
-
-    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
-        let json = serde_json::to_string(settings)
+        let mut merged = match existing {
+            None => serde_json::Map::new(),
+            Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(serde_json::Value::Object(map)) => map,
+                _ => {
+                    return Err(CoreError::Transfer(
+                        "stored app settings are unreadable; refusing to overwrite".into(),
+                    ));
+                }
+            },
+        };
+        let serde_json::Value::Object(updated) = serde_json::to_value(settings)
+            .map_err(|e| CoreError::Transfer(format!("serialize AppSettings: {e}")))?
+        else {
+            return Err(CoreError::Transfer(
+                "serialized AppSettings was not a JSON object".into(),
+            ));
+        };
+        merged.extend(updated);
+        let json = serde_json::to_string(&merged)
             .map_err(|e| CoreError::Transfer(format!("serialize AppSettings: {e}")))?;
-        let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
             "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![json],
         )?;
         Ok(())
+    }
+}
+
+fn take_field<T: serde::de::DeserializeOwned>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    slot: &mut T,
+) {
+    if let Some(val) = map.get(key)
+        && let Ok(parsed) = serde_json::from_value(val.clone())
+    {
+        *slot = parsed;
     }
 }
 
@@ -840,6 +921,68 @@ mod tests {
         assert_eq!(loaded.list_layout, ListLayout::Roomy);
         assert_eq!(loaded.theme, ThemeChoice::System);
         assert!(loaded.auto_update);
+    }
+
+    #[test]
+    fn bad_setting_field_defaults_only_that_field_and_corrupt_json_is_never_overwritten() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)",
+                [r#"{"default_dir":"/srv/keep","max_active":"bad","theme":"FutureTheme","minimize_to_tray":false,"future_section":{"port":6881}}"#],
+            )
+            .unwrap();
+
+        let mut loaded = store.load_settings().unwrap();
+        assert_eq!(loaded.default_dir, PathBuf::from("/srv/keep"));
+        assert!(!loaded.minimize_to_tray);
+        assert_eq!(loaded.max_active, AppSettings::default().max_active);
+        assert_eq!(loaded.theme, ThemeChoice::System);
+
+        // Saving preserves unknown keys from newer versions.
+        loaded.clipboard_monitor = true;
+        store.save_settings(&loaded).unwrap();
+        let raw_after: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'app_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_after).unwrap();
+        assert_eq!(parsed["future_section"]["port"], 6881);
+        assert_eq!(parsed["clipboard_monitor"], true);
+
+        // Unreadable stored JSON errors on load and refuses to be overwritten with defaults.
+        let corrupt = "{not valid json";
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'app_settings'",
+                [corrupt],
+            )
+            .unwrap();
+        assert!(store.load_settings().is_err());
+        assert!(store.save_settings(&AppSettings::default()).is_err());
+        let still_there: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'app_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_there, corrupt);
     }
 
     #[test]

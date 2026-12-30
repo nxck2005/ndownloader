@@ -156,10 +156,19 @@ fn tag_from_release_path(path: &str) -> Option<&str> {
         .then_some(tag)
 }
 
-/// Pre-releases such as `0.6.0-beta.1` never count as newer.
+/// Full releases higher than `current` count as newer; pre-release installs
+/// also upgrade to their matching full release (e.g. `0.7.0-beta.1` -> `0.7.0`),
+/// while pre-release remote tags never count as newer.
 fn is_newer(version: &str, current: &str) -> bool {
     let numbers = |v: &str| -> Option<Vec<u64>> { v.split('.').map(|n| n.parse().ok()).collect() };
-    matches!((numbers(version), numbers(current)), (Some(new), Some(old)) if new > old)
+    let (current_base, is_pre) = match current.split_once('-') {
+        Some((base, pre)) if !pre.is_empty() => (base, true),
+        _ => (current, false),
+    };
+    matches!(
+        (numbers(version), numbers(current_base)),
+        (Some(new), Some(old)) if new > old || (is_pre && new == old)
+    )
 }
 
 /// Streams a file from disk and returns its lowercase hex SHA-256 digest.
@@ -196,8 +205,13 @@ mod tests {
     fn only_a_higher_full_release_is_newer() {
         assert!(is_newer("0.5.10", "0.5.9"));
         assert!(is_newer("1.0.0", "0.9.9"));
+        assert!(is_newer("0.7.0", "0.7.0-beta.1"));
+        assert!(is_newer("0.7.1", "0.7.0-beta.1"));
         assert!(!is_newer("0.5.1", "0.5.1"));
         assert!(!is_newer("0.5.0", "0.5.1"));
+        assert!(!is_newer("0.6.1", "0.7.0-beta.1"));
         assert!(!is_newer("0.6.0-beta.1", "0.5.1"));
+        assert!(!is_newer("0.7.0-beta.2", "0.7.0-beta.1"));
+        assert!(!is_newer("0.7.0", "0.7.0-"));
     }
 }

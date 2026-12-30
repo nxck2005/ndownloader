@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,7 +30,7 @@ pub enum ThemeChoice {
 }
 
 /// Persisted application settings stored in SQLite.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AppSettings {
     pub default_dir: PathBuf,
     pub max_active: usize,
@@ -40,24 +39,14 @@ pub struct AppSettings {
     pub force_http1: bool,
     pub minimize_to_tray: bool,
     /// Only used by copies that were installed with the Windows installer.
-    #[serde(default = "on")]
     pub auto_update: bool,
-    #[serde(default)]
     pub clipboard_monitor: bool,
-    #[serde(default)]
     pub list_layout: ListLayout,
-    #[serde(default)]
     pub theme: ThemeChoice,
     /// The browser extension has reached the app from Firefox.
-    #[serde(default)]
     pub firefox_connected: bool,
     /// The same for Chrome, Brave, Edge, and Chromium.
-    #[serde(default)]
     pub chromium_connected: bool,
-}
-
-fn on() -> bool {
-    true
 }
 
 impl Default for AppSettings {
@@ -133,7 +122,7 @@ pub struct DownloadRecord {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
-    settings_load_failed: Arc<AtomicBool>,
+    settings_warning: Arc<Mutex<Option<String>>>,
 }
 
 impl Store {
@@ -216,7 +205,7 @@ impl Store {
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
-            settings_load_failed: Arc::new(AtomicBool::new(false)),
+            settings_warning: Arc::new(Mutex::new(None)),
         };
         store.recover_unclean_shutdown()?;
         store.scrub_done_rows()?;
@@ -567,32 +556,40 @@ impl Store {
         Ok(())
     }
 
+    /// Returns and clears any one-time warning from resetting unreadable settings.
+    pub fn take_settings_warning(&self) -> Option<String> {
+        self.settings_warning
+            .lock()
+            .expect("settings_warning mutex poisoned")
+            .take()
+    }
+
     pub fn load_settings(&self) -> Result<AppSettings, CoreError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let raw: Option<String> = match conn
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = 'app_settings'",
                 [],
                 |row| row.get(0),
             )
-            .optional()
-        {
-            Ok(raw) => raw,
-            Err(err) => {
-                self.settings_load_failed.store(true, Ordering::SeqCst);
-                return Err(err.into());
-            }
-        };
+            .optional()?;
         let Some(json) = raw else {
-            self.settings_load_failed.store(false, Ordering::SeqCst);
             return Ok(AppSettings::default());
         };
         let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&json)
         else {
-            self.settings_load_failed.store(true, Ordering::SeqCst);
-            return Err(CoreError::Transfer(
-                "stored app settings are unreadable".into(),
-            ));
+            // Back up the raw text and reset so future saves and updates still work.
+            let tx = conn.transaction()?;
+            backup_corrupt_settings(&tx, &json)?;
+            tx.execute("DELETE FROM settings WHERE key = 'app_settings'", [])?;
+            tx.commit()?;
+            drop(conn);
+            *self
+                .settings_warning
+                .lock()
+                .expect("settings_warning mutex poisoned") =
+                Some(SETTINGS_RESET_WARNING.to_string());
+            return Ok(AppSettings::default());
         };
 
         let mut s = AppSettings::default();
@@ -613,32 +610,28 @@ impl Store {
         take_field(&map, "firefox_connected", &mut s.firefox_connected);
         take_field(&map, "chromium_connected", &mut s.chromium_connected);
 
-        self.settings_load_failed.store(false, Ordering::SeqCst);
         Ok(s)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
-        if self.settings_load_failed.load(Ordering::SeqCst) {
-            return Err(CoreError::Transfer(
-                "refusing to overwrite stored settings that failed to load".into(),
-            ));
-        }
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let existing: Option<String> = conn
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let existing: Option<String> = tx
             .query_row(
                 "SELECT value FROM settings WHERE key = 'app_settings'",
                 [],
                 |row| row.get(0),
             )
             .optional()?;
+        let mut backed_up = false;
         let mut merged = match existing {
             None => serde_json::Map::new(),
             Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
                 Ok(serde_json::Value::Object(map)) => map,
                 _ => {
-                    return Err(CoreError::Transfer(
-                        "stored app settings are unreadable; refusing to overwrite".into(),
-                    ));
+                    backup_corrupt_settings(&tx, &raw)?;
+                    backed_up = true;
+                    serde_json::Map::new()
                 }
             },
         };
@@ -652,13 +645,34 @@ impl Store {
         merged.extend(updated);
         let json = serde_json::to_string(&merged)
             .map_err(|e| CoreError::Transfer(format!("serialize AppSettings: {e}")))?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![json],
         )?;
+        tx.commit()?;
+        drop(conn);
+        if backed_up {
+            *self
+                .settings_warning
+                .lock()
+                .expect("settings_warning mutex poisoned") =
+                Some(SETTINGS_RESET_WARNING.to_string());
+        }
         Ok(())
     }
+}
+
+const SETTINGS_RESET_WARNING: &str =
+    "Saved settings were unreadable and reset to defaults (a backup was kept)";
+
+fn backup_corrupt_settings(tx: &rusqlite::Transaction<'_>, raw: &str) -> Result<(), CoreError> {
+    tx.execute(
+        "INSERT INTO settings (key, value) VALUES ('app_settings_backup', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![raw],
+    )?;
+    Ok(())
 }
 
 fn take_field<T: serde::de::DeserializeOwned>(
@@ -924,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn bad_setting_field_defaults_only_that_field_and_corrupt_json_is_never_overwritten() {
+    fn bad_setting_field_defaults_only_that_field_and_corrupt_json_backs_up_and_recovers() {
         let store = Store::open_in_memory().unwrap();
         store
             .conn
@@ -941,6 +955,7 @@ mod tests {
         assert!(!loaded.minimize_to_tray);
         assert_eq!(loaded.max_active, AppSettings::default().max_active);
         assert_eq!(loaded.theme, ThemeChoice::System);
+        assert!(store.take_settings_warning().is_none());
 
         // Saving preserves unknown keys from newer versions.
         loaded.clipboard_monitor = true;
@@ -959,7 +974,8 @@ mod tests {
         assert_eq!(parsed["future_section"]["port"], 6881);
         assert_eq!(parsed["clipboard_monitor"], true);
 
-        // Unreadable stored JSON errors on load and refuses to be overwritten with defaults.
+        // Unreadable stored JSON is backed up, reset to defaults, surfaces a warning,
+        // and still allows subsequent loads (e.g. auto-update check) and saves.
         let corrupt = "{not valid json";
         store
             .conn
@@ -970,19 +986,64 @@ mod tests {
                 [corrupt],
             )
             .unwrap();
-        assert!(store.load_settings().is_err());
-        assert!(store.save_settings(&AppSettings::default()).is_err());
-        let still_there: String = store
+        let recovered = store.load_settings().unwrap();
+        assert_eq!(recovered, AppSettings::default());
+        assert!(recovered.auto_update);
+        assert!(
+            store
+                .take_settings_warning()
+                .is_some_and(|w| w.contains("reset to defaults")),
+            "expected one-time settings reset warning"
+        );
+        assert!(store.take_settings_warning().is_none());
+
+        let backup: String = store
             .conn
             .lock()
             .unwrap()
             .query_row(
-                "SELECT value FROM settings WHERE key = 'app_settings'",
+                "SELECT value FROM settings WHERE key = 'app_settings_backup'",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(still_there, corrupt);
+        assert_eq!(backup, corrupt);
+
+        // Subsequent load (such as main.rs auto_update check on quit) and save succeed.
+        assert!(store.load_settings().unwrap().auto_update);
+        assert!(store.take_settings_warning().is_none());
+        let updated = AppSettings {
+            max_active: 6,
+            ..AppSettings::default()
+        };
+        store.save_settings(&updated).unwrap();
+        assert_eq!(store.load_settings().unwrap().max_active, 6);
+
+        // Saving directly over corrupt JSON also backs it up and recovers cleanly.
+        let corrupt2 = "[1, 2, 3]";
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'app_settings'",
+                [corrupt2],
+            )
+            .unwrap();
+        store.save_settings(&updated).unwrap();
+        assert!(store.take_settings_warning().is_some());
+        let backup2: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'app_settings_backup'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(backup2, corrupt2);
+        assert_eq!(store.load_settings().unwrap().max_active, 6);
     }
 
     #[test]

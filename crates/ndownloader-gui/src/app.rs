@@ -436,6 +436,9 @@ impl AppShell {
         {
             self.status_banner = None;
         }
+        if let Some(msg) = self.store.take_settings_warning() {
+            self.status_banner = Some((msg.into(), true, now));
+        }
         if let Some(err) = self.manager.take_cleanup_errors().into_iter().last() {
             self.status_banner = Some((err.into(), true, now));
         }
@@ -1345,6 +1348,9 @@ impl AppShell {
                 .px(px(24.))
                 .child(
                     h_flex()
+                        .id("status-banner")
+                        .aria_label(text.clone())
+                        .test_support()
                         .max_w(px(560.))
                         .px(px(14.))
                         .py(px(10.))
@@ -2189,6 +2195,54 @@ mod tests {
                 Some("Connected"),
                 "dialog must switch to Connected after a fresh ping arrives"
             );
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn unreadable_settings_shows_banner_and_still_allows_saving(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('app_settings', '{broken json')",
+                [],
+            )
+            .unwrap();
+        }
+        let settings = store.load_settings().unwrap();
+        let manager = Manager::new(ManagerOptions::with_store(store.clone())).unwrap();
+        let grabber = LinkGrabber::new(manager.clone());
+        let store_check = store.clone();
+
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1100.), px(680.)), |window, cx| {
+            let view = cx.new(|cx| {
+                AppShell::new(
+                    manager, grabber, None, store, settings, None, None, window, cx,
+                )
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let banner_node = window.find("status-banner");
+            let banner = banner_node
+                .label()
+                .expect("expected warning banner for reset settings");
+            assert!(
+                banner.contains("reset to defaults"),
+                "unexpected banner text: {banner}"
+            );
+
+            shell.update(cx, |s, cx| s.update_settings(|s| s.max_active = 5, cx));
+            assert_eq!(store_check.load_settings().unwrap().max_active, 5);
         })
         .expect("window update succeeded");
     }

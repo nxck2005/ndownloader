@@ -54,7 +54,8 @@ async fn wait_for_completed_chunk(m: &Manager, id: DownloadId) {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    panic!("download {id:?} never flushed a completed chunk");
+    let row = m.snapshot().into_iter().find(|r| r.id == id);
+    panic!("download {id:?} never flushed a completed chunk: {row:?}");
 }
 
 #[tokio::test]
@@ -1888,20 +1889,26 @@ async fn startup_deduplicates_legacy_shared_part_path_for_cancel_and_resume() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_then_retry_and_cancel_remove_readd_finish_without_cleanup_race() {
-    let data = payload(1024 * 1024); // 16 chunks of 64 KiB so it never finishes before cancel
-    let mut knob = ServerKnob::ranged(data.clone());
-    knob.delay = Duration::from_millis(20);
-    let srv = FakeServer::start_http(knob).await;
+    let data = payload(1024 * 1024); // 16 chunks of 64 KiB (4 chunks per worker)
+    let srv = FakeServer::start_http(ServerKnob::ranged(data.clone())).await;
     let dir = tempfile::tempdir().unwrap();
 
-    let m = Manager::new(ManagerOptions::with_store(Store::open_in_memory().unwrap())).unwrap();
+    let mut mopts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+    mopts.stall_timeout = Duration::from_secs(60);
+    let m = Manager::new(mopts).unwrap();
     let quit = CancellationToken::new();
     m.start(quit.clone());
 
     // 1. Cancel then immediate Retry: watch `m.snapshot()` tightly on a multi-threaded
     // runtime so `.ndpart` must already be deleted the instant state becomes `Canceled`.
+    // Each worker completes 1 chunk (64 KiB -> 4 chunks flush immediately) then hangs at
+    // 100 KiB, so the download can never finish before `cancel()` fires.
     for round in 0..20 {
-        srv.state.lock().unwrap().delay = Duration::from_millis(20);
+        {
+            let mut st = srv.state.lock().unwrap();
+            st.served = 0;
+            st.hang_after = Some(100 * 1024);
+        }
         let name = format!("/retry-race-{round}.bin");
         let part = dir.path().join(format!("retry-race-{round}.bin.ndpart"));
         let id = m.add(add_opts(srv.url(&name), dir.path())).unwrap();
@@ -1928,7 +1935,7 @@ async fn cancel_then_retry_and_cancel_remove_readd_finish_without_cleanup_race()
             ".ndpart must already be deleted before state becomes Canceled"
         );
 
-        srv.state.lock().unwrap().delay = Duration::ZERO;
+        srv.state.lock().unwrap().hang_after = None;
         m.retry(id).unwrap();
         wait_for_state(&m, id, |s| *s == DownloadState::Done).await;
         let out = m
@@ -1944,12 +1951,16 @@ async fn cancel_then_retry_and_cancel_remove_readd_finish_without_cleanup_race()
     // 2. Cancel, immediate Remove (while still Running/cleaning up), then Add again:
     // only one cleanup deletes the old `.ndpart`, and the new download finishes byte-exact.
     for round in 0..10 {
-        srv.state.lock().unwrap().delay = Duration::from_millis(20);
+        {
+            let mut st = srv.state.lock().unwrap();
+            st.served = 0;
+            st.hang_after = Some(100 * 1024);
+        }
         let name = format!("/readd-race-{round}.bin");
         let id1 = m.add(add_opts(srv.url(&name), dir.path())).unwrap();
         wait_for_completed_chunk(&m, id1).await;
 
-        srv.state.lock().unwrap().delay = Duration::ZERO;
+        srv.state.lock().unwrap().hang_after = None;
         m.cancel(id1).unwrap();
         m.remove(id1, false).unwrap();
         let id2 = m.add(add_opts(srv.url(&name), dir.path())).unwrap();

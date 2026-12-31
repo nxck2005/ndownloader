@@ -28,16 +28,110 @@ use ndownloader_core::client::{ClientOptions, build_client};
 use ndownloader_core::grabber::LinkGrabber;
 use ndownloader_core::manager::{Manager, ManagerOptions};
 use ndownloader_core::store::{Store, default_data_dir};
+use ndownloader_core::{DownloadId, DownloadState};
 use ndownloader_ipc::IpcRequest;
 use ndownloader_ipc::transport::{IPC_PATH_ENV, local_endpoint, send_local_request};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tray::{
     SingleInstanceLock, TrayHandle, WINDOWS_OS_SHUTDOWN_BUDGET, install_windows_shutdown_hook,
 };
 use updater::Updater;
+
+/// Coordinates pausing/flushing the download queue during Windows
+/// `WM_QUERYENDSESSION`, recovering cleanly if the user cancels shutdown
+/// (`WM_ENDSESSION` with `wParam == 0`), and running final app exit cleanup.
+struct ShutdownController {
+    manager: Manager,
+    runtime: Arc<tokio::runtime::Runtime>,
+    state: Mutex<ShutdownState>,
+}
+
+struct ShutdownState {
+    queue_cancel: CancellationToken,
+    paused_by_os_shutdown: Vec<DownloadId>,
+    os_shutdown_active: bool,
+    final_shutdown_done: bool,
+}
+
+impl ShutdownController {
+    fn new(
+        manager: Manager,
+        runtime: Arc<tokio::runtime::Runtime>,
+        queue_cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            manager,
+            runtime,
+            state: Mutex::new(ShutdownState {
+                queue_cancel,
+                paused_by_os_shutdown: Vec::new(),
+                os_shutdown_active: false,
+                final_shutdown_done: false,
+            }),
+        }
+    }
+
+    fn prepare_os_shutdown(&self) {
+        let cancel = {
+            let mut st = self.state.lock().expect("shutdown mutex poisoned");
+            if st.final_shutdown_done || st.os_shutdown_active {
+                return;
+            }
+            st.paused_by_os_shutdown = self
+                .manager
+                .snapshot()
+                .into_iter()
+                .filter(|r| r.state == DownloadState::Running)
+                .map(|r| r.id)
+                .collect();
+            st.os_shutdown_active = true;
+            st.queue_cancel.clone()
+        };
+        cancel.cancel();
+        let _ = self.runtime.block_on(async {
+            tokio::time::timeout(WINDOWS_OS_SHUTDOWN_BUDGET, self.manager.wait()).await
+        });
+    }
+
+    fn recover_canceled_os_shutdown(&self) {
+        let (to_resume, fresh_cancel) = {
+            let mut st = self.state.lock().expect("shutdown mutex poisoned");
+            if st.final_shutdown_done || !st.os_shutdown_active {
+                return;
+            }
+            let ids = std::mem::take(&mut st.paused_by_os_shutdown);
+            let fresh = CancellationToken::new();
+            st.queue_cancel = fresh.clone();
+            st.os_shutdown_active = false;
+            (ids, fresh)
+        };
+        for id in to_resume {
+            let _ = self.manager.resume(id);
+        }
+        let _guard = self.runtime.enter();
+        self.manager.start(fresh_cancel);
+    }
+
+    fn finish_normal_quit(&self, grabber: &LinkGrabber, app_cancel: &CancellationToken) {
+        grabber.cancel_probes();
+        app_cancel.cancel();
+        let cancel = {
+            let mut st = self.state.lock().expect("shutdown mutex poisoned");
+            if st.final_shutdown_done {
+                return;
+            }
+            st.final_shutdown_done = true;
+            if st.os_shutdown_active {
+                return;
+            }
+            st.queue_cancel.clone()
+        };
+        cancel.cancel();
+        let _ = self.runtime.block_on(self.manager.wait());
+    }
+}
 
 fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
     Bounds::centered(None, size(px(1280.), px(800.)), cx)
@@ -107,11 +201,14 @@ fn main() {
 
     let manager = Manager::new(manager_opts).expect("failed to initialize download manager");
     let grabber = LinkGrabber::new(manager.clone());
+    // `app_cancel` only fires on final process exit (never during a reversible
+    // Windows `WM_QUERYENDSESSION`), so IPC and the updater survive cancelled shutdowns.
+    let app_cancel = CancellationToken::new();
     let queue_cancel = CancellationToken::new();
     let (ipc_inbox, _ipc_guard) = {
         let _guard = runtime.enter();
         manager.start(queue_cancel.clone());
-        match start_ipc_server(ipc_endpoint, queue_cancel.clone()) {
+        match start_ipc_server(ipc_endpoint, app_cancel.clone()) {
             Ok((inbox, guard)) => (Some(inbox), Some(guard)),
             Err(err) => {
                 eprintln!("ndownloader: failed to start local IPC server: {err}");
@@ -120,25 +217,19 @@ fn main() {
         }
     };
 
-    let updater = Updater::for_installed_app(&data_dir, queue_cancel.clone());
-    let shutdown_done = Arc::new(AtomicBool::new(false));
+    let updater = Updater::for_installed_app(&data_dir, app_cancel.clone());
+    let shutdown = Arc::new(ShutdownController::new(
+        manager.clone(),
+        Arc::clone(&runtime),
+        queue_cancel,
+    ));
     let shutdown_for_os: Arc<dyn Fn() + Send + Sync> = {
-        let done = Arc::clone(&shutdown_done);
-        let grabber = grabber.clone();
-        let queue_cancel = queue_cancel.clone();
-        let manager = manager.clone();
-        let runtime = Arc::clone(&runtime);
-        Arc::new(move || {
-            if done.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            grabber.cancel_probes();
-            queue_cancel.cancel();
-            let _ = runtime.block_on(tokio::time::timeout(
-                WINDOWS_OS_SHUTDOWN_BUDGET,
-                manager.wait(),
-            ));
-        })
+        let ctrl = Arc::clone(&shutdown);
+        Arc::new(move || ctrl.prepare_os_shutdown())
+    };
+    let recover_for_os: Arc<dyn Fn() + Send + Sync> = {
+        let ctrl = Arc::clone(&shutdown);
+        Arc::new(move || ctrl.recover_canceled_os_shutdown())
     };
 
     let updater_gui = updater.clone();
@@ -168,6 +259,7 @@ fn main() {
             let ipc_win = ipc_inbox_slot.take();
             let updater_win = updater_gui.clone();
             let os_shutdown_win = Arc::clone(&shutdown_for_os);
+            let os_recover_win = Arc::clone(&recover_for_os);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -182,7 +274,7 @@ fn main() {
                 },
                 cx,
                 move |window, cx| {
-                    install_windows_shutdown_hook(window, os_shutdown_win);
+                    install_windows_shutdown_hook(window, os_shutdown_win, os_recover_win);
                     cx.new(|cx| {
                         let mut shell = AppShell::new(
                             manager_win,
@@ -205,14 +297,11 @@ fn main() {
 
     // Clean shutdown: drop IPC socket, stop grabber probes, cancel transfers, flush SQLite.
     drop(_ipc_guard);
-    if !shutdown_done.swap(true, Ordering::AcqRel) {
-        grabber.cancel_probes();
-        queue_cancel.cancel();
-        let _ = runtime.block_on(manager.wait());
-    }
+    shutdown.finish_normal_quit(&grabber, &app_cancel);
     let should_install = updater.is_some() && store.load_settings().is_ok_and(|s| s.auto_update);
     // Release SQLite, the Tokio runtime, and the single-instance lock before
     // launching the installer so it can replace and restart the app cleanly.
+    drop(shutdown);
     drop(grabber);
     drop(manager);
     drop(store);
@@ -220,5 +309,232 @@ fn main() {
     drop(_instance_lock);
     if should_install && let Some(updater) = updater {
         updater.install();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use ndownloader_core::RequestSpec;
+    use ndownloader_core::manager::AddOptions;
+    use ndownloader_ipc::IpcResponse;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn start_test_http_server(body: Vec<u8>, hold_body: Arc<AtomicBool>) -> (u16, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+
+        std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let body = body.clone();
+                let hold = Arc::clone(&hold_body);
+                let stop_conn = Arc::clone(&stop_bg);
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = [0u8; 4096];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let is_head = first_line.starts_with("HEAD ");
+                    let range = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range")
+                            .then(|| v.trim().strip_prefix("bytes="))?
+                    });
+                    if is_head {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        return;
+                    }
+                    let (start, end) = match range.and_then(|r| r.split_once('-')) {
+                        Some((a, b)) => {
+                            let s: usize = a.parse().unwrap_or(0);
+                            let e: usize = b.parse().unwrap_or(body.len() - 1).min(body.len() - 1);
+                            (s, e)
+                        }
+                        None => (0, body.len() - 1),
+                    };
+                    let slice = &body[start..=end];
+                    let hdr = if range.is_some() {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            start,
+                            end,
+                            body.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        )
+                    };
+                    if stream.write_all(hdr.as_bytes()).is_err() {
+                        return;
+                    }
+                    let half = slice.len() / 2;
+                    if stream.write_all(&slice[..half]).is_err() {
+                        return;
+                    }
+                    let _ = stream.flush();
+                    while hold.load(Ordering::Relaxed) && !stop_conn.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let _ = stream.write_all(&slice[half..]);
+                });
+            }
+        });
+        (port, stop)
+    }
+
+    #[test]
+    fn shutdown_controller_recovers_after_canceled_os_shutdown_and_keeps_ipc_and_updater_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..128 * 1024).map(|i| ((i * 29) & 0xff) as u8).collect();
+        let hold = Arc::new(AtomicBool::new(true));
+        let (port, srv_stop) = start_test_http_server(data.clone(), Arc::clone(&hold));
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let store = Store::open_in_memory().unwrap();
+        let manager = Manager::new(ManagerOptions::with_store(store)).unwrap();
+        let grabber = LinkGrabber::new(manager.clone());
+        let app_cancel = CancellationToken::new();
+        let queue_cancel = CancellationToken::new();
+        let endpoint = local_endpoint(dir.path());
+
+        let (_inbox, _ipc_guard) = {
+            let _guard = runtime.enter();
+            manager.start(queue_cancel.clone());
+            start_ipc_server(endpoint.clone(), app_cancel.clone()).unwrap()
+        };
+        let shutdown = ShutdownController::new(manager.clone(), Arc::clone(&runtime), queue_cancel);
+
+        let mut opts1 = AddOptions::new(
+            RequestSpec::new(format!("http://127.0.0.1:{port}/one.bin")),
+            dir.path().to_path_buf(),
+        );
+        opts1.threads = Some(2);
+        opts1.chunk_size_override = Some(64 * 1024);
+        let id1 = manager.add(opts1).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(row) = manager.snapshot().into_iter().find(|r| r.id == id1)
+                && row.state == DownloadState::Running
+                && row.progress.done > 0
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Simulate WM_QUERYENDSESSION: active download pauses cleanly while IPC and app_cancel stay live.
+        shutdown.prepare_os_shutdown();
+        assert_eq!(
+            manager
+                .snapshot()
+                .into_iter()
+                .find(|r| r.id == id1)
+                .unwrap()
+                .state,
+            DownloadState::Paused
+        );
+        assert!(
+            !app_cancel.is_cancelled(),
+            "updater/IPC cancellation token must stay active across WM_QUERYENDSESSION"
+        );
+        assert!(matches!(
+            send_local_request(&endpoint, &IpcRequest::Ping { browser: None }),
+            Ok(IpcResponse::Pong { .. })
+        ));
+
+        // Simulate cancelled Windows shutdown (WM_ENDSESSION with wParam = 0).
+        hold.store(false, Ordering::Relaxed);
+        shutdown.recover_canceled_os_shutdown();
+
+        let mut opts2 = AddOptions::new(
+            RequestSpec::new(format!("http://127.0.0.1:{port}/two.bin")),
+            dir.path().to_path_buf(),
+        );
+        opts2.threads = Some(2);
+        opts2.chunk_size_override = Some(64 * 1024);
+        let id2 = manager.add(opts2).unwrap();
+
+        let done_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < done_deadline {
+            let snap = manager.snapshot();
+            let d1 = snap.iter().find(|r| r.id == id1).unwrap().state == DownloadState::Done;
+            let d2 = snap.iter().find(|r| r.id == id2).unwrap().state == DownloadState::Done;
+            if d1 && d2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let snap = manager.snapshot();
+        assert_eq!(
+            snap.iter().find(|r| r.id == id1).unwrap().state,
+            DownloadState::Done
+        );
+        assert_eq!(
+            snap.iter().find(|r| r.id == id2).unwrap().state,
+            DownloadState::Done
+        );
+        assert_eq!(
+            std::fs::read(
+                snap.iter()
+                    .find(|r| r.id == id1)
+                    .unwrap()
+                    .output_path
+                    .as_ref()
+                    .unwrap()
+            )
+            .unwrap(),
+            data
+        );
+        assert_eq!(
+            std::fs::read(
+                snap.iter()
+                    .find(|r| r.id == id2)
+                    .unwrap()
+                    .output_path
+                    .as_ref()
+                    .unwrap()
+            )
+            .unwrap(),
+            data
+        );
+        assert!(matches!(
+            send_local_request(&endpoint, &IpcRequest::Ping { browser: None }),
+            Ok(IpcResponse::Pong { .. })
+        ));
+
+        // Reset flag allows a subsequent OS shutdown or normal quit to save cleanly.
+        shutdown.prepare_os_shutdown();
+        assert!(shutdown.state.lock().unwrap().os_shutdown_active);
+        shutdown.recover_canceled_os_shutdown();
+        assert!(!shutdown.state.lock().unwrap().os_shutdown_active);
+
+        shutdown.finish_normal_quit(&grabber, &app_cancel);
+        assert!(app_cancel.is_cancelled());
+        srv_stop.store(true, Ordering::Relaxed);
     }
 }

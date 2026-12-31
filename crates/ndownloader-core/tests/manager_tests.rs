@@ -1984,3 +1984,80 @@ async fn cancel_then_retry_and_cancel_remove_readd_finish_without_cleanup_race()
     quit.cancel();
     let _ = m.wait().await;
 }
+
+#[tokio::test]
+async fn cancelled_shutdown_restarts_manager_resumes_interrupted_downloads_and_keeps_user_paused() {
+    let data = payload(384 * 1024);
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.hang_after = Some(100 * 1024);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = ManagerOptions::with_store(Store::open_in_memory().unwrap());
+    opts.max_active = 2;
+    let m = Manager::new(opts).unwrap();
+
+    let running_id = m
+        .add(add_opts(srv.url("/running.bin"), dir.path()))
+        .unwrap();
+    let mut paused_opts = add_opts(srv.url("/user-paused.bin"), dir.path());
+    paused_opts.start_paused = true;
+    let user_paused_id = m.add(paused_opts).unwrap();
+
+    let first_cancel = CancellationToken::new();
+    m.start(first_cancel.clone());
+    wait_for_completed_chunk(&m, running_id).await;
+
+    // Simulate WM_QUERYENDSESSION: snapshot running IDs, cancel queue, flush state.
+    let interrupted: Vec<DownloadId> = m
+        .snapshot()
+        .into_iter()
+        .filter(|r| r.state == DownloadState::Running)
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(interrupted, vec![running_id]);
+
+    first_cancel.cancel();
+    let _ = m.wait().await;
+
+    let snap = m.snapshot();
+    assert_eq!(
+        snap.iter().find(|r| r.id == running_id).unwrap().state,
+        DownloadState::Paused
+    );
+    assert_eq!(
+        snap.iter().find(|r| r.id == user_paused_id).unwrap().state,
+        DownloadState::Paused
+    );
+
+    // Simulate WM_ENDSESSION (wParam = 0): shutdown was cancelled; unblock server,
+    // resume only interrupted downloads, restart scheduler, and enqueue a new download.
+    srv.state.lock().unwrap().hang_after = None;
+    for id in interrupted {
+        let _ = m.resume(id);
+    }
+    let second_cancel = CancellationToken::new();
+    m.start(second_cancel.clone());
+    let fresh_id = m.add(add_opts(srv.url("/fresh.bin"), dir.path())).unwrap();
+
+    wait_for_state(&m, running_id, |s| *s == DownloadState::Done).await;
+    wait_for_state(&m, fresh_id, |s| *s == DownloadState::Done).await;
+
+    let final_snap = m.snapshot();
+    let running_row = final_snap.iter().find(|r| r.id == running_id).unwrap();
+    let fresh_row = final_snap.iter().find(|r| r.id == fresh_id).unwrap();
+    let paused_row = final_snap.iter().find(|r| r.id == user_paused_id).unwrap();
+    assert_eq!(
+        fs::read(running_row.output_path.as_ref().unwrap()).unwrap(),
+        data
+    );
+    assert_eq!(
+        fs::read(fresh_row.output_path.as_ref().unwrap()).unwrap(),
+        data
+    );
+    assert_eq!(paused_row.state, DownloadState::Paused);
+
+    // A later real quit still stops cleanly.
+    second_cancel.cancel();
+    let _ = m.wait().await;
+}

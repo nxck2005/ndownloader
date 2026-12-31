@@ -102,7 +102,8 @@ struct QueueItem {
 struct QueueState {
     items: HashMap<DownloadId, QueueItem>,
     order: Vec<DownloadId>,
-    started: bool,
+    scheduler_cancel: Option<CancellationToken>,
+    scheduler_gen: u64,
     stopped: bool,
     active_tasks: usize,
     cleanup_errors: Vec<String>,
@@ -232,16 +233,23 @@ impl Manager {
         Ok(id)
     }
 
-    /// Starts the queue scheduler in the background until `cancel` fires.
+    /// Starts (or restarts after cancellation) the queue scheduler in the
+    /// background until `cancel` fires.
     pub fn start(&self, cancel: CancellationToken) {
-        {
+        let generation = {
             let mut st = self.inner.state.lock().expect("queue mutex poisoned");
-            if st.started {
+            if st
+                .scheduler_cancel
+                .as_ref()
+                .is_some_and(|active| !active.is_cancelled())
+            {
                 return;
             }
-            st.started = true;
+            st.scheduler_gen = st.scheduler_gen.wrapping_add(1);
+            st.scheduler_cancel = Some(cancel.clone());
             st.stopped = false;
-        }
+            st.scheduler_gen
+        };
 
         let inner_cancel = Arc::clone(&self.inner);
         let cancel_watch = cancel.clone();
@@ -252,7 +260,7 @@ impl Manager {
 
         let inner_loop = Arc::clone(&self.inner);
         tokio::spawn(async move {
-            inner_loop.scheduler_loop(cancel).await;
+            inner_loop.scheduler_loop(cancel, generation).await;
         });
     }
 
@@ -708,14 +716,16 @@ impl ManagerInner {
         Ok(())
     }
 
-    async fn scheduler_loop(self: Arc<Self>, cancel: CancellationToken) {
+    async fn scheduler_loop(self: Arc<Self>, cancel: CancellationToken, generation: u64) {
         loop {
             let notified = self.wakeup.notified();
             tokio::pin!(notified);
             {
                 let mut st = self.state.lock().expect("queue mutex poisoned");
-                if cancel.is_cancelled() {
-                    st.stopped = true;
+                if cancel.is_cancelled() || st.scheduler_gen != generation {
+                    if st.scheduler_gen == generation {
+                        st.stopped = true;
+                    }
                     break;
                 }
                 self.schedule_locked(&mut st, &cancel);

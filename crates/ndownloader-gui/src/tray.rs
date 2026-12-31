@@ -105,13 +105,16 @@ fn set_window_shown(window: &Window, shown: bool) {
     }
 }
 
-/// Hooks `WM_QUERYENDSESSION` on Windows so logoff/shutdown while hidden in the
-/// tray registers `ShutdownBlockReasonCreate` on the live `HWND` and saves state
-/// before GPUI's platform window exits on `WM_ENDSESSION`.
+/// Hooks `WM_QUERYENDSESSION` and `WM_ENDSESSION` on Windows so logoff/shutdown
+/// while hidden in the tray registers `ShutdownBlockReasonCreate` on the live
+/// `HWND` and saves state before GPUI's platform window exits on `WM_ENDSESSION`.
+/// If the user cancels Windows shutdown (`WM_ENDSESSION` with `wParam == 0`),
+/// `on_end_session_canceled` restores normal operation.
 #[cfg(windows)]
 pub fn install_windows_shutdown_hook(
     window: &Window,
     on_query_end_session: Arc<dyn Fn() + Send + Sync>,
+    on_end_session_canceled: Arc<dyn Fn() + Send + Sync>,
 ) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -119,7 +122,11 @@ pub fn install_windows_shutdown_hook(
         && let RawWindowHandle::Win32(win32) = handle.as_raw()
     {
         return unsafe {
-            win_shutdown::install_for_hwnd(win32.hwnd.get() as _, on_query_end_session)
+            win_shutdown::install_for_hwnd(
+                win32.hwnd.get() as _,
+                on_query_end_session,
+                on_end_session_canceled,
+            )
         };
     }
     false
@@ -129,6 +136,7 @@ pub fn install_windows_shutdown_hook(
 pub fn install_windows_shutdown_hook(
     _window: &Window,
     _on_query_end_session: Arc<dyn Fn() + Send + Sync>,
+    _on_end_session_canceled: Arc<dyn Fn() + Send + Sync>,
 ) -> bool {
     false
 }
@@ -141,21 +149,26 @@ mod win_shutdown {
         ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy,
     };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_QUERYENDSESSION};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION,
+    };
 
     const SUBCLASS_ID: usize = 0x4E44_5348; // "NDSH"
     pub(super) const BLOCK_REASON: &str = "Saving downloads...";
 
     struct HookState {
         on_query_end_session: Arc<dyn Fn() + Send + Sync>,
+        on_end_session_canceled: Arc<dyn Fn() + Send + Sync>,
     }
 
     pub(super) unsafe fn install_for_hwnd(
         hwnd: HWND,
         on_query_end_session: Arc<dyn Fn() + Send + Sync>,
+        on_end_session_canceled: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         let state = Box::into_raw(Box::new(HookState {
             on_query_end_session,
+            on_end_session_canceled,
         }));
         let ok = unsafe {
             SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, state as usize) != 0
@@ -191,6 +204,13 @@ mod win_shutdown {
                     unsafe { ShutdownBlockReasonDestroy(hwnd) };
                 }
                 1
+            }
+            WM_ENDSESSION => {
+                if wparam == 0 && dw_ref_data != 0 {
+                    let state = unsafe { &*(dw_ref_data as *const HookState) };
+                    (state.on_end_session_canceled)();
+                }
+                unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
             }
             WM_DESTROY => {
                 unsafe { RemoveWindowSubclass(hwnd, Some(subclass_proc), uid_subclass) };
@@ -354,11 +374,11 @@ mod tests {
     fn windows_shutdown_hook_blocks_and_saves_while_hidden_in_tray() {
         use super::win_shutdown;
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CW_USEDEFAULT, CreateWindowExW, DestroyWindow, IsWindow, IsWindowVisible, SW_HIDE,
-            SendMessageW, ShowWindow, WM_QUERYENDSESSION, WS_OVERLAPPEDWINDOW,
+            SendMessageW, ShowWindow, WM_ENDSESSION, WM_QUERYENDSESSION, WS_OVERLAPPEDWINDOW,
         };
 
         struct DropProbe(Arc<AtomicBool>);
@@ -396,13 +416,15 @@ mod tests {
         assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0, "window must be hidden");
         assert_ne!(unsafe { IsWindow(hwnd) }, 0, "window must be live");
 
-        let saved = Arc::new(AtomicBool::new(false));
+        let save_count = Arc::new(AtomicUsize::new(0));
+        let cancel_count = Arc::new(AtomicUsize::new(0));
         let dropped = Arc::new(AtomicBool::new(false));
         let observed_hidden = Arc::new(AtomicBool::new(false));
         let observed_live = Arc::new(AtomicBool::new(false));
         let observed_reason = Arc::new(std::sync::Mutex::new(None::<String>));
 
-        let saved_cb = Arc::clone(&saved);
+        let save_cb = Arc::clone(&save_count);
+        let cancel_cb = Arc::clone(&cancel_count);
         let hidden_cb = Arc::clone(&observed_hidden);
         let live_cb = Arc::clone(&observed_live);
         let reason_cb = Arc::clone(&observed_reason);
@@ -416,9 +438,13 @@ mod tests {
             live_cb.store(unsafe { IsWindow(h) } != 0, Ordering::SeqCst);
             *reason_cb.lock().unwrap() = query_shutdown_block_reason(h);
             std::thread::sleep(Duration::from_millis(50));
-            saved_cb.store(true, Ordering::SeqCst);
+            save_cb.fetch_add(1, Ordering::SeqCst);
         });
-        let installed = unsafe { win_shutdown::install_for_hwnd(hwnd, on_end_session) };
+        let on_canceled: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            cancel_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        let installed =
+            unsafe { win_shutdown::install_for_hwnd(hwnd, on_end_session, on_canceled) };
         assert!(installed, "SetWindowSubclass failed");
 
         let t0 = Instant::now();
@@ -426,7 +452,7 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         assert_eq!(ret, 1, "WM_QUERYENDSESSION must return TRUE after saving");
-        assert!(saved.load(Ordering::SeqCst), "save callback must run");
+        assert_eq!(save_count.load(Ordering::SeqCst), 1);
         assert!(
             observed_hidden.load(Ordering::SeqCst),
             "window must stay hidden in tray during shutdown save"
@@ -445,8 +471,19 @@ mod tests {
             None,
             "ShutdownBlockReasonDestroy must clear reason after saving"
         );
+
+        // Simulate cancelled Windows shutdown (WM_ENDSESSION with wParam = 0):
+        // must invoke the recovery callback, whereas wParam = 1 must not.
+        unsafe { SendMessageW(hwnd, WM_ENDSESSION, 0, 0) };
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+        let ret2 = unsafe { SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0) };
+        assert_eq!(ret2, 1);
+        assert_eq!(save_count.load(Ordering::SeqCst), 2);
+        unsafe { SendMessageW(hwnd, WM_ENDSESSION, 1, 0) };
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+
         println!(
-            "windows_tray_shutdown_win32_proof: hidden=true live=true reason=\"{}\" save_ms={:.1}",
+            "windows_tray_shutdown_win32_proof: hidden=true live=true reason=\"{}\" save_ms={:.1} cancel_recoveries=1",
             win_shutdown::BLOCK_REASON,
             elapsed_ms
         );
@@ -511,6 +548,7 @@ mod tests {
                             std::thread::sleep(Duration::from_millis(50));
                             saved_cb.store(true, Ordering::SeqCst);
                         }),
+                        Arc::new(|| {}),
                     ),
                     "failed to install shutdown hook on live GPUI window"
                 );

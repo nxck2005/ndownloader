@@ -102,6 +102,9 @@ struct TransferMeta {
     chunk_size: Option<u64>,
     category: Category,
     completed_chunks: HashSet<u32>,
+    /// Finished chunks not yet synced to disk and recorded in SQLite.
+    /// Shown in live progress snapshots only; never used for resume or SQLite.
+    unsaved_chunks: HashSet<u32>,
     active_cancel: Option<CancellationToken>,
     probing: bool,
     /// How many connections the server accepts, once it has turned some away.
@@ -139,7 +142,9 @@ struct AttemptGuard {
 impl Drop for AttemptGuard {
     fn drop(&mut self) {
         self.prog.stop();
-        self.meta.lock().expect("meta mutex poisoned").active_cancel = None;
+        let mut m = self.meta.lock().expect("meta mutex poisoned");
+        m.active_cancel = None;
+        m.unsaved_chunks.clear();
     }
 }
 
@@ -232,8 +237,14 @@ impl Download {
             && cs > 0
         {
             snap.chunk_count = size.div_ceil(cs) as u32;
-            let mut completed: Vec<u32> = m.completed_chunks.iter().copied().collect();
+            let mut completed: Vec<u32> = m
+                .completed_chunks
+                .iter()
+                .chain(m.unsaved_chunks.iter())
+                .copied()
+                .collect();
             completed.sort_unstable();
+            completed.dedup();
             snap.completed_chunks = completed;
         }
         snap.retry = m.retry.map(|(server_busy, at)| RetryWait {
@@ -288,6 +299,7 @@ impl Download {
         m.part_path = None;
         m.chunk_size = None;
         m.completed_chunks.clear();
+        m.unsaved_chunks.clear();
         m.max_workers = None;
         self.prog.reset();
         self.prog.set_total(None);
@@ -305,6 +317,7 @@ impl Download {
             let mut m = self.meta.lock().expect("meta mutex poisoned");
             m.final_path = None;
             m.completed_chunks.clear();
+            m.unsaved_chunks.clear();
             self.prog.reset();
             self.prog.stop();
             if !delete_from_disk {
@@ -754,6 +767,7 @@ impl Download {
         {
             let mut m = self.meta.lock().expect("meta mutex poisoned");
             m.completed_chunks.clear();
+            m.unsaved_chunks.clear();
             self.prog.reset();
             self.prog.set_total(target.size);
         }
@@ -1022,11 +1036,9 @@ impl Download {
         if let Some(store) = &self.cfg.store {
             store.clear_completed_chunks(self.cfg.id)?;
         }
-        self.meta
-            .lock()
-            .expect("meta mutex poisoned")
-            .completed_chunks
-            .clear();
+        let mut m = self.meta.lock().expect("meta mutex poisoned");
+        m.completed_chunks.clear();
+        m.unsaved_chunks.clear();
         Ok(())
     }
 
@@ -1140,8 +1152,14 @@ impl Download {
 /// A server that asks for a longer wait gets no automatic retry.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(15 * 60);
 
-const CHUNK_SYNC_BATCH: usize = 4;
-const CHUNK_SYNC_INTERVAL: Duration = Duration::from_millis(250);
+const CHUNK_SYNC_BYTES: u64 = 128 * 1024 * 1024;
+const CHUNK_SYNC_INTERVAL: Duration = Duration::from_secs(15);
+
+struct PendingFlush {
+    chunks: Vec<u32>,
+    bytes: u64,
+    last_flush: Instant,
+}
 
 /// Batches completed chunk indices, syncing `.ndpart` data to disk *before*
 /// recording those chunks as complete in SQLite.
@@ -1150,7 +1168,7 @@ struct ChunkFlusher {
     file: Arc<File>,
     meta: Arc<Mutex<TransferMeta>>,
     store: Option<Store>,
-    pending: Mutex<(Vec<u32>, Instant)>,
+    pending: Mutex<PendingFlush>,
     flush_lock: tokio::sync::Mutex<()>,
 }
 
@@ -1166,16 +1184,26 @@ impl ChunkFlusher {
             file,
             meta,
             store,
-            pending: Mutex::new((Vec::new(), Instant::now())),
+            pending: Mutex::new(PendingFlush {
+                chunks: Vec::new(),
+                bytes: 0,
+                last_flush: Instant::now(),
+            }),
             flush_lock: tokio::sync::Mutex::new(()),
         }
     }
 
-    async fn record(&self, chunk_index: u32) -> Result<(), CoreError> {
+    async fn record(&self, chunk_index: u32, chunk_bytes: u64) -> Result<(), CoreError> {
+        self.meta
+            .lock()
+            .expect("meta mutex poisoned")
+            .unsaved_chunks
+            .insert(chunk_index);
         let should_flush = {
             let mut p = self.pending.lock().expect("chunk flush mutex poisoned");
-            p.0.push(chunk_index);
-            p.0.len() >= CHUNK_SYNC_BATCH || p.1.elapsed() >= CHUNK_SYNC_INTERVAL
+            p.chunks.push(chunk_index);
+            p.bytes = p.bytes.saturating_add(chunk_bytes);
+            p.bytes >= CHUNK_SYNC_BYTES || p.last_flush.elapsed() >= CHUNK_SYNC_INTERVAL
         };
         if should_flush {
             self.flush_all().await?;
@@ -1185,13 +1213,14 @@ impl ChunkFlusher {
 
     async fn flush_all(&self) -> Result<(), CoreError> {
         let _guard = self.flush_lock.lock().await;
-        let batch: Vec<u32> = {
+        let (batch, batch_bytes) = {
             let mut p = self.pending.lock().expect("chunk flush mutex poisoned");
-            if p.0.is_empty() {
+            if p.chunks.is_empty() {
                 return Ok(());
             }
-            p.1 = Instant::now();
-            std::mem::take(&mut p.0)
+            p.last_flush = Instant::now();
+            let bytes = std::mem::replace(&mut p.bytes, 0);
+            (std::mem::take(&mut p.chunks), bytes)
         };
 
         let f = Arc::clone(&self.file);
@@ -1200,22 +1229,20 @@ impl ChunkFlusher {
             .map_err(|e| CoreError::Transfer(format!("chunk sync task failed: {e}")))?
         {
             // Keep unsynced indices queued so a retry/final flush can try again.
-            self.pending
-                .lock()
-                .expect("chunk flush mutex poisoned")
-                .0
-                .extend(batch);
+            let mut p = self.pending.lock().expect("chunk flush mutex poisoned");
+            p.chunks.extend(batch);
+            p.bytes = p.bytes.saturating_add(batch_bytes);
             return Err(CoreError::Io(err));
         }
 
         if let Some(store) = &self.store {
             store.mark_chunks_complete(self.id, &batch)?;
         }
-        self.meta
-            .lock()
-            .expect("meta mutex poisoned")
-            .completed_chunks
-            .extend(batch);
+        let mut m = self.meta.lock().expect("meta mutex poisoned");
+        for &idx in &batch {
+            m.unsaved_chunks.remove(&idx);
+        }
+        m.completed_chunks.extend(batch);
         Ok(())
     }
 }
@@ -1412,7 +1439,7 @@ async fn save_chunks(
                 let mut work = ctx.work.lock().expect("work mutex poisoned");
                 work.finish_chunk(ctx.worker_id)
             };
-            ctx.flusher.record(index).await?;
+            ctx.flusher.record(index, chunk.len()).await?;
             let slot_wanted = ctx
                 .limiter
                 .as_ref()

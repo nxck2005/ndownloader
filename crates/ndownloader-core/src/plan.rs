@@ -1,7 +1,7 @@
 //! Adaptive byte-range chunk planning.
 
 pub const MIN_ADAPTIVE_CHUNK_SIZE: u64 = 256 * 1024; // 256 KiB
-pub const MAX_ADAPTIVE_CHUNK_SIZE: u64 = 4 * 1024 * 1024; // 4 MiB
+pub const MAX_ADAPTIVE_CHUNK_SIZE: u64 = 1024 * 1024; // 1 MiB
 const CHUNK_ALIGN: u64 = 64 * 1024; // 64 KiB
 
 /// Inclusive byte range matching HTTP `Range: bytes=start-end`.
@@ -26,7 +26,7 @@ impl Chunk {
 /// workers while huge files keep request overhead bounded.
 ///
 /// Targets ~4 chunks per worker, rounded up to 64 KiB and clamped to
-/// `[256 KiB, 4 MiB]`.
+/// `[256 KiB, 1 MiB]`.
 pub fn adaptive_chunk_size(size: u64, threads: usize) -> u64 {
     let target_chunks = (threads.max(1) as u64).saturating_mul(4);
     let raw = size.div_ceil(target_chunks);
@@ -261,7 +261,7 @@ mod tests {
         let mid = adaptive_chunk_size(20 * 1024 * 1024, 8);
         assert!(mid > MIN_ADAPTIVE_CHUNK_SIZE && mid < MAX_ADAPTIVE_CHUNK_SIZE);
         assert_eq!(mid % CHUNK_ALIGN, 0);
-        // Huge file clamps at 4 MiB.
+        // Huge file clamps at 1 MiB.
         assert_eq!(
             adaptive_chunk_size(2 * 1024 * 1024 * 1024, 8),
             MAX_ADAPTIVE_CHUNK_SIZE

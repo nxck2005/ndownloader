@@ -1102,3 +1102,29 @@ async fn server_capped_short_206_responses_complete_without_error_backoff() {
     d.run(CancellationToken::new()).await.unwrap();
     assert_eq!(fs::read(d.info().1.unwrap()).unwrap(), data);
 }
+
+#[tokio::test]
+async fn connection_cut_every_3mb_still_finishes_with_1mb_adaptive_chunks() {
+    // 16 MiB with 1 worker would pick 4 MiB chunks under the old cap and fail
+    // when every connection drops after 3 MiB; with the 1 MiB cap each drop
+    // saves 3 chunks and the file completes byte-exact.
+    let data = payload(16 * 1024 * 1024);
+    let mut knob = ServerKnob::ranged(data.clone());
+    knob.cut_range_after = Some(3 * 1024 * 1024);
+    let srv = FakeServer::start_http(knob).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(1, srv.url("/cut-3mb.bin"), dir.path());
+    cfg.threads = 1;
+    cfg.chunk_size_override = None;
+    cfg.max_retries = 2;
+    let d = Download::new(cfg);
+
+    d.run(CancellationToken::new())
+        .await
+        .expect("download should finish when connections drop after 3 MiB");
+    let final_path = d.info().1.unwrap();
+    assert_eq!(d.progress_snapshot().chunk_count, 16);
+    assert_eq!(fs::read(&final_path).unwrap(), data);
+    assert!(!part_path(&final_path).exists());
+}

@@ -82,6 +82,8 @@ pub struct ServerKnob {
     pub hang_only_request: Option<usize>,
     /// Caps any 206 range response to at most this many bytes.
     pub max_range_bytes: Option<u64>,
+    /// Abruptly ends every 206 body after this many bytes while keeping full Content-Length.
+    pub cut_range_after: Option<usize>,
     pub content_disposition: Option<String>,
     pub raw_content_disposition: Option<Vec<u8>>,
     pub redirect_from: Option<String>,
@@ -125,6 +127,7 @@ impl ServerKnob {
             hang_after: None,
             hang_only_request: None,
             max_range_bytes: None,
+            cut_range_after: None,
             content_disposition: None,
             raw_content_disposition: None,
             redirect_from: None,
@@ -337,6 +340,7 @@ async fn handle(
         mut hang_after,
         hang_only_request,
         max_range_bytes,
+        cut_range_after,
         disposition,
         raw_disposition,
         redirect,
@@ -398,6 +402,7 @@ async fn handle(
             st.hang_after,
             st.hang_only_request,
             st.max_range_bytes,
+            st.cut_range_after,
             st.content_disposition.clone(),
             st.raw_content_disposition.clone(),
             redirect,
@@ -550,13 +555,19 @@ async fn handle(
 
     let body = match hang_after {
         Some(prefix) => hanging_body(slice, prefix),
-        None => PacedBody {
-            left: Bytes::from(slice),
-            delay,
-            sleep: None,
-            open: Some(open_guard),
+        None => {
+            let send = match cut_range_after {
+                Some(cut) if cut < slice.len() => Bytes::from(slice[..cut].to_vec()),
+                _ => Bytes::from(slice),
+            };
+            PacedBody {
+                left: send,
+                delay,
+                sleep: None,
+                open: Some(open_guard),
+            }
+            .boxed()
         }
-        .boxed(),
     };
     Ok(builder.body(body).unwrap())
 }

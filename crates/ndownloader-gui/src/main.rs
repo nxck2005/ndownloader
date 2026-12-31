@@ -107,8 +107,24 @@ impl ShutdownController {
             st.os_shutdown_active = false;
             (ids, fresh)
         };
+        let states: std::collections::HashMap<DownloadId, DownloadState> = self
+            .manager
+            .snapshot()
+            .into_iter()
+            .map(|row| (row.id, row.state))
+            .collect();
         for id in to_resume {
-            let _ = self.manager.resume(id);
+            match states.get(&id) {
+                Some(DownloadState::Paused) => {
+                    let _ = self.manager.resume(id);
+                }
+                // Non-resumable downloads interrupted by `prepare_os_shutdown`
+                // end as `Canceled`; restart them from zero, but never retry `Done`.
+                Some(DownloadState::Canceled) => {
+                    let _ = self.manager.retry(id);
+                }
+                _ => {}
+            }
         }
         let _guard = self.runtime.enter();
         self.manager.start(fresh_cancel);
@@ -323,7 +339,11 @@ mod shutdown_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    fn start_test_http_server(body: Vec<u8>, hold_body: Arc<AtomicBool>) -> (u16, Arc<AtomicBool>) {
+    fn start_test_http_server(
+        body: Vec<u8>,
+        hold_body: Arc<AtomicBool>,
+        accept_ranges: bool,
+    ) -> (u16, Arc<AtomicBool>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
@@ -346,16 +366,27 @@ mod shutdown_tests {
                     let req = String::from_utf8_lossy(&req_buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
                     let is_head = first_line.starts_with("HEAD ");
-                    let range = req.lines().find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("range")
-                            .then(|| v.trim().strip_prefix("bytes="))?
-                    });
+                    let range = if accept_ranges {
+                        req.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("range")
+                                .then(|| v.trim().strip_prefix("bytes="))?
+                        })
+                    } else {
+                        None
+                    };
                     if is_head {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
+                        let hdr = if accept_ranges {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                        };
                         let _ = stream.write_all(hdr.as_bytes());
                         return;
                     }
@@ -376,9 +407,14 @@ mod shutdown_tests {
                             end,
                             body.len()
                         )
-                    } else {
+                    } else if accept_ranges {
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             slice.len()
                         )
                     };
@@ -405,7 +441,7 @@ mod shutdown_tests {
         let dir = tempfile::tempdir().unwrap();
         let data: Vec<u8> = (0..128 * 1024).map(|i| ((i * 29) & 0xff) as u8).collect();
         let hold = Arc::new(AtomicBool::new(true));
-        let (port, srv_stop) = start_test_http_server(data.clone(), Arc::clone(&hold));
+        let (port, srv_stop) = start_test_http_server(data.clone(), Arc::clone(&hold), true);
 
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -536,5 +572,137 @@ mod shutdown_tests {
         shutdown.finish_normal_quit(&grabber, &app_cancel);
         assert!(app_cancel.is_cancelled());
         srv_stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn shutdown_controller_retries_non_resumable_download_after_canceled_shutdown_without_retrying_done()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..96 * 1024)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let hold_nr = Arc::new(AtomicBool::new(true));
+        let hold_done = Arc::new(AtomicBool::new(false));
+        let (nr_port, nr_stop) = start_test_http_server(data.clone(), Arc::clone(&hold_nr), false);
+        let (done_port, done_stop) =
+            start_test_http_server(data.clone(), Arc::clone(&hold_done), false);
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let store = Store::open_in_memory().unwrap();
+        let manager = Manager::new(ManagerOptions::with_store(store)).unwrap();
+        let grabber = LinkGrabber::new(manager.clone());
+        let app_cancel = CancellationToken::new();
+        let queue_cancel = CancellationToken::new();
+        {
+            let _guard = runtime.enter();
+            manager.start(queue_cancel.clone());
+        }
+        let shutdown = ShutdownController::new(manager.clone(), Arc::clone(&runtime), queue_cancel);
+
+        // First finish one download so we can verify recovery never retries a Done row.
+        let done_id = manager
+            .add(AddOptions::new(
+                RequestSpec::new(format!("http://127.0.0.1:{done_port}/already-done.bin")),
+                dir.path().to_path_buf(),
+            ))
+            .unwrap();
+        let done_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < done_deadline {
+            if manager
+                .snapshot()
+                .into_iter()
+                .find(|r| r.id == done_id)
+                .is_some_and(|r| r.state == DownloadState::Done)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let done_path_before = manager
+            .snapshot()
+            .into_iter()
+            .find(|r| r.id == done_id)
+            .unwrap()
+            .output_path
+            .unwrap();
+
+        // Start a non-resumable download and wait until bytes are streaming.
+        let nr_id = manager
+            .add(AddOptions::new(
+                RequestSpec::new(format!("http://127.0.0.1:{nr_port}/no-ranges.bin")),
+                dir.path().to_path_buf(),
+            ))
+            .unwrap();
+        let stream_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < stream_deadline {
+            if let Some(row) = manager.snapshot().into_iter().find(|r| r.id == nr_id)
+                && row.state == DownloadState::Running
+                && row.progress.done > 0
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Simulate WM_QUERYENDSESSION: non-resumable download becomes Canceled.
+        shutdown.prepare_os_shutdown();
+        // Also simulate a row that finished right as prepare_os_shutdown snapshotted it.
+        shutdown
+            .state
+            .lock()
+            .unwrap()
+            .paused_by_os_shutdown
+            .push(done_id);
+        assert_eq!(
+            manager
+                .snapshot()
+                .into_iter()
+                .find(|r| r.id == nr_id)
+                .unwrap()
+                .state,
+            DownloadState::Canceled
+        );
+
+        // Simulate WM_ENDSESSION (wParam = 0): non-resumable download must retry and finish,
+        // while the Done row must NOT be retried or forked.
+        hold_nr.store(false, Ordering::Relaxed);
+        shutdown.recover_canceled_os_shutdown();
+
+        let finish_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < finish_deadline {
+            if manager
+                .snapshot()
+                .into_iter()
+                .find(|r| r.id == nr_id)
+                .is_some_and(|r| r.state == DownloadState::Done)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let snap = manager.snapshot();
+        let nr_row = snap.iter().find(|r| r.id == nr_id).unwrap();
+        let done_row = snap.iter().find(|r| r.id == done_id).unwrap();
+        assert_eq!(nr_row.state, DownloadState::Done);
+        assert_eq!(
+            std::fs::read(nr_row.output_path.as_ref().unwrap()).unwrap(),
+            data
+        );
+        assert_eq!(done_row.state, DownloadState::Done);
+        assert_eq!(done_row.output_path.as_ref(), Some(&done_path_before));
+        assert!(
+            !dir.path().join("already-done (1).bin").exists(),
+            "recovery must never retry a Done download"
+        );
+
+        shutdown.finish_normal_quit(&grabber, &app_cancel);
+        nr_stop.store(true, Ordering::Relaxed);
+        done_stop.store(true, Ordering::Relaxed);
     }
 }

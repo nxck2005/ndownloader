@@ -444,6 +444,10 @@ fn run_benchmark(args: &Args) {
         let _ = seeder.pop_alerts();
         thread::sleep(Duration::from_millis(50));
     }
+    let after_seed_priv = private_memory_bytes();
+    if let Some(mem) = after_seed_priv {
+        peak_priv = peak_priv.max(mem);
+    }
 
     let mut leecher =
         TorrentSession::new(&SessionConfig::loopback(args.disk_mode)).expect("start leecher");
@@ -458,15 +462,24 @@ fn run_benchmark(args: &Args) {
         .expect("connect peer");
 
     let pause_target = (total_bytes as f64 * 0.30) as i64;
+    let mark_25 = (total_bytes / 4) as i64;
+    let mark_50 = (total_bytes / 2) as i64;
+    let mark_75 = (total_bytes * 3 / 4) as i64;
+    let mut mem_at_25 = None;
+    let mut mem_at_50 = None;
+    let mut mem_at_75 = None;
     let xfer_start = Instant::now();
     let mut last_reconnect = Instant::now();
     loop {
         let _ = seeder.pop_alerts();
         let _ = leecher.pop_alerts();
+        let st = leecher.status(leech_id).expect("leech status");
         if let Some(mem) = private_memory_bytes() {
             peak_priv = peak_priv.max(mem);
+            if mem_at_25.is_none() && st.total_done >= mark_25 {
+                mem_at_25 = Some(mem);
+            }
         }
-        let st = leecher.status(leech_id).expect("leech status");
         if st.total_done >= pause_target || st.is_finished {
             break;
         }
@@ -570,10 +583,16 @@ fn run_benchmark(args: &Args) {
     loop {
         let _ = seeder.pop_alerts();
         let _ = leecher2.pop_alerts();
+        let st = leecher2.status(leech_id2).expect("leech2 status");
         if let Some(mem) = private_memory_bytes() {
             peak_priv = peak_priv.max(mem);
+            if mem_at_50.is_none() && st.total_done >= mark_50 {
+                mem_at_50 = Some(mem);
+            }
+            if mem_at_75.is_none() && st.total_done >= mark_75 {
+                mem_at_75 = Some(mem);
+            }
         }
-        let st = leecher2.status(leech_id2).expect("leech2 status");
         if st.is_finished {
             break;
         }
@@ -588,6 +607,10 @@ fn run_benchmark(args: &Args) {
             total_bytes
         );
         thread::sleep(Duration::from_millis(100));
+    }
+    let mem_at_100 = private_memory_bytes();
+    if let Some(mem) = mem_at_100 {
+        peak_priv = peak_priv.max(mem);
     }
 
     // Let `second_tick()` flush `all_time_download` for the post-resume transfer.
@@ -606,6 +629,7 @@ fn run_benchmark(args: &Args) {
 
     drop(leecher2);
     drop(seeder);
+    let after_drop_priv = private_memory_bytes();
 
     // Flush OS dirty cache for the finished file so the OS disk counter captures
     // 100% of the real bytes written (never under-counting cached pages).
@@ -741,9 +765,22 @@ fn run_benchmark(args: &Args) {
     }
     match (baseline_priv_mb, peak_priv_mb) {
         (Some(base), Some(peak)) => {
+            let fmt_mb = |v: Option<u64>| match v {
+                Some(b) => format!("{:.2}", b as f64 / MIB as f64),
+                None => "-".into(),
+            };
             println!(
                 "private_memory_mb        : baseline={:.2} MiB, peak={:.2} MiB (gate < {:.0} MiB)",
                 base, peak, MAX_PRIVATE_MEM_MIB
+            );
+            println!(
+                "private_memory_curve_mb  : seed={} 25%={} 50%={} 75%={} 100%={} after_drop={}",
+                fmt_mb(after_seed_priv),
+                fmt_mb(mem_at_25),
+                fmt_mb(mem_at_50),
+                fmt_mb(mem_at_75),
+                fmt_mb(mem_at_100),
+                fmt_mb(after_drop_priv)
             );
         }
         _ => println!("private_memory_mb        : unavailable on this OS"),

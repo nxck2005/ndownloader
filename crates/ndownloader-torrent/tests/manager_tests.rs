@@ -337,10 +337,14 @@ fn multi_file_loopback_transfer_selective_skip_priorities_cache_flushed_and_deta
             .any(|t| t.url == "http://127.0.0.1:9191/announce")
     );
 
-    // Un-skip skip.bin -> downloads remaining file and flushes cleanly.
+    // Un-skip skip.bin -> clears `ready_to_open` immediately until the second `CacheFlushed` arrives.
     leecher
         .set_file_priorities(dl_id, vec![(idx_skip, file_priority::NORMAL)])
         .unwrap();
+    assert!(
+        !snap_of(&leecher, dl_id).unwrap().ready_to_open,
+        "un-skipping a file must clear ready_to_open until new pieces flush"
+    );
     let _ = leecher.connect_peer(dl_id, "127.0.0.1", seeder.listen_port());
     wait_until(Duration::from_secs(20), "full finish after un-skip", || {
         leecher.refresh_now();

@@ -2326,6 +2326,9 @@ impl WorkerEngine {
         id: TorrentId,
         priorities: &[(i32, u8)],
     ) -> Result<(), TorrentError> {
+        // Drain any prior `CacheFlushed` alerts before mutating file priorities so an
+        // earlier flush cannot re-set `ready_to_open` after un-skipping a file.
+        self.drain_alerts();
         let (hid, save_dir, files, is_stopped) = {
             let entry = self.torrents.get(&id).ok_or(TorrentError::NotFound(id))?;
             (
@@ -2363,15 +2366,19 @@ impl WorkerEngine {
             }
         }
 
+        let prev_prios: HashMap<i32, u8> = self.current_file_priorities(id).into_iter().collect();
+        let unskipping = priorities.iter().any(|&(idx, p)| {
+            p > file_priority::SKIP && prev_prios.get(&idx).copied() == Some(file_priority::SKIP)
+        });
+
         let ses = self
             .session
             .as_ref()
             .ok_or_else(|| TorrentError::InvalidState("session not started".into()))?;
         ses.set_file_priorities(hid, priorities)?;
-        if priorities.iter().any(|&(_, p)| p > file_priority::SKIP)
-            && ses.status(hid).is_ok_and(|st| !st.is_finished)
-            && let Some(entry) = self.torrents.get_mut(&id)
-        {
+        if unskipping && let Some(entry) = self.torrents.get_mut(&id) {
+            // `file_priority()` is async on libtorrent's network thread, so clear
+            // `ready_to_open` immediately rather than reading a stale `is_finished`.
             entry.ready_to_open = false;
         }
         let _ = ses.save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
@@ -3039,6 +3046,10 @@ impl WorkerEngine {
             let Ok(st) = ses.status(hid) else {
                 continue;
             };
+
+            if !st.is_finished {
+                entry.ready_to_open = false;
+            }
 
             // Enforce seeding ratio & max seed time once finished and flushed (unless overridden).
             if st.is_finished

@@ -178,6 +178,28 @@ endif()
     shutil.rmtree(src_dir, ignore_errors=True)
 
 
+def windows_perl() -> str:
+    for candidate in (
+        r"C:\Strawberry\perl\bin\perl.exe",
+        r"C:\Perl64\bin\perl.exe",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    return shutil.which("perl") or "perl"
+
+
+def windows_tool_env() -> dict[str, str]:
+    env = os.environ.copy()
+    extra_dirs = [
+        r"C:\Strawberry\perl\bin",
+        r"C:\Program Files\NASM",
+    ]
+    existing = [d for d in extra_dirs if Path(d).is_dir()]
+    if existing:
+        env["PATH"] = os.pathsep.join(existing) + os.pathsep + env.get("PATH", "")
+    return env
+
+
 def build_openssl(archive: Path, build_root: Path, prefix: Path, jobs: int) -> None:
     is_win = platform.system() == "Windows"
     crypto_lib = prefix / "lib" / ("libcrypto.lib" if is_win else "libcrypto.a")
@@ -209,15 +231,17 @@ def build_openssl(archive: Path, build_root: Path, prefix: Path, jobs: int) -> N
     ]
 
     if sys_name == "Windows":
+        win_env = windows_tool_env()
+        perl_exe = windows_perl()
         target = "VC-WIN64A"
-        extra = [] if shutil.which("nasm") else ["no-asm"]
-        run(["perl", "Configure", target, *common, *extra], cwd=top)
-        make_tool = shutil.which("jom") or "nmake"
+        extra = [] if shutil.which("nasm", path=win_env.get("PATH")) else ["no-asm"]
+        run([perl_exe, "Configure", target, *common, *extra], cwd=top, env=win_env)
+        make_tool = shutil.which("jom", path=win_env.get("PATH")) or "nmake"
         if Path(make_tool).stem.lower() == "jom":
-            run([make_tool, f"-j{jobs}", "build_libs"], cwd=top)
+            run([make_tool, f"-j{jobs}", "build_libs"], cwd=top, env=win_env)
         else:
-            run([make_tool, "build_libs"], cwd=top)
-        run(["nmake", "install_dev"], cwd=top)
+            run([make_tool, "build_libs"], cwd=top, env=win_env)
+        run(["nmake", "install_dev"], cwd=top, env=win_env)
     elif sys_name == "Darwin":
         target = "darwin64-arm64-cc" if machine in ("arm64", "aarch64") else "darwin64-x86_64-cc"
         run(["perl", "Configure", target, *common], cwd=top)
@@ -251,6 +275,8 @@ def build_libtorrent(archive: Path, build_root: Path, prefix: Path, jobs: int) -
     shutil.copy2(top / "COPYING", lic_dir / "LIBTORRENT_LICENSE.txt")
 
     boost_dir = prefix / "lib" / "cmake" / f"Boost-{DEPS['boost']['version']}"
+    prefix_cmake = prefix.as_posix()
+    boost_cmake = boost_dir.as_posix()
     cmake_args = [
         "cmake",
         "-S",
@@ -260,8 +286,8 @@ def build_libtorrent(archive: Path, build_root: Path, prefix: Path, jobs: int) -
         "-G",
         "Ninja",
         "-DCMAKE_BUILD_TYPE=Release",
-        f"-DCMAKE_INSTALL_PREFIX={prefix}",
-        f"-DCMAKE_PREFIX_PATH={prefix}",
+        f"-DCMAKE_INSTALL_PREFIX={prefix_cmake}",
+        f"-DCMAKE_PREFIX_PATH={prefix_cmake}",
         "-DCMAKE_INSTALL_LIBDIR=lib",
         "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DBUILD_SHARED_LIBS=OFF",
@@ -274,9 +300,9 @@ def build_libtorrent(archive: Path, build_root: Path, prefix: Path, jobs: int) -
         "-Dbuild_examples=OFF",
         "-Dbuild_tools=OFF",
         "-Dpython-bindings=OFF",
-        f"-DOPENSSL_ROOT_DIR={prefix}",
+        f"-DOPENSSL_ROOT_DIR={prefix_cmake}",
         "-DOPENSSL_USE_STATIC_LIBS=ON",
-        f"-DBoost_DIR={boost_dir}",
+        f"-DBoost_DIR={boost_cmake}",
     ]
     if is_win:
         cmake_args.extend(

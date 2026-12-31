@@ -7,7 +7,9 @@ pub mod store;
 
 use cxx::UniquePtr;
 use ffi::bridge;
+use paths::RawTorrentFile;
 use std::path::{Path, PathBuf};
+use store::EncryptionMode;
 use thiserror::Error;
 
 pub use ffi::bridge::{AlertKind, DiskIoMode, TorrentFormat};
@@ -15,6 +17,18 @@ pub use ffi::bridge::{AlertKind, DiskIoMode, TorrentFormat};
 /// Default alert queue limit (well above `libtorrent`'s 2,000 default so
 /// save/delete alerts are never dropped).
 pub const DEFAULT_ALERT_QUEUE_SIZE: i32 = 50_000;
+
+/// Default tracker `stopped` announce timeout in seconds (matching our 2 s
+/// shutdown budget instead of `libtorrent`'s 5 s default).
+pub const DEFAULT_STOP_TRACKER_TIMEOUT_SECS: i32 = 2;
+
+/// BitTorrent file priority values matching `libtorrent::download_priority_t`.
+pub mod file_priority {
+    pub const SKIP: u8 = 0;
+    pub const NORMAL: u8 = 4;
+    pub const HIGH: u8 = 6;
+    pub const MAX: u8 = 7;
+}
 
 /// Bitflags for [`TorrentSession::save_resume_data`]. `save_info_dict` is
 /// intentionally omitted because immutable `.torrent` metadata belongs in its
@@ -74,6 +88,11 @@ pub struct SessionConfig {
     pub alert_queue_size: i32,
     pub download_rate_limit: i32,
     pub upload_rate_limit: i32,
+    pub stop_tracker_timeout: i32,
+    pub encryption_mode: EncryptionMode,
+    pub active_downloads: i32,
+    pub active_seeds: i32,
+    pub active_limit: i32,
     pub apply_rate_limits_to_local_network: bool,
     pub allow_multiple_connections_per_ip: bool,
 }
@@ -90,6 +109,11 @@ impl Default for SessionConfig {
             alert_queue_size: DEFAULT_ALERT_QUEUE_SIZE,
             download_rate_limit: 0,
             upload_rate_limit: 0,
+            stop_tracker_timeout: DEFAULT_STOP_TRACKER_TIMEOUT_SECS,
+            encryption_mode: EncryptionMode::Prefer,
+            active_downloads: 3,
+            active_seeds: 5,
+            active_limit: 8,
             apply_rate_limits_to_local_network: true,
             allow_multiple_connections_per_ip: false,
         }
@@ -97,6 +121,31 @@ impl Default for SessionConfig {
 }
 
 impl SessionConfig {
+    /// Builds a `SessionConfig` from persisted [`store::TorrentSettings`].
+    pub fn from_settings(s: &store::TorrentSettings) -> Self {
+        let active_downloads = s.max_active_downloads.clamp(1, i32::MAX as usize) as i32;
+        let active_seeds = s.max_active_seeds.clamp(1, i32::MAX as usize) as i32;
+        let active_limit = active_downloads.saturating_add(active_seeds);
+        Self {
+            disk_io: DiskIoMode::Pread,
+            listen_interfaces: format!("0.0.0.0:{},[::]:{}", s.listen_port, s.listen_port),
+            enable_upnp: s.enable_upnp,
+            enable_natpmp: s.enable_natpmp,
+            enable_dht: s.enable_dht,
+            enable_lsd: s.enable_lsd,
+            alert_queue_size: DEFAULT_ALERT_QUEUE_SIZE,
+            download_rate_limit: s.download_limit_bps.min(i32::MAX as u64) as i32,
+            upload_rate_limit: s.upload_limit_bps.min(i32::MAX as u64) as i32,
+            stop_tracker_timeout: DEFAULT_STOP_TRACKER_TIMEOUT_SECS,
+            encryption_mode: s.encryption_mode,
+            active_downloads,
+            active_seeds,
+            active_limit,
+            apply_rate_limits_to_local_network: true,
+            allow_multiple_connections_per_ip: false,
+        }
+    }
+
     /// Quiet localhost-only session for offline loopback tests and benchmarks.
     pub fn loopback(disk_io: DiskIoMode) -> Self {
         Self {
@@ -109,8 +158,38 @@ impl SessionConfig {
             alert_queue_size: DEFAULT_ALERT_QUEUE_SIZE,
             download_rate_limit: 0,
             upload_rate_limit: 0,
+            stop_tracker_timeout: DEFAULT_STOP_TRACKER_TIMEOUT_SECS,
+            encryption_mode: EncryptionMode::Prefer,
+            active_downloads: 16,
+            active_seeds: 16,
+            active_limit: 32,
             apply_rate_limits_to_local_network: true,
             allow_multiple_connections_per_ip: true,
+        }
+    }
+
+    fn to_ffi(&self) -> bridge::SessionConfigFfi {
+        bridge::SessionConfigFfi {
+            disk_io: self.disk_io,
+            listen_interfaces: self.listen_interfaces.clone(),
+            enable_upnp: self.enable_upnp,
+            enable_natpmp: self.enable_natpmp,
+            enable_dht: self.enable_dht,
+            enable_lsd: self.enable_lsd,
+            alert_queue_size: self.alert_queue_size,
+            download_rate_limit: self.download_rate_limit,
+            upload_rate_limit: self.upload_rate_limit,
+            stop_tracker_timeout: self.stop_tracker_timeout,
+            encryption_mode: match self.encryption_mode {
+                EncryptionMode::Prefer => bridge::EncryptionModeFfi::Prefer,
+                EncryptionMode::Require => bridge::EncryptionModeFfi::Require,
+                EncryptionMode::Disable => bridge::EncryptionModeFfi::Disable,
+            },
+            active_downloads: self.active_downloads,
+            active_seeds: self.active_seeds,
+            active_limit: self.active_limit,
+            apply_rate_limits_to_local_network: self.apply_rate_limits_to_local_network,
+            allow_multiple_connections_per_ip: self.allow_multiple_connections_per_ip,
         }
     }
 }
@@ -128,6 +207,8 @@ pub struct AddTorrentOptions {
     pub paused: bool,
     pub disable_pex: bool,
     pub renamed_files: Vec<(i32, String)>,
+    pub file_priorities: Vec<(i32, u8)>,
+    pub extra_trackers: Vec<String>,
 }
 
 impl AddTorrentOptions {
@@ -142,6 +223,8 @@ impl AddTorrentOptions {
             paused: false,
             disable_pex: false,
             renamed_files: Vec::new(),
+            file_priorities: Vec::new(),
+            extra_trackers: Vec::new(),
         }
     }
 
@@ -156,6 +239,8 @@ impl AddTorrentOptions {
             paused: false,
             disable_pex: false,
             renamed_files: Vec::new(),
+            file_priorities: Vec::new(),
+            extra_trackers: Vec::new(),
         }
     }
 }
@@ -175,17 +260,27 @@ pub struct TorrentStatus {
     pub total_wanted_done: i64,
     pub total_wanted: i64,
     pub num_pieces: i32,
+    pub total_pieces: i32,
     pub piece_length: i32,
     pub all_time_upload: i64,
     pub all_time_download: i64,
     pub download_payload_rate: i32,
     pub upload_payload_rate: i32,
+    pub active_duration_secs: i64,
+    pub finished_duration_secs: i64,
+    pub seeding_duration_secs: i64,
+    pub num_seeds: i32,
+    pub num_peers: i32,
+    pub list_seeds: i32,
+    pub list_peers: i32,
+    pub queue_position: i32,
     pub is_paused: bool,
     pub is_auto_managed: bool,
     pub is_seeding: bool,
     pub is_finished: bool,
     pub has_metadata: bool,
     pub is_private: bool,
+    pub is_v2_or_hybrid: bool,
     pub pex_disabled: bool,
     pub dht_disabled: bool,
     pub lsd_disabled: bool,
@@ -204,6 +299,56 @@ pub struct TorrentAlert {
     pub payload: Vec<u8>,
 }
 
+/// Parsed `.torrent` metadata (extracted without starting a session).
+#[derive(Clone, Debug)]
+pub struct ParsedTorrentInfo {
+    pub name: String,
+    pub infohash_v1: Option<String>,
+    pub infohash_v2: Option<String>,
+    pub total_size: u64,
+    pub piece_length: i32,
+    pub num_pieces: i32,
+    pub is_private: bool,
+    pub comment: String,
+    pub created_by: String,
+    pub trackers: Vec<String>,
+    pub files: Vec<RawTorrentFile>,
+}
+
+/// Parsed `magnet:` URI metadata (extracted without starting a session).
+#[derive(Clone, Debug)]
+pub struct ParsedMagnetInfo {
+    pub display_name: String,
+    pub infohash_v1: Option<String>,
+    pub infohash_v2: Option<String>,
+    pub trackers: Vec<String>,
+}
+
+/// One tracker entry for the inspector Trackers tab.
+#[derive(Clone, Debug)]
+pub struct TrackerInfo {
+    pub url: String,
+    pub tier: i32,
+    pub working: bool,
+    pub updating: bool,
+    pub seeds: i32,
+    pub peers: i32,
+    pub fails: i32,
+    pub next_announce_secs: i64,
+    pub message: String,
+}
+
+/// One connected peer entry for the inspector Peers tab.
+#[derive(Clone, Debug)]
+pub struct PeerInfo {
+    pub endpoint: String,
+    pub client: String,
+    pub flags: u32,
+    pub progress: f32,
+    pub down_speed: i32,
+    pub up_speed: i32,
+}
+
 /// Wrapper around one `libtorrent::session` instance.
 pub struct TorrentSession {
     inner: UniquePtr<bridge::SessionBridge>,
@@ -211,22 +356,15 @@ pub struct TorrentSession {
 
 impl TorrentSession {
     pub fn new(cfg: &SessionConfig) -> Result<Self, TorrentError> {
-        let ffi_cfg = bridge::SessionConfigFfi {
-            disk_io: cfg.disk_io,
-            listen_interfaces: cfg.listen_interfaces.clone(),
-            enable_upnp: cfg.enable_upnp,
-            enable_natpmp: cfg.enable_natpmp,
-            enable_dht: cfg.enable_dht,
-            enable_lsd: cfg.enable_lsd,
-            alert_queue_size: cfg.alert_queue_size,
-            download_rate_limit: cfg.download_rate_limit,
-            upload_rate_limit: cfg.upload_rate_limit,
-            apply_rate_limits_to_local_network: cfg.apply_rate_limits_to_local_network,
-            allow_multiple_connections_per_ip: cfg.allow_multiple_connections_per_ip,
-        };
         Ok(Self {
-            inner: bridge::create_session(&ffi_cfg)?,
+            inner: bridge::create_session(&cfg.to_ffi())?,
         })
+    }
+
+    pub fn apply_settings(&mut self, cfg: &SessionConfig, disable_pex: bool) {
+        self.inner
+            .pin_mut()
+            .apply_settings(&cfg.to_ffi(), disable_pex);
     }
 
     pub fn listen_port(&self) -> u16 {
@@ -251,6 +389,15 @@ impl TorrentSession {
                     path: path.clone(),
                 })
                 .collect(),
+            file_priorities: opts
+                .file_priorities
+                .iter()
+                .map(|(index, priority)| bridge::FilePriorityFfi {
+                    index: *index,
+                    priority: *priority,
+                })
+                .collect(),
+            extra_trackers: opts.extra_trackers.clone(),
         };
         Ok(self.inner.pin_mut().add_torrent(&ffi_opts)?)
     }
@@ -274,17 +421,27 @@ impl TorrentSession {
             total_wanted_done: st.total_wanted_done,
             total_wanted: st.total_wanted,
             num_pieces: st.num_pieces,
+            total_pieces: st.total_pieces,
             piece_length: st.piece_length,
             all_time_upload: st.all_time_upload,
             all_time_download: st.all_time_download,
             download_payload_rate: st.download_payload_rate,
             upload_payload_rate: st.upload_payload_rate,
+            active_duration_secs: st.active_duration_secs,
+            finished_duration_secs: st.finished_duration_secs,
+            seeding_duration_secs: st.seeding_duration_secs,
+            num_seeds: st.num_seeds,
+            num_peers: st.num_peers,
+            list_seeds: st.list_seeds,
+            list_peers: st.list_peers,
+            queue_position: st.queue_position,
             is_paused: st.is_paused,
             is_auto_managed: st.is_auto_managed,
             is_seeding: st.is_seeding,
             is_finished: st.is_finished,
             has_metadata: st.has_metadata,
             is_private: st.is_private,
+            is_v2_or_hybrid: st.is_v2_or_hybrid,
             pex_disabled: st.pex_disabled,
             dht_disabled: st.dht_disabled,
             lsd_disabled: st.lsd_disabled,
@@ -326,6 +483,91 @@ impl TorrentSession {
         Ok(self.inner.pin_mut().remove_torrent(id, delete_partfile)?)
     }
 
+    pub fn set_file_priorities(
+        &self,
+        id: i64,
+        priorities: &[(i32, u8)],
+    ) -> Result<(), TorrentError> {
+        let ffi: Vec<bridge::FilePriorityFfi> = priorities
+            .iter()
+            .map(|(index, priority)| bridge::FilePriorityFfi {
+                index: *index,
+                priority: *priority,
+            })
+            .collect();
+        Ok(self.inner.set_file_priorities(id, &ffi)?)
+    }
+
+    pub fn file_progress(&self, id: i64) -> Result<Vec<i64>, TorrentError> {
+        Ok(self.inner.file_progress(id)?)
+    }
+
+    pub fn file_priorities(&self, id: i64) -> Result<Vec<u8>, TorrentError> {
+        Ok(self.inner.file_priorities(id)?)
+    }
+
+    pub fn piece_states(&self, id: i64) -> Result<Vec<u8>, TorrentError> {
+        Ok(self.inner.piece_states(id)?)
+    }
+
+    pub fn trackers(&self, id: i64) -> Result<Vec<TrackerInfo>, TorrentError> {
+        Ok(self
+            .inner
+            .trackers(id)?
+            .into_iter()
+            .map(|t| TrackerInfo {
+                url: t.url,
+                tier: t.tier,
+                working: t.working,
+                updating: t.updating,
+                seeds: t.seeds,
+                peers: t.peers,
+                fails: t.fails,
+                next_announce_secs: t.next_announce_secs,
+                message: t.message,
+            })
+            .collect())
+    }
+
+    pub fn add_tracker(&self, id: i64, url: &str, tier: i32) -> Result<(), TorrentError> {
+        Ok(self.inner.add_tracker(id, url, tier)?)
+    }
+
+    pub fn remove_tracker(&self, id: i64, url: &str) -> Result<(), TorrentError> {
+        Ok(self.inner.remove_tracker(id, url)?)
+    }
+
+    pub fn peers(&self, id: i64) -> Result<Vec<PeerInfo>, TorrentError> {
+        Ok(self
+            .inner
+            .peers(id)?
+            .into_iter()
+            .map(|p| PeerInfo {
+                endpoint: p.endpoint,
+                client: p.client,
+                flags: p.flags,
+                progress: p.progress,
+                down_speed: p.down_speed,
+                up_speed: p.up_speed,
+            })
+            .collect())
+    }
+
+    pub fn make_magnet_uri(&self, id: i64) -> Result<String, TorrentError> {
+        Ok(self.inner.make_magnet_uri(id)?)
+    }
+
+    pub fn set_torrent_rate_limits(
+        &self,
+        id: i64,
+        download_bps: i32,
+        upload_bps: i32,
+    ) -> Result<(), TorrentError> {
+        Ok(self
+            .inner
+            .set_torrent_rate_limits(id, download_bps, upload_bps)?)
+    }
+
     pub fn pop_alerts(&mut self) -> Vec<TorrentAlert> {
         self.inner
             .pin_mut()
@@ -341,6 +583,43 @@ impl TorrentSession {
             })
             .collect()
     }
+}
+
+/// Parses `.torrent` bytes off the UI thread without starting a session.
+pub fn parse_torrent_bytes(bytes: &[u8]) -> Result<ParsedTorrentInfo, TorrentError> {
+    let raw = bridge::parse_torrent_bytes(bytes)?;
+    Ok(ParsedTorrentInfo {
+        name: raw.name,
+        infohash_v1: (!raw.infohash_v1.is_empty()).then_some(raw.infohash_v1),
+        infohash_v2: (!raw.infohash_v2.is_empty()).then_some(raw.infohash_v2),
+        total_size: raw.total_size,
+        piece_length: raw.piece_length,
+        num_pieces: raw.num_pieces,
+        is_private: raw.is_private,
+        comment: raw.comment,
+        created_by: raw.created_by,
+        trackers: raw.trackers,
+        files: raw
+            .files
+            .into_iter()
+            .map(|f| RawTorrentFile {
+                index: f.index,
+                raw_path: f.raw_path,
+                size: f.size,
+            })
+            .collect(),
+    })
+}
+
+/// Parses a `magnet:` URI without starting a session.
+pub fn parse_magnet_uri(uri: &str) -> Result<ParsedMagnetInfo, TorrentError> {
+    let raw = bridge::parse_magnet_uri(uri)?;
+    Ok(ParsedMagnetInfo {
+        display_name: raw.display_name,
+        infohash_v1: (!raw.infohash_v1.is_empty()).then_some(raw.infohash_v1),
+        infohash_v2: (!raw.infohash_v2.is_empty()).then_some(raw.infohash_v2),
+        trackers: raw.trackers,
+    })
 }
 
 /// Builds a `.torrent` file from `root_path` (file or directory) using

@@ -1,21 +1,27 @@
 #include "bridge.hpp"
 #include "ndownloader-torrent/src/ffi.rs.h"
 
-#include <sstream>
+#include <algorithm>
+#include <chrono>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/address.hpp>
 #include <libtorrent/alert_types.hpp>
+#include <libtorrent/announce_entry.hpp>
 #include <libtorrent/bencode.hpp>
 #include <libtorrent/create_torrent.hpp>
+#include <libtorrent/download_priority.hpp>
 #include <libtorrent/error_code.hpp>
+#include <libtorrent/file_storage.hpp>
 #include <libtorrent/ip_filter.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/mmap_disk_io.hpp>
+#include <libtorrent/peer_info.hpp>
 #include <libtorrent/posix_disk_io.hpp>
 #include <libtorrent/pread_disk_io.hpp>
 #include <libtorrent/read_resume_data.hpp>
@@ -90,14 +96,19 @@ lt::resume_data_flags_t map_resume_flags(std::uint32_t bits) {
     return flags;
 }
 
-} // namespace
+int map_enc_policy(EncryptionModeFfi mode) {
+    switch (mode) {
+        case EncryptionModeFfi::Prefer:
+            return lt::settings_pack::pe_enabled;
+        case EncryptionModeFfi::Require:
+            return lt::settings_pack::pe_forced;
+        case EncryptionModeFfi::Disable:
+            return lt::settings_pack::pe_disabled;
+    }
+    return lt::settings_pack::pe_enabled;
+}
 
-SessionBridge::SessionBridge(std::unique_ptr<lt::session> session)
-    : session_(std::move(session)) {}
-
-SessionBridge::~SessionBridge() = default;
-
-std::unique_ptr<SessionBridge> create_session(SessionConfigFfi const& cfg) {
+lt::settings_pack build_settings_pack(SessionConfigFfi const& cfg) {
     lt::settings_pack pack = lt::default_settings();
     pack.set_str(lt::settings_pack::listen_interfaces, std::string(cfg.listen_interfaces));
     pack.set_bool(lt::settings_pack::enable_upnp, cfg.enable_upnp);
@@ -107,6 +118,13 @@ std::unique_ptr<SessionBridge> create_session(SessionConfigFfi const& cfg) {
     pack.set_int(lt::settings_pack::alert_queue_size, cfg.alert_queue_size);
     pack.set_int(lt::settings_pack::download_rate_limit, cfg.download_rate_limit);
     pack.set_int(lt::settings_pack::upload_rate_limit, cfg.upload_rate_limit);
+    pack.set_int(lt::settings_pack::stop_tracker_timeout, cfg.stop_tracker_timeout);
+    auto const enc = map_enc_policy(cfg.encryption_mode);
+    pack.set_int(lt::settings_pack::in_enc_policy, enc);
+    pack.set_int(lt::settings_pack::out_enc_policy, enc);
+    pack.set_int(lt::settings_pack::active_downloads, cfg.active_downloads);
+    pack.set_int(lt::settings_pack::active_seeds, cfg.active_seeds);
+    pack.set_int(lt::settings_pack::active_limit, cfg.active_limit);
     pack.set_bool(
         lt::settings_pack::allow_multiple_connections_per_ip,
         cfg.allow_multiple_connections_per_ip);
@@ -116,8 +134,32 @@ std::unique_ptr<SessionBridge> create_session(SessionConfigFfi const& cfg) {
             lt::alert_category::error
             | lt::alert_category::storage
             | lt::alert_category::status)));
+    return pack;
+}
 
-    lt::session_params sp(std::move(pack));
+void configure_peer_class_filter(lt::session& ses, bool apply_to_local) {
+    lt::ip_filter f;
+    if (apply_to_local) {
+        auto const global_mask =
+            1u << static_cast<std::uint32_t>(lt::session_handle::global_peer_class_id);
+        f.add_rule(lt::make_address_v4("0.0.0.0"), lt::make_address_v4("255.255.255.255"), global_mask);
+        f.add_rule(
+            lt::make_address_v6("::"),
+            lt::make_address_v6("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            global_mask);
+    }
+    ses.set_peer_class_filter(f);
+}
+
+} // namespace
+
+SessionBridge::SessionBridge(std::unique_ptr<lt::session> session)
+    : session_(std::move(session)) {}
+
+SessionBridge::~SessionBridge() = default;
+
+std::unique_ptr<SessionBridge> create_session(SessionConfigFfi const& cfg) {
+    lt::session_params sp(build_settings_pack(cfg));
     switch (cfg.disk_io) {
         case DiskIoMode::Pread:
             sp.disk_io_constructor = lt::pread_disk_io_constructor;
@@ -132,18 +174,32 @@ std::unique_ptr<SessionBridge> create_session(SessionConfigFfi const& cfg) {
 
     auto ses = std::make_unique<lt::session>(std::move(sp));
     if (cfg.apply_rate_limits_to_local_network) {
-        lt::ip_filter f;
-        auto const global_mask =
-            1u << static_cast<std::uint32_t>(lt::session_handle::global_peer_class_id);
-        f.add_rule(lt::make_address_v4("0.0.0.0"), lt::make_address_v4("255.255.255.255"), global_mask);
-        f.add_rule(
-            lt::make_address_v6("::"),
-            lt::make_address_v6("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
-            global_mask);
-        ses->set_peer_class_filter(f);
+        configure_peer_class_filter(*ses, true);
     }
 
     return std::make_unique<SessionBridge>(std::move(ses));
+}
+
+void SessionBridge::apply_settings(SessionConfigFfi const& cfg, bool disable_pex) {
+    session_->apply_settings(build_settings_pack(cfg));
+    configure_peer_class_filter(*session_, cfg.apply_rate_limits_to_local_network);
+
+    // PEX is controlled per-torrent; never clear `disable_pex` on BEP-27 private torrents.
+    for (auto const& [_, h] : handles_) {
+        if (!h.is_valid()) {
+            continue;
+        }
+        auto ti = h.torrent_file();
+        if (ti && ti->priv()) {
+            h.set_flags(lt::torrent_flags::disable_pex);
+            continue;
+        }
+        if (disable_pex) {
+            h.set_flags(lt::torrent_flags::disable_pex);
+        } else {
+            h.unset_flags(lt::torrent_flags::disable_pex);
+        }
+    }
 }
 
 std::uint16_t SessionBridge::listen_port() const {
@@ -197,11 +253,35 @@ std::int64_t SessionBridge::add_torrent(AddTorrentParamsFfi const& opts) {
         throw std::runtime_error("add_torrent requires torrent_bytes, magnet_uri, or resume_data");
     }
 
+    if (!opts.extra_trackers.empty()) {
+        std::unordered_set<std::string> seen(atp.trackers.begin(), atp.trackers.end());
+        for (auto const& tr : opts.extra_trackers) {
+            std::string url(tr);
+            if (!url.empty() && seen.insert(url).second) {
+                atp.trackers.push_back(std::move(url));
+                atp.tracker_tiers.push_back(0);
+            }
+        }
+    }
+
     atp.save_path = std::string(opts.save_dir);
     atp.storage_mode = lt::storage_mode_sparse;
 
     for (auto const& rf : opts.renamed_files) {
         atp.renamed_files[lt::file_index_t(rf.index)] = std::string(rf.path);
+    }
+
+    if (!opts.file_priorities.empty() && atp.ti) {
+        auto const count = static_cast<std::size_t>(atp.ti->num_files());
+        if (atp.file_priorities.size() < count) {
+            atp.file_priorities.resize(count, lt::default_priority);
+        }
+        for (auto const& fp : opts.file_priorities) {
+            if (fp.index >= 0 && static_cast<std::size_t>(fp.index) < count) {
+                atp.file_priorities[static_cast<std::size_t>(fp.index)] =
+                    lt::download_priority_t(fp.priority);
+            }
+        }
     }
 
     if (opts.upload_mode) {
@@ -224,7 +304,8 @@ std::int64_t SessionBridge::add_torrent(AddTorrentParamsFfi const& opts) {
         atp.flags &= ~lt::torrent_flags::stop_when_ready;
     }
 
-    if (opts.disable_pex) {
+    bool const is_private = atp.ti && atp.ti->priv();
+    if (opts.disable_pex || is_private) {
         atp.flags |= lt::torrent_flags::disable_pex;
     } else {
         atp.flags &= ~lt::torrent_flags::disable_pex;
@@ -298,17 +379,27 @@ TorrentStatusFfi SessionBridge::status(std::int64_t id) const {
     out.total_wanted_done = st.total_wanted_done;
     out.total_wanted = st.total_wanted;
     out.num_pieces = st.num_pieces;
+    out.total_pieces = ti ? ti->num_pieces() : 0;
     out.piece_length = ti ? ti->piece_length() : 0;
     out.all_time_upload = st.all_time_upload;
     out.all_time_download = st.all_time_download;
     out.download_payload_rate = st.download_payload_rate;
     out.upload_payload_rate = st.upload_payload_rate;
+    out.active_duration_secs = st.active_duration.count();
+    out.finished_duration_secs = st.finished_duration.count();
+    out.seeding_duration_secs = st.seeding_duration.count();
+    out.num_seeds = st.num_seeds;
+    out.num_peers = st.num_peers;
+    out.list_seeds = st.list_seeds;
+    out.list_peers = st.list_peers;
+    out.queue_position = static_cast<std::int32_t>(st.queue_position);
     out.is_paused = static_cast<bool>(st.flags & lt::torrent_flags::paused);
     out.is_auto_managed = static_cast<bool>(st.flags & lt::torrent_flags::auto_managed);
     out.is_seeding = st.is_seeding;
     out.is_finished = st.is_finished;
     out.has_metadata = st.has_metadata;
     out.is_private = ti ? ti->priv() : false;
+    out.is_v2_or_hybrid = st.info_hashes.has_v2();
     out.pex_disabled = static_cast<bool>(st.flags & lt::torrent_flags::disable_pex);
     out.dht_disabled = static_cast<bool>(st.flags & lt::torrent_flags::disable_dht);
     out.lsd_disabled = static_cast<bool>(st.flags & lt::torrent_flags::disable_lsd);
@@ -370,6 +461,172 @@ void SessionBridge::remove_torrent(std::int64_t id, bool delete_partfile) {
         flags |= lt::session::delete_partfile;
     }
     session_->remove_torrent(h, flags);
+}
+
+void SessionBridge::set_file_priorities(
+    std::int64_t id,
+    rust::Slice<FilePriorityFfi const> priorities) const {
+    auto h = require_handle(id);
+    for (auto const& fp : priorities) {
+        if (fp.index >= 0) {
+            h.file_priority(lt::file_index_t(fp.index), lt::download_priority_t(fp.priority));
+        }
+    }
+}
+
+rust::Vec<std::int64_t> SessionBridge::file_progress(std::int64_t id) const {
+    auto h = require_handle(id);
+    std::vector<std::int64_t> raw;
+    h.file_progress(raw, lt::torrent_handle::piece_granularity);
+    rust::Vec<std::int64_t> out;
+    out.reserve(raw.size());
+    for (auto v : raw) {
+        out.push_back(v);
+    }
+    return out;
+}
+
+rust::Vec<std::uint8_t> SessionBridge::file_priorities(std::int64_t id) const {
+    auto h = require_handle(id);
+    auto raw = h.get_file_priorities();
+    rust::Vec<std::uint8_t> out;
+    out.reserve(raw.size());
+    for (auto p : raw) {
+        out.push_back(static_cast<std::uint8_t>(p));
+    }
+    return out;
+}
+
+rust::Vec<std::uint8_t> SessionBridge::piece_states(std::int64_t id) const {
+    auto h = require_handle(id);
+    auto st = h.status(lt::torrent_handle::query_pieces);
+    rust::Vec<std::uint8_t> out;
+    out.reserve(static_cast<std::size_t>(st.pieces.size()));
+    for (auto const idx : st.pieces.range()) {
+        out.push_back(st.pieces.get_bit(idx) ? 1 : 0);
+    }
+    return out;
+}
+
+rust::Vec<TrackerInfoFfi> SessionBridge::trackers(std::int64_t id) const {
+    auto h = require_handle(id);
+    auto const list = h.trackers();
+    auto const now = lt::clock_type::now();
+    rust::Vec<TrackerInfoFfi> out;
+    out.reserve(list.size());
+    for (auto const& entry : list) {
+        TrackerInfoFfi info;
+        info.url = entry.url;
+        info.tier = static_cast<std::int32_t>(entry.tier);
+        info.working = false;
+        info.updating = false;
+        info.seeds = -1;
+        info.peers = -1;
+        info.fails = 0;
+        info.next_announce_secs = 0;
+
+        bool has_next = false;
+        for (auto const& ep : entry.endpoints) {
+            for (auto const pv : {lt::protocol_version::V1, lt::protocol_version::V2}) {
+                auto const& ih = ep.info_hashes[pv];
+                if (ih.updating) {
+                    info.updating = true;
+                }
+                if (ih.fails == 0 && !ih.last_error && (ih.start_sent || ih.complete_sent)) {
+                    info.working = true;
+                }
+                if (ih.scrape_complete > info.seeds) {
+                    info.seeds = ih.scrape_complete;
+                }
+                if (ih.scrape_incomplete > info.peers) {
+                    info.peers = ih.scrape_incomplete;
+                }
+                if (ih.fails > info.fails) {
+                    info.fails = ih.fails;
+                }
+                if (info.message.empty()) {
+                    if (!ih.message.empty()) {
+                        info.message = ih.message;
+                    } else if (ih.last_error) {
+                        info.message = ih.last_error.message();
+                    }
+                }
+                if (ih.next_announce != lt::time_point32::min()) {
+                    auto const rem = std::chrono::duration_cast<std::chrono::seconds>(
+                        lt::time_point(ih.next_announce) - now)
+                                         .count();
+                    auto const clamped = rem > 0 ? rem : 0;
+                    if (!has_next || clamped < info.next_announce_secs) {
+                        info.next_announce_secs = clamped;
+                        has_next = true;
+                    }
+                }
+            }
+        }
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
+void SessionBridge::add_tracker(std::int64_t id, rust::Str url, std::int32_t tier) const {
+    auto h = require_handle(id);
+    lt::announce_entry ae{std::string(url)};
+    ae.tier = static_cast<std::uint8_t>(std::clamp<std::int32_t>(tier, 0, 255));
+    h.add_tracker(ae);
+}
+
+void SessionBridge::remove_tracker(std::int64_t id, rust::Str url) const {
+    auto h = require_handle(id);
+    std::string const target(url);
+    auto list = h.trackers();
+    list.erase(
+        std::remove_if(
+            list.begin(),
+            list.end(),
+            [&](lt::announce_entry const& e) { return e.url == target; }),
+        list.end());
+    h.replace_trackers(list);
+}
+
+rust::Vec<PeerInfoFfi> SessionBridge::peers(std::int64_t id) const {
+    auto h = require_handle(id);
+    std::vector<lt::peer_info> raw;
+    h.get_peer_info(raw);
+    rust::Vec<PeerInfoFfi> out;
+    out.reserve(raw.size());
+    for (auto const& p : raw) {
+        PeerInfoFfi info;
+        auto const ep = p.remote_endpoint();
+        info.endpoint = ep.address().to_string() + ":" + std::to_string(ep.port());
+        info.client = p.client;
+        info.flags = static_cast<std::uint32_t>(p.flags);
+        info.progress = p.progress;
+        info.down_speed = p.payload_down_speed;
+        info.up_speed = p.payload_up_speed;
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
+rust::String SessionBridge::make_magnet_uri(std::int64_t id) const {
+    auto h = require_handle(id);
+    auto const st = h.status(lt::torrent_handle::query_name);
+    lt::add_torrent_params atp;
+    atp.info_hashes = st.info_hashes;
+    atp.name = st.name;
+    for (auto const& tr : h.trackers()) {
+        atp.trackers.push_back(tr.url);
+    }
+    return rust::String(lt::make_magnet_uri(atp));
+}
+
+void SessionBridge::set_torrent_rate_limits(
+    std::int64_t id,
+    std::int32_t download_bps,
+    std::int32_t upload_bps) const {
+    auto h = require_handle(id);
+    h.set_download_limit(download_bps);
+    h.set_upload_limit(upload_bps);
 }
 
 rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
@@ -459,6 +716,14 @@ rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
             rec.is_not_modified = false;
             rec.message = tf->message();
             out.push_back(std::move(rec));
+        } else if (auto* cf = lt::alert_cast<lt::cache_flushed_alert>(a)) {
+            AlertRecordFfi rec;
+            rec.kind = AlertKind::CacheFlushed;
+            rec.torrent_id = lookup_id(cf->handle);
+            rec.error_code = 0;
+            rec.is_not_modified = false;
+            rec.message = cf->message();
+            out.push_back(std::move(rec));
         } else if (auto* tc = lt::alert_cast<lt::torrent_checked_alert>(a)) {
             AlertRecordFfi rec;
             rec.kind = AlertKind::TorrentChecked;
@@ -492,6 +757,69 @@ rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
             rec.message = sc->message();
             out.push_back(std::move(rec));
         }
+    }
+    return out;
+}
+
+ParsedTorrentFfi parse_torrent_bytes(rust::Slice<std::uint8_t const> bytes) {
+    lt::error_code ec;
+    auto atp = lt::load_torrent_buffer(
+        lt::span<char const>(reinterpret_cast<char const*>(bytes.data()), bytes.size()),
+        ec,
+        lt::load_torrent_limits{});
+    if (ec || !atp.ti) {
+        throw std::runtime_error(
+            "parse_torrent_bytes failed: " + (ec ? ec.message() : "missing torrent info"));
+    }
+    auto const& ti = *atp.ti;
+    auto const& fs = ti.layout();
+
+    ParsedTorrentFfi out;
+    out.name = ti.name();
+    out.infohash_v1 = hash_v1_hex(ti.info_hashes());
+    out.infohash_v2 = hash_v2_hex(ti.info_hashes());
+    out.total_size = static_cast<std::uint64_t>(std::max<std::int64_t>(0, ti.total_size()));
+    out.piece_length = ti.piece_length();
+    out.num_pieces = ti.num_pieces();
+    out.is_private = ti.priv();
+    out.comment = atp.comment;
+    out.created_by = atp.created_by;
+
+    for (auto const& tr : atp.trackers) {
+        out.trackers.push_back(rust::String(tr));
+    }
+
+    std::uint64_t real_total = 0;
+    for (int i = 0; i < fs.num_files(); ++i) {
+        lt::file_index_t const idx(i);
+        if (fs.file_flags(idx) & lt::file_storage::flag_pad_file) {
+            continue;
+        }
+        auto const sz = static_cast<std::uint64_t>(std::max<std::int64_t>(0, fs.file_size(idx)));
+        real_total += sz;
+        ParsedFileFfi f;
+        f.index = i;
+        f.raw_path = fs.file_path(idx);
+        f.size = sz;
+        out.files.push_back(std::move(f));
+    }
+    out.total_size = real_total;
+    return out;
+}
+
+ParsedMagnetFfi parse_magnet_uri(rust::Str uri) {
+    lt::add_torrent_params atp;
+    lt::error_code ec;
+    lt::parse_magnet_uri(std::string(uri), atp, ec);
+    if (ec) {
+        throw std::runtime_error("parse_magnet_uri failed: " + ec.message());
+    }
+    ParsedMagnetFfi out;
+    out.display_name = atp.name;
+    out.infohash_v1 = hash_v1_hex(atp.info_hashes);
+    out.infohash_v2 = hash_v2_hex(atp.info_hashes);
+    for (auto const& tr : atp.trackers) {
+        out.trackers.push_back(rust::String(tr));
     }
     return out;
 }

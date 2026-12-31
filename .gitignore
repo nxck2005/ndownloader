@@ -1,4 +1,6 @@
 /target
+/.libtorrent-prefix
+/.libtorrent-build
 **/*.rs.bk
 *.ndpart
 *.ndl

@@ -4827,8 +4827,12 @@ dependencies = [
  "cxx",
  "cxx-build",
  "ndownloader-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.24",
+ "url",
  "windows-sys 0.61.2",
 ]
 

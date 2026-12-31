@@ -2,6 +2,7 @@
 //! `libtorrent-rasterbar` 2.1.3+ via a thin `cxx` bridge.
 
 mod ffi;
+pub mod paths;
 
 use cxx::UniquePtr;
 use ffi::bridge;

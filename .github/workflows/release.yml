@@ -50,6 +50,12 @@ jobs:
             libfreetype6-dev \
             libvulkan-dev
 
+      - name: Setup MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
@@ -72,12 +78,114 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $stage = "dist/${{ matrix.artifact }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/release/ndownloader-gui.exe" $stage
           Copy-Item "target/release/ndownloader-host.exe" $stage
           Copy-Item "LICENSE", "README.md" $stage
           Copy-Item "crates/ndownloader-gui/assets/fonts/OFL.txt" "$stage/LICENSE-Geist.txt"
+
+          # Bundle required VC++ runtime DLLs from the Visual Studio redist folder
+          # (never from System32) so both the zip and installer run on clean Windows PCs.
+          if (-not $env:VCToolsRedistDir) {
+            throw "VCToolsRedistDir is not set; MSVC environment must be initialized"
+          }
+          $crtDir = Get-ChildItem -Path (Join-Path $env:VCToolsRedistDir "x64") -Directory -Filter "Microsoft.VC*.CRT" |
+            Sort-Object Name -Descending |
+            Select-Object -First 1
+          if (-not $crtDir) {
+            throw "Could not find Microsoft.VC*.CRT under $env:VCToolsRedistDir\x64"
+          }
+          Write-Host "VC++ redist CRT folder: $($crtDir.FullName)"
+
+          function Get-BinaryDependents([string]$BinaryPath) {
+            $lines = & dumpbin /dependents $BinaryPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin /dependents failed for $BinaryPath"
+            }
+            $inDeps = $false
+            $deps = @()
+            foreach ($line in $lines) {
+              if ($line -match 'Image has the following (delay load )?dependencies:') { $inDeps = $true; continue }
+              if ($inDeps -and $line -match '^\s*Summary\s*$') { break }
+              if ($inDeps -and $line -match '^\s*([A-Za-z0-9._-]+\.dll)\s*$') {
+                $deps += $Matches[1]
+              }
+            }
+            return $deps
+          }
+
+          # Explicit Windows inbox OS DLL allowlist (intentionally excludes vcruntime*/msvcp*
+          # and never consults System32, which already has VC++ redist installed on CI runners).
+          $windowsInboxDlls = [System.Collections.Generic.HashSet[string]]::new(
+            [string[]]@(
+              "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "cfgmgr32.dll",
+              "combase.dll", "comctl32.dll", "comdlg32.dll", "credui.dll",
+              "crypt32.dll", "cryptui.dll", "d2d1.dll", "d3d11.dll",
+              "d3dcompiler_47.dll", "dbghelp.dll", "dcomp.dll", "dnsapi.dll",
+              "dwmapi.dll", "dwrite.dll", "dxgi.dll", "gdi32.dll",
+              "hid.dll", "imagehlp.dll", "imm32.dll", "iphlpapi.dll",
+              "kernel32.dll", "kernelbase.dll", "msimg32.dll", "msvcrt.dll",
+              "mswsock.dll", "ncrypt.dll", "netapi32.dll", "normaliz.dll",
+              "ntdll.dll", "ole32.dll", "oleacc.dll", "oleaut32.dll",
+              "opengl32.dll", "pdh.dll", "powrprof.dll", "propsys.dll",
+              "psapi.dll", "rpcrt4.dll", "sechost.dll", "secur32.dll",
+              "setupapi.dll", "shcore.dll", "shell32.dll", "shlwapi.dll",
+              "sspicli.dll", "taskschd.dll", "ucrtbase.dll", "uiautomationcore.dll",
+              "urlmon.dll", "user32.dll", "userenv.dll", "uxtheme.dll",
+              "version.dll", "wevtapi.dll", "windowscodecs.dll", "winhttp.dll",
+              "wininet.dll", "winmm.dll", "wintrust.dll", "ws2_32.dll",
+              "wtsapi32.dll", "xinput1_4.dll"
+            ),
+            [System.StringComparer]::OrdinalIgnoreCase
+          )
+
+          $toInspect = [System.Collections.Generic.Queue[string]]::new()
+          $inspected = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $toInspect.Enqueue((Join-Path $stage "ndownloader-gui.exe"))
+          $toInspect.Enqueue((Join-Path $stage "ndownloader-host.exe"))
+
+          $missing = [System.Collections.Generic.List[string]]::new()
+          while ($toInspect.Count -gt 0) {
+            $bin = $toInspect.Dequeue()
+            if (-not $inspected.Add($bin)) { continue }
+            $deps = Get-BinaryDependents $bin
+            Write-Host "=== $(Split-Path -Leaf $bin) dependents ==="
+            foreach ($dll in $deps) {
+              Write-Host "  $dll"
+              $lower = $dll.ToLowerInvariant()
+              if ($lower.StartsWith("api-ms-win-") -or $lower.StartsWith("ext-ms-win-")) {
+                continue
+              }
+              if ($windowsInboxDlls.Contains($lower)) {
+                continue
+              }
+              $stagedDll = Join-Path $stage $dll
+              if (-not (Test-Path $stagedDll)) {
+                $redistMatch = Get-ChildItem -Path $crtDir.FullName -File |
+                  Where-Object { $_.Name -ieq $dll } |
+                  Select-Object -First 1
+                if ($redistMatch) {
+                  Copy-Item $redistMatch.FullName $stage
+                  Write-Host "    -> bundled from $($redistMatch.FullName)"
+                  $stagedDll = Join-Path $stage $redistMatch.Name
+                } else {
+                  $missing.Add("$(Split-Path -Leaf $bin) -> $dll")
+                  continue
+                }
+              }
+              $toInspect.Enqueue($stagedDll)
+            }
+          }
+
+          if ($missing.Count -gt 0) {
+            throw "Release package is missing non-Windows DLL dependencies: $($missing -join ', ')"
+          }
+
+          Write-Host "=== Staged Windows files ==="
+          Get-ChildItem $stage | Format-Table Name, Length -AutoSize
+
           Compress-Archive -Path $stage -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
 
       - name: Build installer (Windows)

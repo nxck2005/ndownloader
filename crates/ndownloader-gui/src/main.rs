@@ -32,8 +32,11 @@ use ndownloader_ipc::IpcRequest;
 use ndownloader_ipc::transport::{IPC_PATH_ENV, local_endpoint, send_local_request};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
-use tray::{SingleInstanceLock, TrayHandle};
+use tray::{
+    SingleInstanceLock, TrayHandle, WINDOWS_OS_SHUTDOWN_BUDGET, install_windows_shutdown_hook,
+};
 use updater::Updater;
 
 fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
@@ -118,6 +121,26 @@ fn main() {
     };
 
     let updater = Updater::for_installed_app(&data_dir, queue_cancel.clone());
+    let shutdown_done = Arc::new(AtomicBool::new(false));
+    let shutdown_for_os: Arc<dyn Fn() + Send + Sync> = {
+        let done = Arc::clone(&shutdown_done);
+        let grabber = grabber.clone();
+        let queue_cancel = queue_cancel.clone();
+        let manager = manager.clone();
+        let runtime = Arc::clone(&runtime);
+        Arc::new(move || {
+            if done.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            grabber.cancel_probes();
+            queue_cancel.cancel();
+            let _ = runtime.block_on(tokio::time::timeout(
+                WINDOWS_OS_SHUTDOWN_BUDGET,
+                manager.wait(),
+            ));
+        })
+    };
+
     let updater_gui = updater.clone();
     let manager_gui = manager.clone();
     let grabber_gui = grabber.clone();
@@ -144,6 +167,7 @@ fn main() {
             let settings_win = settings_gui.clone();
             let ipc_win = ipc_inbox_slot.take();
             let updater_win = updater_gui.clone();
+            let os_shutdown_win = Arc::clone(&shutdown_for_os);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -158,6 +182,7 @@ fn main() {
                 },
                 cx,
                 move |window, cx| {
+                    install_windows_shutdown_hook(window, os_shutdown_win);
                     cx.new(|cx| {
                         let mut shell = AppShell::new(
                             manager_win,
@@ -180,9 +205,11 @@ fn main() {
 
     // Clean shutdown: drop IPC socket, stop grabber probes, cancel transfers, flush SQLite.
     drop(_ipc_guard);
-    grabber.cancel_probes();
-    queue_cancel.cancel();
-    let _ = runtime.block_on(manager.wait());
+    if !shutdown_done.swap(true, Ordering::AcqRel) {
+        grabber.cancel_probes();
+        queue_cancel.cancel();
+        let _ = runtime.block_on(manager.wait());
+    }
     let should_install = updater.is_some() && store.load_settings().is_ok_and(|s| s.auto_update);
     // Release SQLite, the Tokio runtime, and the single-instance lock before
     // launching the installer so it can replace and restart the app cleanly.

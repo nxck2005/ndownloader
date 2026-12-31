@@ -4,9 +4,15 @@ use crate::ui::ARROW;
 use gpui_kit::Window;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+/// Fixed total budget for Windows OS logoff/shutdown saves (`WM_QUERYENDSESSION`),
+/// staying safely inside Windows's ~30 s shutdown-block grace period.
+pub const WINDOWS_OS_SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
 
 /// Actions forwarded from the OS system tray into `AppShell`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,6 +102,105 @@ fn set_window_shown(window: &Window, shown: bool) {
         let command = if shown { SW_SHOW } else { SW_HIDE };
         // Async, since GPUI may be in the middle of a message for this window.
         unsafe { ShowWindowAsync(handle.hwnd.get() as _, command) };
+    }
+}
+
+/// Hooks `WM_QUERYENDSESSION` on Windows so logoff/shutdown while hidden in the
+/// tray registers `ShutdownBlockReasonCreate` on the live `HWND` and saves state
+/// before GPUI's platform window exits on `WM_ENDSESSION`.
+#[cfg(windows)]
+pub fn install_windows_shutdown_hook(
+    window: &Window,
+    on_query_end_session: Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        return unsafe {
+            win_shutdown::install_for_hwnd(win32.hwnd.get() as _, on_query_end_session)
+        };
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn install_windows_shutdown_hook(
+    _window: &Window,
+    _on_query_end_session: Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    false
+}
+
+#[cfg(windows)]
+mod win_shutdown {
+    use std::sync::Arc;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Shutdown::{
+        ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy,
+    };
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_QUERYENDSESSION};
+
+    const SUBCLASS_ID: usize = 0x4E44_5348; // "NDSH"
+    pub(super) const BLOCK_REASON: &str = "Saving downloads...";
+
+    struct HookState {
+        on_query_end_session: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    pub(super) unsafe fn install_for_hwnd(
+        hwnd: HWND,
+        on_query_end_session: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        let state = Box::into_raw(Box::new(HookState {
+            on_query_end_session,
+        }));
+        let ok = unsafe {
+            SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, state as usize) != 0
+        };
+        if !ok {
+            unsafe { drop(Box::from_raw(state)) };
+        }
+        ok
+    }
+
+    unsafe extern "system" fn subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        uid_subclass: usize,
+        dw_ref_data: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_QUERYENDSESSION => {
+                let reason: Vec<u16> = BLOCK_REASON
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                // Register immediately inside WM_QUERYENDSESSION so Windows grants
+                // the extended (~30 s) shutdown window even when hidden in the tray.
+                let created = unsafe { ShutdownBlockReasonCreate(hwnd, reason.as_ptr()) != 0 };
+                if dw_ref_data != 0 {
+                    let state = unsafe { &*(dw_ref_data as *const HookState) };
+                    (state.on_query_end_session)();
+                }
+                if created {
+                    unsafe { ShutdownBlockReasonDestroy(hwnd) };
+                }
+                1
+            }
+            WM_DESTROY => {
+                unsafe { RemoveWindowSubclass(hwnd, Some(subclass_proc), uid_subclass) };
+                if dw_ref_data != 0 {
+                    unsafe { drop(Box::from_raw(dw_ref_data as *mut HookState)) };
+                }
+                unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+            }
+            _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+        }
     }
 }
 
@@ -224,5 +329,240 @@ mod tests {
                 .is_some(),
             "lock should be re-acquirable after drop"
         );
+    }
+
+    #[cfg(windows)]
+    fn query_shutdown_block_reason(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<String> {
+        use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonQuery;
+
+        let mut len = 0u32;
+        if unsafe { ShutdownBlockReasonQuery(hwnd, std::ptr::null_mut(), &mut len) } == 0
+            || len == 0
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        if unsafe { ShutdownBlockReasonQuery(hwnd, buf.as_mut_ptr(), &mut len) } == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shutdown_hook_blocks_and_saves_while_hidden_in_tray() {
+        use super::win_shutdown;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CW_USEDEFAULT, CreateWindowExW, DestroyWindow, IsWindow, IsWindowVisible, SW_HIDE,
+            SendMessageW, ShowWindow, WM_QUERYENDSESSION, WS_OVERLAPPEDWINDOW,
+        };
+
+        struct DropProbe(Arc<AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let class_name: Vec<u16> = "STATIC".encode_utf16().chain(std::iter::once(0)).collect();
+        let title: Vec<u16> = "ndownloader-shutdown-test"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                320,
+                200,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "CreateWindowExW failed");
+
+        // Hide the top-level window just as hide_to_tray() does.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0, "window must be hidden");
+        assert_ne!(unsafe { IsWindow(hwnd) }, 0, "window must be live");
+
+        let saved = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let observed_hidden = Arc::new(AtomicBool::new(false));
+        let observed_live = Arc::new(AtomicBool::new(false));
+        let observed_reason = Arc::new(std::sync::Mutex::new(None::<String>));
+
+        let saved_cb = Arc::clone(&saved);
+        let hidden_cb = Arc::clone(&observed_hidden);
+        let live_cb = Arc::clone(&observed_live);
+        let reason_cb = Arc::clone(&observed_reason);
+        let probe = DropProbe(Arc::clone(&dropped));
+        let hwnd_raw = hwnd as usize;
+
+        let installed = unsafe {
+            win_shutdown::install_for_hwnd(
+                hwnd,
+                Arc::new(move || {
+                    let _keep_probe = &probe;
+                    let h = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+                    hidden_cb.store(unsafe { IsWindowVisible(h) } == 0, Ordering::SeqCst);
+                    live_cb.store(unsafe { IsWindow(h) } != 0, Ordering::SeqCst);
+                    *reason_cb.lock().unwrap() = query_shutdown_block_reason(h);
+                    std::thread::sleep(Duration::from_millis(50));
+                    saved_cb.store(true, Ordering::SeqCst);
+                }),
+            )
+        };
+        assert!(installed, "SetWindowSubclass failed");
+
+        let t0 = Instant::now();
+        let ret = unsafe { SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0) };
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(ret, 1, "WM_QUERYENDSESSION must return TRUE after saving");
+        assert!(saved.load(Ordering::SeqCst), "save callback must run");
+        assert!(
+            observed_hidden.load(Ordering::SeqCst),
+            "window must stay hidden in tray during shutdown save"
+        );
+        assert!(
+            observed_live.load(Ordering::SeqCst),
+            "window must remain live while saving"
+        );
+        assert_eq!(
+            observed_reason.lock().unwrap().as_deref(),
+            Some(win_shutdown::BLOCK_REASON),
+            "ShutdownBlockReasonCreate must be active while saving"
+        );
+        assert_eq!(
+            query_shutdown_block_reason(hwnd),
+            None,
+            "ShutdownBlockReasonDestroy must clear reason after saving"
+        );
+        println!(
+            "windows_tray_shutdown_win32_proof: hidden=true live=true reason=\"{}\" save_ms={:.1}",
+            win_shutdown::BLOCK_REASON,
+            elapsed_ms
+        );
+
+        unsafe { DestroyWindow(hwnd) };
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "WM_DESTROY must clean up subclass state without leaking"
+        );
+    }
+
+    /// Runs against a real GPUI window hidden to the tray on Windows (`--ignored --test-threads=1`).
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_gpui_live_window_tray_shutdown_proof() {
+        use super::{install_windows_shutdown_hook, win_shutdown};
+        use gpui_kit::{AppContext as _, TaskExt as _, WindowOptions};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, IsWindowVisible, SW_HIDE, SendMessageW, ShowWindow, WM_QUERYENDSESSION,
+        };
+
+        let saved = Arc::new(AtomicBool::new(false));
+        let observed_hidden = Arc::new(AtomicBool::new(false));
+        let observed_live = Arc::new(AtomicBool::new(false));
+        let observed_reason = Arc::new(std::sync::Mutex::new(None::<String>));
+        let elapsed_ms_out = Arc::new(std::sync::Mutex::new(0.0f64));
+
+        let saved_app = Arc::clone(&saved);
+        let hidden_app = Arc::clone(&observed_hidden);
+        let live_app = Arc::clone(&observed_live);
+        let reason_app = Arc::clone(&observed_reason);
+        let elapsed_app = Arc::clone(&elapsed_ms_out);
+
+        gpui_kit::application().run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                let raw_hwnd = match HasWindowHandle::window_handle(window)
+                    .expect("GPUI window handle")
+                    .as_raw()
+                {
+                    RawWindowHandle::Win32(h) => h.hwnd.get() as usize,
+                    other => panic!("expected Win32 window handle, got {other:?}"),
+                };
+
+                let saved_cb = Arc::clone(&saved_app);
+                let hidden_cb = Arc::clone(&hidden_app);
+                let live_cb = Arc::clone(&live_app);
+                let reason_cb = Arc::clone(&reason_app);
+                assert!(
+                    install_windows_shutdown_hook(
+                        window,
+                        Arc::new(move || {
+                            let h = raw_hwnd as windows_sys::Win32::Foundation::HWND;
+                            hidden_cb.store(unsafe { IsWindowVisible(h) } == 0, Ordering::SeqCst);
+                            live_cb.store(unsafe { IsWindow(h) } != 0, Ordering::SeqCst);
+                            *reason_cb.lock().unwrap() = query_shutdown_block_reason(h);
+                            std::thread::sleep(Duration::from_millis(50));
+                            saved_cb.store(true, Ordering::SeqCst);
+                        }),
+                    ),
+                    "failed to install shutdown hook on live GPUI window"
+                );
+
+                // Hide the live GPUI window to the tray synchronously so it is
+                // unambiguously hidden before dispatching WM_QUERYENDSESSION.
+                let hwnd = raw_hwnd as windows_sys::Win32::Foundation::HWND;
+                unsafe { ShowWindow(hwnd, SW_HIDE) };
+                let t0 = Instant::now();
+                let ret = unsafe { SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0) };
+                *elapsed_app.lock().unwrap() = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(ret, 1, "GPUI window WM_QUERYENDSESSION must return TRUE");
+                assert_eq!(
+                    query_shutdown_block_reason(hwnd),
+                    None,
+                    "shutdown block reason must be destroyed after save"
+                );
+                cx.defer(|cx| cx.quit());
+                cx.new(|_| EmptyView)
+            })
+            .detach_and_log_err(cx);
+        });
+
+        assert!(saved.load(Ordering::SeqCst));
+        assert!(observed_hidden.load(Ordering::SeqCst));
+        assert!(observed_live.load(Ordering::SeqCst));
+        assert_eq!(
+            observed_reason.lock().unwrap().as_deref(),
+            Some(win_shutdown::BLOCK_REASON)
+        );
+        println!(
+            "windows_gpui_live_window_tray_shutdown_proof: hidden=true live=true reason=\"{}\" save_ms={:.1}",
+            win_shutdown::BLOCK_REASON,
+            *elapsed_ms_out.lock().unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    struct EmptyView;
+
+    #[cfg(windows)]
+    impl gpui_kit::Render for EmptyView {
+        fn render(
+            &mut self,
+            _window: &mut gpui_kit::Window,
+            _cx: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div()
+        }
     }
 }

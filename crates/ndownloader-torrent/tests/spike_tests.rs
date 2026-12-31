@@ -123,6 +123,9 @@ fn loopback_multi_file_transfer_is_byte_exact_and_partfile_uses_get_best() {
     );
     assert!(st.all_time_download >= expected_total);
 
+    drop(leecher);
+    drop(seeder);
+
     assert_eq!(
         fs::read(leech_dir.path().join("pack").join("a.bin")).unwrap(),
         file_a
@@ -180,6 +183,8 @@ fn peer_class_filter_throttles_loopback_connections() {
         elapsed >= Duration::from_millis(1200),
         "loopback download finished too fast ({elapsed:?}), peer class filter did not cap local traffic"
     );
+    drop(leecher);
+    drop(seeder);
     assert_eq!(
         fs::read(leech_dir.path().join("capped.bin")).unwrap(),
         payload
@@ -573,18 +578,20 @@ fn web_seed_only_torrent_downloads_from_local_http_server() {
         .unwrap();
 
     // No BitTorrent peers connected — must finish strictly via the HTTP web seed.
-    let done = wait_until(Duration::from_secs(15), || {
-        let _ = leecher.pop_alerts();
-        leecher.status(id).is_ok_and(|s| s.is_finished)
+    let done = wait_for_alert(&mut leecher, Duration::from_secs(15), |a| {
+        a.torrent_id == id && a.kind == AlertKind::TorrentFinished
     });
-    stop.store(true, Ordering::Relaxed);
-    let _ = srv_thread.join();
-
     assert!(
-        done,
+        done.is_some(),
         "web-seed-only torrent did not finish: {:?}",
         leecher.status(id)
     );
+    // Drop the session so libtorrent's async disk I/O threads flush every
+    // remaining write to disk before we verify bytes.
+    drop(leecher);
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_thread.join();
+
     assert_eq!(
         fs::read(leech_dir.path().join("webseed.bin")).unwrap(),
         payload

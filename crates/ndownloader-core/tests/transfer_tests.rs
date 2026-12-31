@@ -738,29 +738,29 @@ async fn stall_watchdog_ignores_limiter_wait_time() {
     let cdn_host = format!("127.0.0.1:{}", srv_cdn.addr.port());
     let bg_cancel = CancellationToken::new();
 
-    // Hold the sole slot on `srv_cdn` for 450ms (3x stall_timeout).
+    // Hold the sole slot on `srv_cdn` for 3s (3x stall_timeout).
     // Probe hits `srv_origin` (different port -> succeeds immediately), then
-    // workers wait on `srv_cdn`'s per-host limiter slot for 450ms without stalling.
+    // workers wait on `srv_cdn`'s per-host limiter slot for 3s without stalling.
     let held = per_host_limiter
         .acquire(&cdn_host, &bg_cancel)
         .await
         .unwrap();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
         drop(held);
     });
 
     let mut cfg = test_config(1, srv_origin.url("/go"), dir.path());
     cfg.threads = 2;
     cfg.limiter = Some(per_host_limiter);
-    cfg.stall_timeout = Duration::from_millis(150);
+    cfg.stall_timeout = Duration::from_secs(1);
     let d = Download::new(cfg);
 
     let start = Instant::now();
     d.run(CancellationToken::new())
         .await
         .expect("stall watchdog falsely fired while waiting for limiter slot");
-    assert!(start.elapsed() >= Duration::from_millis(400));
+    assert!(start.elapsed() >= Duration::from_millis(2900));
     assert_eq!(fs::read(d.info().1.unwrap()).unwrap(), data);
 }
 

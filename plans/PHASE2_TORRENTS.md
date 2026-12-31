@@ -53,6 +53,7 @@ Turn `ndownloader` into a single desktop app that replaces both an HTTP download
     - Verify release binaries start and run on clean Windows and Linux machines/VMs (without dev tools or pre-installed VC++ redistributables) in **P2-M0**.
   - **CI caching:** Do **not** use `vcpkg`'s `x-gha` backend (removed in mid-2025). Cache the pinned CMake build/install prefix directly with `actions/cache` keyed on `(OS, compiler, libtorrent version, OpenSSL version, Boost version)`.
 - **Disk I/O mode in 2.1.3 & M0 pass/fail thresholds:**
+  - Always use **`storage_mode_sparse`** (never full preallocation).
   - `libtorrent 2.1.3` defaults to **`pread`** disk I/O (including on Windows), not `mmap`. Its header still marks `pread` experimental, so **P2-M0 benchmarks `pread` first on Windows** against explicit pass/fail gates:
     - **SSD write multiplier:** `<= 1.25×` payload bytes written on a real multi-GB transfer, measured with **OS physical/logical disk write byte counters** (e.g. Windows PerfMon `\LogicalDisk(...)\Disk Write Bytes/sec` / ETW — never process `IO_COUNTERS` or `libtorrent` stats, which miss kernel NTFS zero-filling), plus NTFS sparse allocation verified on partial files (allocated bytes track downloaded bytes, not full torrent size).
     - **Memory stability:** bounded **private memory** (Private Working Set / Commit on Windows, `AnonRSS` on Linux — not total RSS, since mapped file pages count toward RSS under `mmap`) during a 4+ GB transfer (no runaway growth; target `< 300 MB` steady state).
@@ -94,19 +95,20 @@ crates/
    - **Dedicated background alert & command loop:** Never block the GPUI thread. `.torrent` file parsing, magnet preview polling, and per-selected-torrent peers/trackers/files snapshots are refreshed off the UI thread and served from cached snapshots.
 
 3. **Persistence & state ownership (`<data_dir>/torrents/torrents.sqlite`):**
-   - Separate database inside `<data_dir>/torrents/` (owner-only permissions on Unix) with explicit `PRAGMA user_version` from day 1. If `torrents.sqlite` fails to open, show a sticky in-app error banner and keep HTTP downloads working normally.
+   - Separate database inside `<data_dir>/torrents/` (owner-only permissions on Unix) using `PRAGMA journal_mode = WAL;`, `PRAGMA foreign_keys = ON;`, SQLite's default **`PRAGMA synchronous = FULL`** (never `NORMAL`, so a power cut cannot roll back SQLite behind files on disk), and explicit `PRAGMA user_version` from day 1. If `torrents.sqlite` fails to open, show a sticky in-app error banner and keep HTTP downloads working normally.
    - **Torrent settings storage:** Store torrent settings in `torrents.sqlite` (`settings` table, key `'torrent_settings'`), loaded **per-field** with the same raw-value backup-on-corrupt + sticky reset warning pattern as `Store::load_settings` (never as one nested field inside `AppSettings`).
    - **Numeric `TorrentId(i64)` primary key** (not infohash, because hybrid torrents have both v1 SHA-1 and v2 SHA-256 hashes); store optional `infohash_v1` and `infohash_v2` columns for duplicate detection across both hashes.
-   - **One row per torrent (single source of truth):**
-     - Our columns: `id`, `infohash_v1`, `infohash_v2`, `display_name`, `magnet_uri`, `save_dir`, `stop_reason` (`'none'` | `'user'` | `'seeding_limit'`), `ignore_seeding_limits` (`0`/`1`), `max_ratio`, `max_seed_minutes`, `sanitized_paths_json`, `created_files_mask`, `deleting` (`0`/`1`), `added_at_ms`.
+   - **Two tables per torrent (single source of truth without BLOB write amplification):**
+     - `torrents` row: `id`, `infohash_v1`, `infohash_v2`, `display_name`, `magnet_uri`, `save_dir`, `stop_reason` (`'none'` | `'user'` | `'seeding_limit'`), `ignore_seeding_limits` (`0`/`1`), `max_ratio`, `max_seed_minutes`, `sanitized_paths_json`, `created_files_mask`, `deleting` (`0`/`1`), `added_at_ms`, and `resume_data BLOB` (atomic SQLite updates — no half-written `.fastresume` files).
+     - Separate **`torrent_metadata`** table (`torrent_id INTEGER PRIMARY KEY REFERENCES torrents(id) ON DELETE CASCADE, torrent_data BLOB NOT NULL`): holds the immutable `.torrent` bytes, written once when the torrent is added (or when metadata arrives) in **one SQLite transaction** together with the `torrents` row, and deleted together via `ON DELETE CASCADE`. Keeping large multi-MB `.torrent` metadata out of `torrents` prevents every 5-minute `resume_data` update from rewriting multi-MB SQLite overflow pages.
+     - **Omit `save_info_dict`** when calling `libtorrent::save_resume_data()` so `resume_data` stays small (a few KB) instead of re-embedding the whole `.torrent` info dict on every save.
      - **No separate `paused` boolean column:** `stop_reason != 'none'` is the sole source of truth for whether a torrent is stopped, preventing two columns from ever disagreeing.
-     - `libtorrent` blobs in the same row: `resume_data BLOB` + `torrent_data BLOB` (atomic SQLite updates — no half-written `.fastresume` files).
      - **No separate `active_ms` column:** read active, finished, and seeding durations directly from `libtorrent` status/resume data.
      - On load, **our columns win** and overwrite `libtorrent`'s resume `save_path` and paused flags.
-     - On load, any unfinished `"Add now"` row (`torrent_data IS NULL`, `magnet_uri IS NOT NULL`, `deleting = 0`, `stop_reason == 'none'`) restarts its isolated-temp-folder `upload_mode` metadata fetch.
+     - On load, any unfinished `"Add now"` row (**no `torrent_metadata` row**, `magnet_uri IS NOT NULL`, `deleting = 0`, `stop_reason == 'none'`) restarts its isolated-temp-folder `upload_mode` metadata fetch.
    - **When to save resume data:**
      - On every important state change (add, pause, resume, finish, ratio stop, file selection/priority change, change folder/move, speed cap change).
-     - On a **5-minute periodic timer** (so a crash loses at most ~5 minutes of progress, not an hour), calling `save_resume_data` **only** on torrents where `handle.need_save_resume_data()` is true (never touching idle torrents or `Missing files` rows).
+     - On a **5-minute periodic timer** (so a crash loses at most ~5 minutes of progress, not an hour), calling `save_resume_data` (without `save_info_dict`) **only** on torrents where `handle.need_save_resume_data()` is true (never touching idle torrents or `Missing files` rows).
      - On clean shutdown.
 
 4. **Missing files (`fastresume_rejected_alert` + `stop_when_ready`), Force Recheck & Move:**
@@ -116,7 +118,7 @@ crates/
      - Healthy torrents (`stop_reason == 'none'`) are automatically resumed (with `auto_managed` set) once `stop_when_ready` completes.
    - **Force Recheck rules (paused and missing-files safety):**
      - **Refuse Force Recheck** if the torrent has saved progress and either `save_dir` does not exist or **none** of its expected files exist on disk (show a clear error telling the user to reconnect the drive or change the save folder first — otherwise `libtorrent` counts 0%, clears `Missing files`, and overwrites saved progress).
-     - **Paused torrent recheck:** Because `libtorrent` will not run a recheck on a manually paused (`!auto_managed`) torrent, enable `auto_managed` + set `stop_when_ready` before calling `force_recheck()`, and pause + clear `auto_managed` again when the check finishes so the torrent stays stopped under its existing `stop_reason`.
+     - **Paused torrent recheck:** Because `libtorrent` will not run a recheck on a manually paused (`!auto_managed`) torrent, call **`force_recheck()` first**, then set **`stop_when_ready` + `auto_managed`** so the check runs and stops cleanly when ready (leaving the torrent stopped under its existing `stop_reason` without clearing `stop_when_ready` early).
    - **Recovery actions on a `Missing files` row:**
      - **Resume:** verifies whether the expected files/volume have returned at `save_dir`; if still missing, stays `Missing files` and shows an error banner without wiping progress; if back, re-adds/resumes using the preserved `resume_data`.
      - **Force Recheck:** subject to the missing-files refusal check above; re-hashes files present in `save_dir`, updates progress from disk, and re-enables normal resume saves once checking completes.
@@ -143,7 +145,7 @@ crates/
      2. Remove the torrent from `libtorrent` with `delete_partfile` (so `libtorrent` closes all handles and removes its `.parts` file).
      3. Wait **only** for `torrent_deleted_alert` or `torrent_delete_failed_alert` — **never** start deleting on `torrent_removed_alert` (files may still be open). If `torrent_delete_failed_alert` has an empty error code (meaning no storage existed yet), treat storage cleanup as complete and continue; if it has a real error, keep `deleting = 1` in SQLite, surface the error in the banner, and retry on next startup.
      4. Before deleting each file marked in `created_files_mask` (both live and during startup `deleting = 1` recovery), **skip any path currently claimed by another non-deleting torrent (`deleting = 0`) or by any HTTP download in `Store`**. Delete only unshared created files (plus empty subdirectories created by the torrent inside `save_dir`, never `save_dir` itself or sibling files).
-     5. **Startup `deleting = 1` recovery** must also check for and remove any leftover hidden `.<infohash>.parts` file in `save_dir` (since `libtorrent` no longer owns the torrent after a crash/restart).
+     5. **Startup `deleting = 1` recovery** must also check for and remove any leftover hidden partfile in `save_dir` (since `libtorrent` no longer owns the torrent after a crash/restart), using `libtorrent`'s `info_hash.get_best()` naming (`"." + hex(best) + ".parts"`, where `best` is the v2 hash truncated to 20 bytes for v2 and hybrid torrents, and v1 only otherwise).
      6. If any file cannot be deleted (e.g., locked on Windows): keep `deleting = 1` in `torrents.sqlite`, surface the locked filename in the error banner (keeping a Retry Delete action / errored delete state), and automatically retry deleting remaining `deleting = 1` rows on the next startup.
      7. Once our unshared created files are gone, delete the SQLite row. If any files were kept because they pre-existed or are shared with another download/torrent, tell the user clearly in the status banner (e.g. `"Removed torrent; kept N pre-existing or shared file(s)"`).
 
@@ -153,7 +155,7 @@ crates/
    - Enforce seeding ratio (`1.0` default, using `all_time_upload / max(all_time_download, total_done)`) and seeding time limits in `TorrentManager` (since `libtorrent`'s ratio setting does not stop torrents by itself), unless `ignore_seeding_limits == 1`.
 
 8. **Clean shutdown, Windows logoff & reopen-while-closing:**
-   - **Save while the window is still live:** On Windows, `ShutdownBlockReasonCreate` requires a **live top-level window**, whereas `main.rs` currently cleans up only *after* `gpui_kit::application().run()` returns. Perform shutdown saves (`session.pause()`, `save_resume_data`, tracker `stopped` wait, SQLite flush) **before the live window closes**, registering `ShutdownBlockReasonCreate` on `WM_QUERYENDSESSION` / `WM_ENDSESSION` (proven with GPUI in **P2-M0**).
+   - **Save while the window is still live (Windows tray-safe shutdown):** On Windows, `ShutdownBlockReasonCreate` requires a **live top-level window** and **must be called inside `WM_QUERYENDSESSION`** — otherwise an app hidden in the tray is killed after 5 seconds. With it registered, Windows grants roughly **30 seconds in total**. Because `main.rs` currently cleans up only *after* `gpui_kit::application().run()` returns, perform shutdown saves **before the live window closes**, saving resume data **first** and then sending tracker `stopped` announces, and explicitly **test shutdown while hidden in the tray** in **P2-M0**.
    - **Shutdown sequence:** Call **`session.pause()`** (NOT per-torrent `pause()`, so active torrents are not recorded as user-paused!), request `save_resume_data` for all torrents needing saves (skipping `Missing files` rows!), wait for saves with a **30-second inactivity timeout** (resetting whenever another torrent finishes saving) plus up to **2 seconds** for tracker `stopped` announces, flush SQLite, then drop `store`, `runtime`, IPC, and `_instance_lock` before launching the auto-updater or re-spawning the app.
    - **Reopening while shutting down (keep IPC open during shutdown):** Instead of dropping IPC early and making a second instance spin on `SingleInstanceLock` (which races Inno Setup's `/FORCECLOSEAPPLICATIONS` and can time out on slow disks), keep the local IPC listener open in shutting-down mode while saving:
      - `IpcRequest::ShowWindow` records `reopen_on_exit = true` and returns `Accepted` so the second launch exits cleanly right away.
@@ -168,31 +170,32 @@ crates/
 
 ## 4. Phased Milestones
 
-### Pre-Phase 2 (completed locally on `main` ahead of `v0.6.1`)
-- `store.rs` + `app.rs`: Per-field settings loading, unknown-key preservation, lossless SQL backup-and-reset recovery for unreadable JSON / BLOB / invalid UTF-8 values with a sticky dismissible GUI warning banner, and single source of defaults on `AppSettings`.
-- `manager_tests.rs`: Deterministic `hang_after` fix for the flaky Linux cancel-retry race test.
+### Pre-Phase 2 (completed on `main` ahead of `v0.6.1`)
+- `store.rs` + `app.rs`: Per-field settings loading, unknown-key preservation, lossless SQL backup-and-reset recovery for unreadable JSON / BLOB / invalid UTF-8 values with a sticky dismissible GUI warning banner (kept separate from transient toasts), and single source of defaults on `AppSettings`.
+- `plan.rs` + `transfer.rs`: `1 MiB` max adaptive chunk size + `1 MiB` per-worker/single-stream RAM write buffer + `15 s` / `128 MiB` byte-counted `ChunkFlusher` (with live unsaved pieces shown immediately in `progress_snapshot()` and SQLite kept at `PRAGMA synchronous = FULL`).
+- `manager_tests.rs` + `transfer_tests.rs`: Deterministic `hang_after` fix for the flaky Linux cancel-retry race test, 3 MiB connection-cut test, multi-buffer single-stream test, and widened CI margins on `stall_watchdog_ignores_limiter_wait_time`.
 - `update.rs`: Fixed `is_newer()` so pre-release installs (e.g. `0.7.0-beta.1`) automatically upgrade to `0.7.0` and newer full releases while stable installs still skip pre-releases.
 
 ### P2-M0 — Pinned Static `libtorrent` 2.1.3+ Spike, CI, Windows Disk/RAM & Shutdown Proof
 - Build pinned static `libtorrent-rasterbar` (2.1.3+) + OpenSSL + header-only Boost via CMake/Ninja across Linux, macOS, and Windows with `actions/cache` (no `apt`/`brew` dynamic libs, no `vcpkg` `x-gha`).
 - Solve & verify C++ runtime packaging on clean machines (static CRT or bundled VC++ runtime DLLs on Windows; checked `libstdc++`/glibc on Linux).
-- Scaffold `crates/ndownloader-torrent` with minimal `cxx` bridge (`session`, `set_peer_class_filter`, `alert_queue_size`, `upload_mode` + `!auto_managed` + `!paused` preview, `disable_pex`, `stop_when_ready`, `fastresume_rejected_alert`, `save_resume_data`, `move_storage(fail_if_exist)`, `remove_torrent` + `torrent_deleted_alert`/`torrent_delete_failed_alert`, `session.pause()`).
+- Scaffold `crates/ndownloader-torrent` with minimal `cxx` bridge (`session`, `storage_mode_sparse`, `set_peer_class_filter`, `alert_queue_size`, `upload_mode` + `!auto_managed` + `!paused` preview, `disable_pex`, `stop_when_ready`, `fastresume_rejected_alert`, `save_resume_data` without `save_info_dict`, `move_storage(fail_if_exist)`, `remove_torrent` + `torrent_deleted_alert`/`torrent_delete_failed_alert`, `session.pause()`).
 - **Risk-first Windows validation (moved up from M4):**
   - Loopback peer transfer test (`127.0.0.1`, no internet) on Linux, macOS, and Windows CI.
-  - Prove the Windows shutdown hook (`ShutdownBlockReasonCreate` / `WM_QUERYENDSESSION` / `WM_ENDSESSION`) saving **before the live window closes** alongside GPUI.
-  - Benchmark `2.1.3` default **`pread`** disk I/O on Windows (real multi-GB transfer) against explicit pass/fail thresholds: `<= 1.25×` disk writes measured via **OS physical/logical disk counters** + NTFS sparse verified, `< 300 MB` steady **private memory**, `< 2 s` fast-resume with `0` bytes re-downloaded — falling back to `mmap_disk_io_constructor` or `posix_disk_io_constructor` if `pread` fails.
+  - Prove the Windows shutdown hook (`ShutdownBlockReasonCreate` inside `WM_QUERYENDSESSION`, saving resume data first then trackers **before the live window closes**, tested **while hidden in the tray**) alongside GPUI.
+  - Benchmark `2.1.3` default **`pread`** disk I/O with `storage_mode_sparse` on Windows (real multi-GB transfer) against explicit pass/fail thresholds: `<= 1.25×` disk writes measured via **OS physical/logical disk counters** + NTFS sparse verified, `< 300 MB` steady **private memory**, `< 2 s` fast-resume with `0` bytes re-downloaded — falling back to `mmap_disk_io_constructor` or `posix_disk_io_constructor` if `pread` fails.
 
 ### P2-M1 — Core `ndownloader-torrent` Manager & Reliability Suite
 - Refactor `SpaceReservations` in `ndownloader-core::file` to tagged keys (`Http` | `Torrent`) + multi-file path tracking.
-- Implement `TorrentManager` (lazy session start including magnet preview, background alert/command loop, cached snapshots + off-UI `.torrent`/peers/trackers loading, shared `SpaceReservations`, per-torrent `disable_pex`).
-- Implement `torrents.sqlite` (`PRAGMA user_version`, per-field `torrent_settings` with raw-value backup-on-corrupt, numeric `TorrentId`, v1+v2 infohashes, `display_name`, `magnet_uri`, `stop_reason` alone, `ignore_seeding_limits`, `sanitized_paths_json`, `created_files_mask`, `deleting` mark, 5-minute `need_save_resume_data` timer + state-change saves, corrupted-DB fallback that keeps HTTP working).
+- Implement `TorrentManager` (lazy session start including magnet preview, background alert/command loop, cached snapshots + off-UI `.torrent`/peers/trackers loading, shared `SpaceReservations`, per-torrent `disable_pex`, `storage_mode_sparse`).
+- Implement `torrents.sqlite` (`PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, default `PRAGMA synchronous = FULL`, `PRAGMA user_version`, per-field `torrent_settings` with raw-value backup-on-corrupt, numeric `TorrentId`, v1+v2 infohashes, `display_name`, `magnet_uri`, `stop_reason` alone, `ignore_seeding_limits`, `sanitized_paths_json`, `created_files_mask`, `deleting` mark, separate `torrent_metadata` table written/deleted transactionally with `torrents`, 5-minute `need_save_resume_data` timer omitting `save_info_dict` + state-change saves, corrupted-DB fallback that keeps HTTP working).
 - Implement:
   - Single sanitized path list (`renamed_files`) with case-insensitive duplicate and file/folder clash resolution.
-  - `Missing files` detection (`fastresume_rejected_alert`, never overwriting saved progress), Resume / Force Recheck (refusing when `save_dir` or all expected files are missing; unpausing with `auto_managed` + `stop_when_ready` on paused rows), and Change save folder / Move (`fail_if_exist` for healthy rows; marking existing files pre-existing on `Missing files` folder change).
+  - `Missing files` detection (`fastresume_rejected_alert`, never overwriting saved progress), Resume / Force Recheck (refusing when `save_dir` or all expected files are missing; on paused rows calling `force_recheck()` first then setting `stop_when_ready` + `auto_managed`), and Change save folder / Move (`fail_if_exist` for healthy rows; marking existing files pre-existing on `Missing files` folder change).
   - Lifetime ratio (`all_time_upload / max(all_time_download, total_done)`) seeding auto-stop (`1.0` default) + keep-seeding override (`ignore_seeding_limits`).
-  - `"Add now"` magnet persistence + restart recovery + post-metadata hybrid duplicate check & file/space checks.
-  - Safe delete (`torrent_deleted_alert` / `torrent_delete_failed_alert` only, cross-torrent & HTTP path skip check, re-add stripping from `deleting = 1` rows, startup `.<infohash>.parts` cleanup, locked-file retention + retry, kept-file user notice).
-  - Clean shutdown (`session.pause()`, 30s inactivity + 2s tracker stop, saving while live window is open).
+  - `"Add now"` magnet persistence (detected by missing `torrent_metadata` row) + restart recovery + post-metadata hybrid duplicate check & file/space checks.
+  - Safe delete (`torrent_deleted_alert` / `torrent_delete_failed_alert` only, cross-torrent & HTTP path skip check, re-add stripping from `deleting = 1` rows, startup `.<get_best()>.parts` cleanup, locked-file retention + retry, kept-file user notice).
+  - Clean shutdown (`session.pause()`, save resume data first then trackers, 30s inactivity + 2s tracker stop, saving while live window is open).
 - **Verify (real `libtorrent` tests):**
   - Single-file & multi-file loopback transfers (byte-exact), selective skip, file priorities.
   - Private torrent (BEP-27) never uses DHT, PEX, or LSD (even when global PEX is enabled).

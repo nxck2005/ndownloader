@@ -908,6 +908,8 @@ impl Download {
         }
 
         let mut offset = 0u64;
+        let mut write_buf = Vec::new();
+        let mut buf_start = 0u64;
         while let Some(bytes) = next_chunk_cancellable(&mut res, None, cancel).await? {
             let n = bytes.len() as u64;
             throttle(
@@ -917,16 +919,24 @@ impl Download {
                 cancel,
             )
             .await?;
-
-            let f = Arc::clone(&file);
-            let write_off = offset;
-            tokio::task::spawn_blocking(move || write_all_at(&f, &bytes, write_off))
-                .await
-                .map_err(|e| CoreError::Transfer(format!("file write task failed: {e}")))??;
-
-            offset += n;
             self.prog.add(Some(0), n as i64);
+
+            let mut slice = bytes.as_ref();
+            while !slice.is_empty() {
+                if write_buf.is_empty() {
+                    buf_start = offset;
+                }
+                let space = WRITE_BUFFER_BYTES.saturating_sub(write_buf.len());
+                let take = slice.len().min(space);
+                write_buf.extend_from_slice(&slice[..take]);
+                slice = &slice[take..];
+                offset += take as u64;
+                if write_buf.len() >= WRITE_BUFFER_BYTES {
+                    flush_write_buf(&file, &mut write_buf, buf_start).await?;
+                }
+            }
         }
+        flush_write_buf(&file, &mut write_buf, buf_start).await?;
 
         if let Some(expected) = target.size
             && offset != expected
@@ -1154,6 +1164,7 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(15 * 60);
 
 const CHUNK_SYNC_BYTES: u64 = 128 * 1024 * 1024;
 const CHUNK_SYNC_INTERVAL: Duration = Duration::from_secs(15);
+const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
 
 struct PendingFlush {
     chunks: Vec<u32>,
@@ -1393,6 +1404,27 @@ async fn fetch_run(ctx: &WorkerCtx, run: Run) -> Result<(), CoreError> {
     result
 }
 
+async fn flush_write_buf(
+    file: &Arc<File>,
+    buf: &mut Vec<u8>,
+    offset: u64,
+) -> Result<(), CoreError> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let f = Arc::clone(file);
+    let mut data = std::mem::take(buf);
+    let returned = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        write_all_at(&f, &data, offset)?;
+        data.clear();
+        Ok(data)
+    })
+    .await
+    .map_err(|e| CoreError::Transfer(format!("write task failed: {e}")))??;
+    *buf = returned;
+    Ok(())
+}
+
 /// Writes the body, which holds the chunks of `run`, to the file. `written` counts
 /// the bytes of the chunk that is still incomplete.
 async fn save_chunks(
@@ -1402,6 +1434,8 @@ async fn save_chunks(
     written: &mut u64,
 ) -> Result<(), CoreError> {
     let mut index = run.next;
+    let mut write_buf = Vec::new();
+    let mut buf_start = 0u64;
     loop {
         let Some(mut bytes) =
             next_chunk_cancellable(&mut res, ctx.idle_timeout, &ctx.cancel).await?
@@ -1423,17 +1457,26 @@ async fn save_chunks(
             )
             .await?;
 
-            let f = Arc::clone(&ctx.file);
-            let offset = chunk.start + *written;
-            tokio::task::spawn_blocking(move || write_all_at(&f, &part, offset))
-                .await
-                .map_err(|e| CoreError::Transfer(format!("write task failed: {e}")))??;
-            *written += n;
-            ctx.prog.add(Some(ctx.worker_id), n as i64);
+            let mut slice = part.as_ref();
+            while !slice.is_empty() {
+                if write_buf.is_empty() {
+                    buf_start = chunk.start + *written;
+                }
+                let space = WRITE_BUFFER_BYTES.saturating_sub(write_buf.len());
+                let take = slice.len().min(space);
+                write_buf.extend_from_slice(&slice[..take]);
+                slice = &slice[take..];
+                *written += take as u64;
+                ctx.prog.add(Some(ctx.worker_id), take as i64);
+                if write_buf.len() >= WRITE_BUFFER_BYTES {
+                    flush_write_buf(&ctx.file, &mut write_buf, buf_start).await?;
+                }
+            }
             if *written < chunk.len() {
                 continue;
             }
 
+            flush_write_buf(&ctx.file, &mut write_buf, buf_start).await?;
             *written = 0;
             let has_more = {
                 let mut work = ctx.work.lock().expect("work mutex poisoned");

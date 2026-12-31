@@ -1128,3 +1128,18 @@ async fn connection_cut_every_3mb_still_finishes_with_1mb_adaptive_chunks() {
     assert_eq!(fs::read(&final_path).unwrap(), data);
     assert!(!part_path(&final_path).exists());
 }
+
+#[tokio::test]
+async fn single_stream_multi_buffer_download_is_byte_exact() {
+    // 2.5 MiB exercises two full 1 MiB write-buffer flushes plus a 512 KiB tail flush.
+    let data = payload(2 * 1024 * 1024 + 512 * 1024);
+    let srv = FakeServer::start_http(ServerKnob::single_stream(data.clone())).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = Download::new(test_config(1, srv.url("/stream-big.bin"), dir.path()));
+    d.run(CancellationToken::new()).await.unwrap();
+
+    let final_path = d.info().1.unwrap();
+    assert_eq!(fs::read(&final_path).unwrap(), data);
+    assert!(!part_path(&final_path).exists());
+}

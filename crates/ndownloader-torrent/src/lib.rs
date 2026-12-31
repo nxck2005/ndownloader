@@ -3,6 +3,7 @@
 
 mod ffi;
 pub mod paths;
+pub mod store;
 
 use cxx::UniquePtr;
 use ffi::bridge;
@@ -36,6 +37,22 @@ pub mod resume_flags {
 pub enum TorrentError {
     #[error("libtorrent error: {0}")]
     Engine(String),
+    #[error("I/O error: {0}")]
+    Io(String),
+    #[error("torrent storage error: {0}")]
+    Storage(String),
+    #[error("resume data is too large to save in SQLite; run Force Recheck to rebuild progress")]
+    ResumeDataTooLarge,
+    #[error("torrent is already in the list")]
+    Duplicate,
+    #[error("torrent not found: {0:?}")]
+    NotFound(store::TorrentId),
+    #[error("not enough free disk space (need {needed} bytes, {available} bytes available)")]
+    NotEnoughSpace { needed: u64, available: u64 },
+    #[error("invalid torrent state: {0}")]
+    InvalidState(String),
+    #[error("{0}")]
+    MissingFiles(String),
 }
 
 impl From<cxx::Exception> for TorrentError {

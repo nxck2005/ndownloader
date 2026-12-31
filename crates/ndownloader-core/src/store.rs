@@ -566,30 +566,23 @@ impl Store {
 
     pub fn load_settings(&self) -> Result<AppSettings, CoreError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'app_settings'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(json) = raw else {
-            return Ok(AppSettings::default());
-        };
-        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&json)
-        else {
-            // Back up the raw text and reset so future saves and updates still work.
-            let tx = conn.transaction()?;
-            backup_corrupt_settings(&tx, &json)?;
-            tx.execute("DELETE FROM settings WHERE key = 'app_settings'", [])?;
-            tx.commit()?;
-            drop(conn);
-            *self
-                .settings_warning
-                .lock()
-                .expect("settings_warning mutex poisoned") =
-                Some(SETTINGS_RESET_WARNING.to_string());
-            return Ok(AppSettings::default());
+        let map = match read_settings_object(&conn)? {
+            None => return Ok(AppSettings::default()),
+            Some(Some(map)) => map,
+            Some(None) => {
+                // Back up the raw value and reset so future saves and updates still work.
+                let tx = conn.transaction()?;
+                backup_corrupt_settings(&tx)?;
+                tx.execute("DELETE FROM settings WHERE key = 'app_settings'", [])?;
+                tx.commit()?;
+                drop(conn);
+                *self
+                    .settings_warning
+                    .lock()
+                    .expect("settings_warning mutex poisoned") =
+                    Some(SETTINGS_RESET_WARNING.to_string());
+                return Ok(AppSettings::default());
+            }
         };
 
         let mut s = AppSettings::default();
@@ -616,24 +609,15 @@ impl Store {
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'app_settings'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
         let mut backed_up = false;
-        let mut merged = match existing {
+        let mut merged = match read_settings_object(&tx)? {
             None => serde_json::Map::new(),
-            Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-                Ok(serde_json::Value::Object(map)) => map,
-                _ => {
-                    backup_corrupt_settings(&tx, &raw)?;
-                    backed_up = true;
-                    serde_json::Map::new()
-                }
-            },
+            Some(Some(map)) => map,
+            Some(None) => {
+                backup_corrupt_settings(&tx)?;
+                backed_up = true;
+                serde_json::Map::new()
+            }
         };
         let serde_json::Value::Object(updated) = serde_json::to_value(settings)
             .map_err(|e| CoreError::Transfer(format!("serialize AppSettings: {e}")))?
@@ -666,11 +650,40 @@ impl Store {
 const SETTINGS_RESET_WARNING: &str =
     "Saved settings were unreadable and reset to defaults (a backup was kept)";
 
-fn backup_corrupt_settings(tx: &rusqlite::Transaction<'_>, raw: &str) -> Result<(), CoreError> {
+/// Returns `Ok(None)` when no `app_settings` row exists, `Ok(Some(Some(map)))`
+/// for a valid JSON object, or `Ok(Some(None))` for any unreadable value
+/// (corrupt JSON, non-object JSON, BLOB, invalid UTF-8, or non-text SQLite cell).
+fn read_settings_object(
+    conn: &Connection,
+) -> Result<Option<Option<serde_json::Map<String, serde_json::Value>>>, CoreError> {
+    let raw = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'app_settings'",
+            [],
+            |row| {
+                let parsed = match row.get_ref(0)? {
+                    rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .and_then(|v| match v {
+                            serde_json::Value::Object(map) => Some(map),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                Ok(parsed)
+            },
+        )
+        .optional()?;
+    Ok(raw)
+}
+
+fn backup_corrupt_settings(tx: &rusqlite::Transaction<'_>) -> Result<(), CoreError> {
     tx.execute(
-        "INSERT INTO settings (key, value) VALUES ('app_settings_backup', ?1)
+        "INSERT INTO settings (key, value)
+         SELECT 'app_settings_backup', value FROM settings WHERE key = 'app_settings'
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![raw],
+        [],
     )?;
     Ok(())
 }
@@ -1043,6 +1056,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(backup2, corrupt2);
+        assert_eq!(store.load_settings().unwrap().max_active, 6);
+
+        // Non-text SQLite BLOB values are also backed up and reset instead of failing forever.
+        let blob = vec![0xffu8, 0x00, 0xfe, 0xab];
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'app_settings'",
+                params![blob],
+            )
+            .unwrap();
+        assert_eq!(store.load_settings().unwrap(), AppSettings::default());
+        assert!(store.take_settings_warning().is_some());
+        let backed_up_blob: Vec<u8> = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'app_settings_backup'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(backed_up_blob, blob);
+
+        // Invalid UTF-8 stored as SQLite TEXT is handled cleanly on save too.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('app_settings', CAST(X'fffe' AS TEXT))",
+                [],
+            )
+            .unwrap();
+        store.save_settings(&updated).unwrap();
+        assert!(store.take_settings_warning().is_some());
+        let backed_up_bad_utf8: Vec<u8> = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT CAST(value AS BLOB) FROM settings WHERE key = 'app_settings_backup'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(backed_up_bad_utf8, vec![0xffu8, 0xfe]);
         assert_eq!(store.load_settings().unwrap().max_active, 6);
     }
 

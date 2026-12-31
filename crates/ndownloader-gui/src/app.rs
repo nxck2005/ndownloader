@@ -135,7 +135,7 @@ pub struct AppShell {
     selected_id: Option<DownloadId>,
     inspector_open: bool,
     rates: RateTracker,
-    status_banner: Option<(SharedString, bool, Instant)>,
+    status_banner: Option<(SharedString, bool, Option<Instant>)>,
     firefox_pings: u64,
     chromium_pings: u64,
     _subscriptions: Vec<Subscription>,
@@ -431,16 +431,16 @@ impl AppShell {
     }
 
     pub fn refresh_snapshot(&mut self, now: Instant) {
-        if let Some((_, _, at)) = &self.status_banner
+        if let Some((_, _, Some(at))) = &self.status_banner
             && now.saturating_duration_since(*at) >= STATUS_LIFE
         {
             self.status_banner = None;
         }
         if let Some(msg) = self.store.take_settings_warning() {
-            self.status_banner = Some((msg.into(), true, now));
+            self.status_banner = Some((msg.into(), true, None));
         }
         if let Some(err) = self.manager.take_cleanup_errors().into_iter().last() {
-            self.status_banner = Some((err.into(), true, now));
+            self.status_banner = Some((err.into(), true, Some(now)));
         }
         self.rows = self.manager.snapshot();
         self.grab_packages = self.grabber.snapshot();
@@ -540,7 +540,7 @@ impl AppShell {
         is_err: bool,
         cx: &mut Context<Self>,
     ) {
-        self.status_banner = Some((text.into(), is_err, Instant::now()));
+        self.status_banner = Some((text.into(), is_err, Some(Instant::now())));
         cx.notify();
     }
 
@@ -1330,9 +1330,14 @@ impl AppShell {
             )
     }
 
-    fn render_status(&self, p: &Palette) -> Option<impl IntoElement + use<>> {
-        let (text, is_err, _) = self.status_banner.as_ref()?;
+    fn render_status(
+        &self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (text, is_err, expires_at) = self.status_banner.as_ref()?;
         let text_color = if *is_err { p.bad } else { p.fg };
+        let sticky = expires_at.is_none();
         Some(
             div()
                 .absolute()
@@ -1351,6 +1356,7 @@ impl AppShell {
                         .id("status-banner")
                         .aria_label(text.clone())
                         .test_support()
+                        .items_center()
                         .max_w(px(560.))
                         .px(px(14.))
                         .py(px(10.))
@@ -1361,7 +1367,19 @@ impl AppShell {
                         .bg(p.raise)
                         .text_color(text_color)
                         .when(*is_err, |s| s.child(icon(IconName::TriangleAlert, p.bad)))
-                        .child(div().min_w_0().child(text.clone())),
+                        .child(div().min_w_0().child(text.clone()))
+                        .when(sticky, |s| {
+                            s.child(
+                                Button::new("status-banner-close")
+                                    .ghost()
+                                    .icon(icon(IconName::X, p.fg2))
+                                    .tooltip("Dismiss")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.status_banner = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 ),
         )
     }
@@ -1428,7 +1446,7 @@ impl Render for AppShell {
                                     .min_w_0()
                                     .h_full()
                                     .child(page)
-                                    .children(self.render_status(&p)),
+                                    .children(self.render_status(&p, cx)),
                             )
                             .children(details),
                     ),
@@ -2232,6 +2250,12 @@ mod tests {
 
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
+            // Reset warning stays visible past STATUS_LIFE until dismissed.
+            shell.update(cx, |s, cx| {
+                s.refresh_snapshot(Instant::now() + std::time::Duration::from_secs(60));
+                cx.notify();
+            });
+            window.render_frame(cx);
             let banner_node = window.find("status-banner");
             let banner = banner_node
                 .label()
@@ -2239,6 +2263,12 @@ mod tests {
             assert!(
                 banner.contains("reset to defaults"),
                 "unexpected banner text: {banner}"
+            );
+
+            window.click("status-banner-close", cx);
+            assert!(
+                shell.read(cx).status_banner.is_none(),
+                "clicking dismiss must clear the sticky warning banner"
             );
 
             shell.update(cx, |s, cx| s.update_settings(|s| s.max_active = 5, cx));

@@ -92,7 +92,7 @@ Needs a recent stable [Rust toolchain](https://rustup.rs). On Debian or Ubuntu, 
 these first:
 
 ```sh
-sudo apt-get install cmake pkg-config libxcb1-dev libxkbcommon-dev \
+sudo apt-get install cmake ninja-build pkg-config libxcb1-dev libxkbcommon-dev \
   libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libfreetype6-dev \
   libvulkan-dev
 ```
@@ -106,16 +106,25 @@ cargo build --release -p ndownloader-gui -p ndownloader-host
 ./target/release/ndownloader-gui
 ```
 
+To build or test the whole workspace (including `ndownloader-torrent`), first build the
+pinned static `libtorrent-rasterbar` prefix once (requires Python 3, Perl, CMake, Ninja,
+and a C++17 compiler):
+
+```sh
+python3 scripts/build-libtorrent.py
+```
+
 ## Layout
 
 ```text
 crates/
-├── ndownloader-core/   # download engine, SQLite state, LinkGrabber
-├── ndownloader-gui/    # desktop app (GPUI)
-├── ndownloader-host/   # native messaging bridge for the browser extension
-└── ndownloader-ipc/    # protocol shared by the app and the host
+├── ndownloader-core/    # HTTP download engine, SQLite state, LinkGrabber
+├── ndownloader-gui/     # desktop app (GPUI)
+├── ndownloader-host/    # native messaging bridge for the browser extension
+├── ndownloader-ipc/     # protocol shared by the app and the host
+└── ndownloader-torrent/ # static libtorrent-rasterbar 2.1.3 cxx bridge
 extensions/
-└── browser/            # MV3 extension for Chromium and Firefox
+└── browser/             # MV3 extension for Chromium and Firefox
 ```
 
 The queue and settings are stored in:
@@ -138,9 +147,12 @@ checksum verification, and hoster and debrid plugins. See [PLAN.md](PLAN.md).
 ## Contributing
 
 Open an issue before starting on a large change. Code rules and engine invariants are in
-[AGENTS.md](AGENTS.md). CI runs these on every pull request:
+[AGENTS.md](AGENTS.md). Build the static `libtorrent` prefix once with
+`python3 scripts/build-libtorrent.py` (or `python scripts/build-libtorrent.py` on Windows)
+before running the workspace checks that CI runs on every pull request:
 
 ```sh
+python3 scripts/build-libtorrent.py
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

@@ -156,9 +156,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $drive = (Split-Path -Qualifier $env:GITHUB_WORKSPACE).TrimEnd(':')
+          $freeGb = [math]::Round((Get-PSDrive $drive).Free / 1GB, 2)
+          Write-Host "Free space on ${drive}: ${freeGb} GiB"
           $benchDir = Join-Path $env:GITHUB_WORKSPACE ".m0-bench"
           try {
-            & target\release\examples\m0_benchmark.exe --size-mb 2048 --hybrid-mb 512 --disk-mode pread --dir $benchDir
+            & target\release\examples\m0_benchmark.exe --size-mb 5120 --hybrid-mb 512 --disk-mode pread --dir $benchDir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             if (Test-Path $benchDir) { Remove-Item -Recurse -Force $benchDir }

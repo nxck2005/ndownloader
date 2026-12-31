@@ -479,11 +479,21 @@ void SessionBridge::set_file_priorities(
     std::int64_t id,
     rust::Slice<FilePriorityFfi const> priorities) const {
     auto h = require_handle(id);
+    auto ti = h.torrent_file();
+    if (!ti || priorities.empty()) {
+        return;
+    }
+    auto list = h.get_file_priorities();
+    auto const count = static_cast<std::size_t>(ti->num_files());
+    if (list.size() < count) {
+        list.resize(count, lt::default_priority);
+    }
     for (auto const& fp : priorities) {
-        if (fp.index >= 0) {
-            h.file_priority(lt::file_index_t(fp.index), lt::download_priority_t(fp.priority));
+        if (fp.index >= 0 && static_cast<std::size_t>(fp.index) < list.size()) {
+            list[static_cast<std::size_t>(fp.index)] = lt::download_priority_t(fp.priority);
         }
     }
+    h.prioritize_files(list);
 }
 
 rust::Vec<std::int64_t> SessionBridge::file_progress(std::int64_t id) const {
@@ -741,6 +751,13 @@ rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
             rec.torrent_id = lookup_id(te->handle);
             rec.error_code = te->error.value();
             rec.message = te->error.message();
+            out.push_back(std::move(rec));
+        } else if (auto* fp = lt::alert_cast<lt::file_prio_alert>(a)) {
+            AlertRecordFfi rec{};
+            rec.kind = AlertKind::FilePrio;
+            rec.torrent_id = lookup_id(fp->handle);
+            rec.error_code = fp->error.value();
+            rec.message = fp->error ? fp->error.message() : fp->message();
             out.push_back(std::move(rec));
         } else if (auto* sc = lt::alert_cast<lt::state_changed_alert>(a)) {
             AlertRecordFfi rec{};

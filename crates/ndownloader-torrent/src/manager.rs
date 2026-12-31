@@ -851,6 +851,11 @@ struct WorkerEngine {
     /// Ensures `save_resume_batch` on shutdown never exits early on a stale earlier
     /// `SaveResumeData` alert (e.g. from a pause right before a file-priority change).
     pending_resume_saves: HashMap<i64, u32>,
+    /// Number of in-flight `prioritize_files()` disk round-trips per handle.
+    /// `libtorrent` applies file priorities asynchronously on the disk thread and
+    /// posts `file_prio_alert` once done; shutdown waits for these before saving
+    /// resume data so new priorities are never lost.
+    pending_file_prio_updates: HashMap<i64, u32>,
     selected_id: Option<TorrentId>,
     last_periodic_save: Instant,
     last_counter_save: Instant,
@@ -879,6 +884,7 @@ impl WorkerEngine {
             handle_to_preview: HashMap::new(),
             pending_deletes: HashMap::new(),
             pending_resume_saves: HashMap::new(),
+            pending_file_prio_updates: HashMap::new(),
             selected_id: None,
             last_periodic_save: now,
             last_counter_save: now,
@@ -2159,6 +2165,7 @@ impl WorkerEngine {
         if let Some(hid) = old_hid {
             self.handle_to_torrent.remove(&hid);
             self.pending_resume_saves.remove(&hid);
+            self.pending_file_prio_updates.remove(&hid);
             if let Some(ses) = self.session.as_mut() {
                 let _ = ses.remove_torrent(hid, false);
             }
@@ -2223,6 +2230,7 @@ impl WorkerEngine {
             if let Some(hid) = handle_id {
                 self.handle_to_torrent.remove(&hid);
                 self.pending_resume_saves.remove(&hid);
+                self.pending_file_prio_updates.remove(&hid);
                 if let Some(ses) = self.session.as_mut() {
                     let _ = ses.remove_torrent(hid, false);
                 }
@@ -2253,6 +2261,7 @@ impl WorkerEngine {
         if let Some(hid) = handle_id {
             self.handle_to_torrent.remove(&hid);
             self.pending_resume_saves.remove(&hid);
+            self.pending_file_prio_updates.remove(&hid);
             if let Some(entry) = self.torrents.get_mut(&id) {
                 entry.handle_id = None;
                 entry.temp_dir = None;
@@ -2388,13 +2397,22 @@ impl WorkerEngine {
             .session
             .as_ref()
             .ok_or_else(|| TorrentError::InvalidState("session not started".into()))?;
+        let expects_file_prio_alert = !priorities.is_empty()
+            && ses
+                .status(hid)
+                .is_ok_and(|st| st.has_metadata && !st.is_seeding);
         ses.set_file_priorities(hid, priorities)?;
+        if expects_file_prio_alert {
+            *self.pending_file_prio_updates.entry(hid).or_insert(0) += 1;
+        }
         if unskipping && let Some(entry) = self.torrents.get_mut(&id) {
-            // `file_priority()` is async on libtorrent's network thread, so clear
-            // `ready_to_open` immediately rather than reading a stale `is_finished`.
+            // `prioritize_files()` completes asynchronously on libtorrent's disk thread,
+            // so clear `ready_to_open` immediately rather than reading a stale `is_finished`.
             entry.ready_to_open = false;
         }
-        self.request_save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
+        if !expects_file_prio_alert {
+            self.request_save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
+        }
         Ok(())
     }
 
@@ -2621,6 +2639,21 @@ impl WorkerEngine {
                     entry.last_error = Some(msg);
                 }
             }
+            AlertKind::FilePrio => {
+                self.note_file_prio_alert(alert.torrent_id);
+                // Persist resume data NOW that libtorrent's disk thread has applied
+                // the updated file priorities.
+                if self
+                    .torrents
+                    .get(&id)
+                    .is_some_and(|e| !e.missing_files && !e.record.deleting)
+                {
+                    self.request_save_resume_data(
+                        alert.torrent_id,
+                        resume_flags::IF_CONFIG_CHANGED,
+                    );
+                }
+            }
             AlertKind::TorrentError => {
                 if let Some(entry) = self.torrents.get_mut(&id) {
                     entry.last_error = Some(alert.message);
@@ -2653,6 +2686,7 @@ impl WorkerEngine {
         if let Some(hid) = old_hid {
             self.handle_to_torrent.remove(&hid);
             self.pending_resume_saves.remove(&hid);
+            self.pending_file_prio_updates.remove(&hid);
             if let Some(ses) = self.session.as_mut() {
                 let _ = ses.remove_torrent(hid, false);
             }
@@ -3193,6 +3227,15 @@ impl WorkerEngine {
         }
     }
 
+    fn note_file_prio_alert(&mut self, hid: i64) {
+        if let Some(n) = self.pending_file_prio_updates.get_mut(&hid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.pending_file_prio_updates.remove(&hid);
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Clean shutdown (progress-first resume saves, then trackers)
     // -----------------------------------------------------------------------
@@ -3216,6 +3259,18 @@ impl WorkerEngine {
                 }
                 if let Some(td) = entry.temp_dir.take() {
                     let _ = fs::remove_dir_all(&td);
+                }
+            }
+        }
+
+        // Wait briefly for any in-flight `prioritize_files()` disk round-trips so
+        // shutdown saves the updated file priorities instead of stale pre-update ones.
+        if !self.pending_file_prio_updates.is_empty() && self.session.is_some() {
+            let prio_deadline = Instant::now() + Duration::from_secs(2);
+            while !self.pending_file_prio_updates.is_empty() && Instant::now() < prio_deadline {
+                self.drain_alerts();
+                if !self.pending_file_prio_updates.is_empty() {
+                    thread::sleep(Duration::from_millis(5));
                 }
             }
         }

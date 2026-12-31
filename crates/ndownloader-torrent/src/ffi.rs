@@ -31,6 +31,7 @@ pub mod bridge {
         TorrentChecked = 9,
         TorrentError = 10,
         StateChanged = 11,
+        TorrentPaused = 12,
     }
 
     #[derive(Clone, Debug)]
@@ -80,6 +81,8 @@ pub mod bridge {
         pub total_done: i64,
         pub total_wanted_done: i64,
         pub total_wanted: i64,
+        pub num_pieces: i32,
+        pub piece_length: i32,
         pub all_time_upload: i64,
         pub all_time_download: i64,
         pub download_payload_rate: i32,

@@ -20,8 +20,7 @@ tempfile = "3"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-    "Win32_System_Ioctl",
+    "Win32_System_Performance",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }

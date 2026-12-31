@@ -105,7 +105,7 @@ fn main() {
         println!("cargo:rustc-link-lib=static=libssl");
         println!("cargo:rustc-link-lib=static=libcrypto");
         for sys in [
-            "ws2_32", "iphlpapi", "crypt32", "bcrypt", "dbghelp", "user32", "advapi32",
+            "ws2_32", "mswsock", "iphlpapi", "crypt32", "bcrypt", "dbghelp", "user32", "advapi32",
         ] {
             println!("cargo:rustc-link-lib=dylib={sys}");
         }

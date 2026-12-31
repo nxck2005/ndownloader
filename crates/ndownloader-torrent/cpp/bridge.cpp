@@ -289,6 +289,8 @@ TorrentStatusFfi SessionBridge::status(std::int64_t id) const {
     out.total_done = st.total_done;
     out.total_wanted_done = st.total_wanted_done;
     out.total_wanted = st.total_wanted;
+    out.num_pieces = st.num_pieces;
+    out.piece_length = ti ? ti->piece_length() : 0;
     out.all_time_upload = st.all_time_upload;
     out.all_time_download = st.all_time_download;
     out.download_payload_rate = st.download_payload_rate;
@@ -457,6 +459,14 @@ rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
             rec.is_not_modified = false;
             rec.message = tc->message();
             out.push_back(std::move(rec));
+        } else if (auto* tp = lt::alert_cast<lt::torrent_paused_alert>(a)) {
+            AlertRecordFfi rec;
+            rec.kind = AlertKind::TorrentPaused;
+            rec.torrent_id = lookup_id(tp->handle);
+            rec.error_code = 0;
+            rec.is_not_modified = false;
+            rec.message = tp->message();
+            out.push_back(std::move(rec));
         } else if (auto* te = lt::alert_cast<lt::torrent_error_alert>(a)) {
             AlertRecordFfi rec;
             rec.kind = AlertKind::TorrentError;
@@ -484,6 +494,12 @@ rust::Vec<std::uint8_t> create_torrent_bytes(
     TorrentFormat format,
     bool is_private) {
     std::string target(root_path);
+    while (target.size() > 1 && (target.back() == '/' || target.back() == '\\')) {
+        if (target.size() == 3 && target[1] == ':') {
+            break;
+        }
+        target.pop_back();
+    }
     auto files = lt::list_files(target);
     if (files.empty()) {
         throw std::runtime_error("create_torrent_bytes: no files found at " + target);
@@ -506,8 +522,14 @@ rust::Vec<std::uint8_t> create_torrent_bytes(
 
     std::string parent_dir = ".";
     auto const slash = target.find_last_of("/\\");
-    if (slash != std::string::npos && slash > 0) {
-        parent_dir = target.substr(0, slash);
+    if (slash != std::string::npos) {
+        if (slash == 0) {
+            parent_dir = target.substr(0, 1);
+        } else if (slash == 2 && target[1] == ':') {
+            parent_dir = target.substr(0, 3);
+        } else {
+            parent_dir = target.substr(0, slash);
+        }
     }
     lt::error_code ec;
     lt::set_piece_hashes(t, parent_dir, ec);

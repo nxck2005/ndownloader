@@ -184,14 +184,17 @@ void SessionBridge::apply_settings(SessionConfigFfi const& cfg, bool disable_pex
     session_->apply_settings(build_settings_pack(cfg));
     configure_peer_class_filter(*session_, cfg.apply_rate_limits_to_local_network);
 
-    // PEX is controlled per-torrent; never clear `disable_pex` on BEP-27 private torrents.
+    // PEX is controlled per-torrent; never clear `disable_pex` (or DHT/LSD) on BEP-27 private torrents.
     for (auto const& [_, h] : handles_) {
         if (!h.is_valid()) {
             continue;
         }
         auto ti = h.torrent_file();
         if (ti && ti->priv()) {
-            h.set_flags(lt::torrent_flags::disable_pex);
+            h.set_flags(
+                lt::torrent_flags::disable_pex
+                | lt::torrent_flags::disable_dht
+                | lt::torrent_flags::disable_lsd);
             continue;
         }
         if (disable_pex) {
@@ -305,7 +308,11 @@ std::int64_t SessionBridge::add_torrent(AddTorrentParamsFfi const& opts) {
     }
 
     bool const is_private = atp.ti && atp.ti->priv();
-    if (opts.disable_pex || is_private) {
+    if (is_private) {
+        atp.flags |= lt::torrent_flags::disable_pex
+            | lt::torrent_flags::disable_dht
+            | lt::torrent_flags::disable_lsd;
+    } else if (opts.disable_pex) {
         atp.flags |= lt::torrent_flags::disable_pex;
     } else {
         atp.flags &= ~lt::torrent_flags::disable_pex;
@@ -436,6 +443,10 @@ void SessionBridge::force_recheck(std::int64_t id, bool keep_stopped) const {
     h.force_recheck();
     if (keep_stopped) {
         h.set_flags(lt::torrent_flags::stop_when_ready | lt::torrent_flags::auto_managed);
+    } else {
+        h.unset_flags(lt::torrent_flags::stop_when_ready);
+        h.set_flags(lt::torrent_flags::auto_managed);
+        h.resume();
     }
 }
 
@@ -454,10 +465,10 @@ void SessionBridge::remove_torrent(std::int64_t id, bool delete_partfile) {
     auto const ih = h.info_hashes();
     handles_.erase(id);
     reverse_handles_.erase(h);
-    removing_by_hash_[ih] = id;
 
     lt::remove_flags_t flags{};
     if (delete_partfile) {
+        removing_by_hash_[ih] = id;
         flags |= lt::session::delete_partfile;
     }
     session_->remove_torrent(h, flags);
@@ -636,11 +647,9 @@ rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
     rust::Vec<AlertRecordFfi> out;
     for (lt::alert* a : raw) {
         if (auto* mr = lt::alert_cast<lt::metadata_received_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::MetadataReceived;
             rec.torrent_id = lookup_id(mr->handle);
-            rec.error_code = 0;
-            rec.is_not_modified = false;
             rec.message = mr->message();
             if (auto ti = mr->handle.torrent_file()) {
                 lt::add_torrent_params tmp;
@@ -651,17 +660,15 @@ rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
             }
             out.push_back(std::move(rec));
         } else if (auto* sr = lt::alert_cast<lt::save_resume_data_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::SaveResumeData;
             rec.torrent_id = lookup_id(sr->handle);
-            rec.error_code = 0;
-            rec.is_not_modified = false;
             rec.message = sr->message();
             auto buf = lt::write_resume_data_buf(sr->params);
             rec.payload = to_rust_bytes(buf);
             out.push_back(std::move(rec));
         } else if (auto* srf = lt::alert_cast<lt::save_resume_data_failed_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::SaveResumeDataFailed;
             rec.torrent_id = lookup_id(srf->handle);
             rec.error_code = srf->error.value();
@@ -669,91 +676,76 @@ rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
             rec.message = srf->error.message();
             out.push_back(std::move(rec));
         } else if (auto* fr = lt::alert_cast<lt::fastresume_rejected_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::FastresumeRejected;
             rec.torrent_id = lookup_id(fr->handle);
             rec.error_code = fr->error.value();
-            rec.is_not_modified = false;
+            rec.is_missing_file =
+                (fr->error == boost::system::errc::no_such_file_or_directory);
             rec.message = fr->message();
             out.push_back(std::move(rec));
         } else if (auto* td = lt::alert_cast<lt::torrent_deleted_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::TorrentDeleted;
             rec.torrent_id = take_removed_id(td->info_hashes);
-            rec.error_code = 0;
-            rec.is_not_modified = false;
             rec.message = td->message();
             out.push_back(std::move(rec));
         } else if (auto* tdf = lt::alert_cast<lt::torrent_delete_failed_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::TorrentDeleteFailed;
             rec.torrent_id = take_removed_id(tdf->info_hashes);
             rec.error_code = tdf->error.value();
-            rec.is_not_modified = false;
             rec.message = tdf->error ? tdf->error.message() : std::string{};
             out.push_back(std::move(rec));
         } else if (auto* sm = lt::alert_cast<lt::storage_moved_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::StorageMoved;
             rec.torrent_id = lookup_id(sm->handle);
-            rec.error_code = 0;
-            rec.is_not_modified = false;
             rec.message = std::string(sm->storage_path());
             out.push_back(std::move(rec));
         } else if (auto* smf = lt::alert_cast<lt::storage_moved_failed_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::StorageMovedFailed;
             rec.torrent_id = lookup_id(smf->handle);
             rec.error_code = smf->error.value();
-            rec.is_not_modified = false;
             rec.message = smf->error.message();
             out.push_back(std::move(rec));
         } else if (auto* tf = lt::alert_cast<lt::torrent_finished_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::TorrentFinished;
             rec.torrent_id = lookup_id(tf->handle);
-            rec.error_code = 0;
-            rec.is_not_modified = false;
             rec.message = tf->message();
             out.push_back(std::move(rec));
         } else if (auto* cf = lt::alert_cast<lt::cache_flushed_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::CacheFlushed;
             rec.torrent_id = lookup_id(cf->handle);
-            rec.error_code = 0;
-            rec.is_not_modified = false;
             rec.message = cf->message();
             out.push_back(std::move(rec));
         } else if (auto* tc = lt::alert_cast<lt::torrent_checked_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::TorrentChecked;
             rec.torrent_id = lookup_id(tc->handle);
-            rec.error_code = 0;
-            rec.is_not_modified = false;
             rec.message = tc->message();
             out.push_back(std::move(rec));
         } else if (auto* tp = lt::alert_cast<lt::torrent_paused_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::TorrentPaused;
             rec.torrent_id = lookup_id(tp->handle);
-            rec.error_code = 0;
-            rec.is_not_modified = false;
             rec.message = tp->message();
             out.push_back(std::move(rec));
         } else if (auto* te = lt::alert_cast<lt::torrent_error_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::TorrentError;
             rec.torrent_id = lookup_id(te->handle);
             rec.error_code = te->error.value();
-            rec.is_not_modified = false;
             rec.message = te->error.message();
             out.push_back(std::move(rec));
         } else if (auto* sc = lt::alert_cast<lt::state_changed_alert>(a)) {
-            AlertRecordFfi rec;
+            AlertRecordFfi rec{};
             rec.kind = AlertKind::StateChanged;
             rec.torrent_id = lookup_id(sc->handle);
             rec.error_code = static_cast<std::int32_t>(sc->state);
-            rec.is_not_modified = false;
             rec.message = sc->message();
             out.push_back(std::move(rec));
         }

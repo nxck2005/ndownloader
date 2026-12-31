@@ -2,6 +2,7 @@
 //! `libtorrent-rasterbar` 2.1.3+ via a thin `cxx` bridge.
 
 mod ffi;
+pub mod manager;
 pub mod paths;
 pub mod store;
 
@@ -295,6 +296,7 @@ pub struct TorrentAlert {
     pub torrent_id: i64,
     pub error_code: i32,
     pub is_not_modified: bool,
+    pub is_missing_file: bool,
     pub message: String,
     pub payload: Vec<u8>,
 }
@@ -578,6 +580,7 @@ impl TorrentSession {
                 torrent_id: a.torrent_id,
                 error_code: a.error_code,
                 is_not_modified: a.is_not_modified,
+                is_missing_file: a.is_missing_file,
                 message: a.message,
                 payload: a.payload,
             })

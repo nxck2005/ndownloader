@@ -138,6 +138,7 @@ pub mod bridge {
         pub torrent_id: i64,
         pub error_code: i32,
         pub is_not_modified: bool,
+        pub is_missing_file: bool,
         pub message: String,
         pub payload: Vec<u8>,
     }

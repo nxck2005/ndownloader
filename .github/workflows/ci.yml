@@ -70,8 +70,9 @@ jobs:
         with:
           arch: x64
 
-      - name: Cache static libtorrent prefix
-        uses: actions/cache@v4
+      - name: Restore static libtorrent prefix
+        id: lt-cache
+        uses: actions/cache/restore@v4
         with:
           path: .libtorrent-prefix
           key: libtorrent-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-libtorrent.py') }}
@@ -83,6 +84,13 @@ jobs:
       - name: Build pinned static libtorrent 2.1.3 (Windows)
         if: runner.os == 'Windows'
         run: python scripts/build-libtorrent.py
+
+      - name: Save static libtorrent prefix
+        if: steps.lt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .libtorrent-prefix
+          key: libtorrent-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-libtorrent.py') }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:

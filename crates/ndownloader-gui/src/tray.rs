@@ -409,20 +409,16 @@ mod tests {
         let probe = DropProbe(Arc::clone(&dropped));
         let hwnd_raw = hwnd as usize;
 
-        let installed = unsafe {
-            win_shutdown::install_for_hwnd(
-                hwnd,
-                Arc::new(move || {
-                    let _keep_probe = &probe;
-                    let h = hwnd_raw as windows_sys::Win32::Foundation::HWND;
-                    hidden_cb.store(unsafe { IsWindowVisible(h) } == 0, Ordering::SeqCst);
-                    live_cb.store(unsafe { IsWindow(h) } != 0, Ordering::SeqCst);
-                    *reason_cb.lock().unwrap() = query_shutdown_block_reason(h);
-                    std::thread::sleep(Duration::from_millis(50));
-                    saved_cb.store(true, Ordering::SeqCst);
-                }),
-            )
-        };
+        let on_end_session: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _keep_probe = &probe;
+            let h = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+            hidden_cb.store(unsafe { IsWindowVisible(h) } == 0, Ordering::SeqCst);
+            live_cb.store(unsafe { IsWindow(h) } != 0, Ordering::SeqCst);
+            *reason_cb.lock().unwrap() = query_shutdown_block_reason(h);
+            std::thread::sleep(Duration::from_millis(50));
+            saved_cb.store(true, Ordering::SeqCst);
+        });
+        let installed = unsafe { win_shutdown::install_for_hwnd(hwnd, on_end_session) };
         assert!(installed, "SetWindowSubclass failed");
 
         let t0 = Instant::now();

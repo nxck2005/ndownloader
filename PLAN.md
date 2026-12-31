@@ -27,7 +27,7 @@ LinkGrabber and browser integration.
    upfront preallocation) and atomically rename to `<filename>` at 100% after
    syncing and checking on-disk size.
 4. **Adaptive chunking:** Dynamic chunk queue with chunk size scaled to file
-   size (256 KiB–4 MiB).
+   size (256 KiB–1 MiB).
 5. **Lifecycle and tray:** Single-instance desktop app with System Tray
    (closing minimizes to tray).
 6. **Capture UX:** Browser downloads pop the Add-URL dialog (carrying filename,

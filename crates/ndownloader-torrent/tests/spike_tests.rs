@@ -478,3 +478,178 @@ fn large_hybrid_torrent_resume_size_save_and_load_measurement() {
     assert!(Path::new(&file_path).exists());
     assert!(!saved.payload.is_empty());
 }
+
+/// Inserts a top-level `url-list` bencode entry into a `.torrent` dictionary
+/// produced by `create_torrent_bytes` (`"url-list"` sorts after all keys emitted
+/// by `lt::create_torrent::generate()`).
+fn append_url_seed(mut torrent_bytes: Vec<u8>, url: &str) -> Vec<u8> {
+    assert_eq!(torrent_bytes.pop(), Some(b'e'));
+    torrent_bytes.extend_from_slice(format!("8:url-list{}:{url}e", url.len()).as_bytes());
+    torrent_bytes
+}
+
+#[test]
+fn web_seed_only_torrent_downloads_from_local_http_server() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let seed_dir = tempfile::tempdir().unwrap();
+    let payload = deterministic_payload(512 * 1024);
+    let seed_file = seed_dir.path().join("webseed.bin");
+    fs::write(&seed_file, &payload).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let body = Arc::new(payload.clone());
+
+    let srv_thread = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let body = Arc::clone(&body);
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let range = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("range")
+                        .then(|| v.trim().strip_prefix("bytes="))?
+                });
+                let (start, end) = match range.and_then(|r| r.split_once('-')) {
+                    Some((a, b)) => {
+                        let s: usize = a.parse().unwrap_or(0);
+                        let e: usize = b.parse().unwrap_or(body.len() - 1).min(body.len() - 1);
+                        (s, e)
+                    }
+                    None => (0, body.len() - 1),
+                };
+                let slice = &body[start..=end];
+                let header = if range.is_some() {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        slice.len(),
+                        start,
+                        end,
+                        body.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    )
+                };
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(slice);
+            });
+        }
+    });
+
+    let base_torrent =
+        create_torrent_bytes(&seed_file, 32 * 1024, TorrentFormat::V1Only, false).unwrap();
+    let torrent = append_url_seed(
+        base_torrent,
+        &format!("http://127.0.0.1:{port}/webseed.bin"),
+    );
+
+    let leech_dir = tempfile::tempdir().unwrap();
+    let mut leecher = TorrentSession::new(&SessionConfig::loopback(DiskIoMode::Pread)).unwrap();
+    let id = leecher
+        .add_torrent(&AddTorrentOptions::from_torrent_bytes(
+            torrent,
+            leech_dir.path(),
+        ))
+        .unwrap();
+
+    // No BitTorrent peers connected — must finish strictly via the HTTP web seed.
+    let done = wait_until(Duration::from_secs(15), || {
+        let _ = leecher.pop_alerts();
+        leecher.status(id).is_ok_and(|s| s.is_finished)
+    });
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_thread.join();
+
+    assert!(
+        done,
+        "web-seed-only torrent did not finish: {:?}",
+        leecher.status(id)
+    );
+    assert_eq!(
+        fs::read(leech_dir.path().join("webseed.bin")).unwrap(),
+        payload
+    );
+}
+
+#[test]
+fn v2_only_torrent_with_one_bad_piece_keeps_remaining_good_pieces() {
+    let dir = tempfile::tempdir().unwrap();
+    let piece_size = 32 * 1024;
+    let payload = deterministic_payload(16 * piece_size);
+    let file_path = dir.path().join("v2check.bin");
+    fs::write(&file_path, &payload).unwrap();
+
+    let torrent =
+        create_torrent_bytes(&file_path, piece_size as i32, TorrentFormat::V2Only, false).unwrap();
+
+    // Flip one byte in piece 5 so 15 of 16 pieces remain valid on disk.
+    let mut corrupted = payload;
+    corrupted[5 * piece_size + 100] ^= 0xff;
+    fs::write(&file_path, &corrupted).unwrap();
+
+    let mut ses = TorrentSession::new(&SessionConfig::loopback(DiskIoMode::Pread)).unwrap();
+    let mut opts = AddTorrentOptions::from_torrent_bytes(torrent, dir.path());
+    opts.stop_when_ready = true;
+    let id = ses.add_torrent(&opts).unwrap();
+
+    let checked = wait_for_alert(&mut ses, Duration::from_secs(10), |a| {
+        a.kind == AlertKind::TorrentChecked && a.torrent_id == id
+    });
+    assert!(checked.is_some(), "v2 torrent never finished checking");
+
+    let st = ses.status(id).unwrap();
+    assert_eq!(
+        st.num_pieces, 15,
+        "v2 piece layers should verify 15 of 16 good pieces, got {:?}",
+        st
+    );
+    assert_eq!(st.total_done, (15 * piece_size) as i64);
+}
+
+#[test]
+fn adding_duplicate_torrent_errors_without_affecting_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = deterministic_payload(64 * 1024);
+    let file_path = dir.path().join("dup.bin");
+    fs::write(&file_path, &payload).unwrap();
+
+    let torrent =
+        create_torrent_bytes(&file_path, 32 * 1024, TorrentFormat::V1Only, false).unwrap();
+
+    let mut ses = TorrentSession::new(&SessionConfig::loopback(DiskIoMode::Pread)).unwrap();
+    let id1 = ses
+        .add_torrent(&AddTorrentOptions::from_torrent_bytes(
+            torrent.clone(),
+            dir.path(),
+        ))
+        .unwrap();
+    let dup = ses.add_torrent(&AddTorrentOptions::from_torrent_bytes(torrent, dir.path()));
+    assert!(
+        dup.is_err(),
+        "adding the same torrent twice must return an error, got {dup:?}"
+    );
+
+    let st = ses.status(id1).unwrap();
+    assert_eq!(st.total_wanted, payload.len() as i64);
+    assert_eq!(st.infohash_v1.len(), 40);
+}

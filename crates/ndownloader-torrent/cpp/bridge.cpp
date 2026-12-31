@@ -163,11 +163,22 @@ std::int64_t SessionBridge::add_torrent(AddTorrentParamsFfi const& opts) {
         if (ec) {
             throw std::runtime_error("read_resume_data failed: " + ec.message());
         }
-    }
-
-    if (!opts.torrent_bytes.empty()) {
+        if (!opts.torrent_bytes.empty()) {
+            lt::error_code ti_ec;
+            auto ti_params = lt::load_torrent_buffer(
+                lt::span<char const>(
+                    reinterpret_cast<char const*>(opts.torrent_bytes.data()),
+                    opts.torrent_bytes.size()),
+                ti_ec,
+                lt::load_torrent_limits{});
+            if (ti_ec) {
+                throw std::runtime_error("load_torrent_buffer failed: " + ti_ec.message());
+            }
+            atp.ti = std::move(ti_params.ti);
+        }
+    } else if (!opts.torrent_bytes.empty()) {
         lt::error_code ec;
-        auto ti_params = lt::load_torrent_buffer(
+        atp = lt::load_torrent_buffer(
             lt::span<char const>(
                 reinterpret_cast<char const*>(opts.torrent_bytes.data()),
                 opts.torrent_bytes.size()),
@@ -176,18 +187,13 @@ std::int64_t SessionBridge::add_torrent(AddTorrentParamsFfi const& opts) {
         if (ec) {
             throw std::runtime_error("load_torrent_buffer failed: " + ec.message());
         }
-        atp.ti = std::move(ti_params.ti);
-        if (atp.trackers.empty()) {
-            atp.trackers = std::move(ti_params.trackers);
-            atp.tracker_tiers = std::move(ti_params.tracker_tiers);
-        }
     } else if (!opts.magnet_uri.empty()) {
         lt::error_code ec;
         lt::parse_magnet_uri(std::string(opts.magnet_uri), atp, ec);
         if (ec) {
             throw std::runtime_error("parse_magnet_uri failed: " + ec.message());
         }
-    } else if (opts.resume_data.empty()) {
+    } else {
         throw std::runtime_error("add_torrent requires torrent_bytes, magnet_uri, or resume_data");
     }
 
@@ -223,6 +229,8 @@ std::int64_t SessionBridge::add_torrent(AddTorrentParamsFfi const& opts) {
     } else {
         atp.flags &= ~lt::torrent_flags::disable_pex;
     }
+
+    atp.flags |= lt::torrent_flags::duplicate_is_error;
 
     lt::error_code ec;
     lt::torrent_handle h = session_->add_torrent(std::move(atp), ec);

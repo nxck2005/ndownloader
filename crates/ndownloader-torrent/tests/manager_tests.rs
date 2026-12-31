@@ -1469,7 +1469,8 @@ fn shared_space_reservations_corrupt_resume_and_quit_edge_cases() {
     .unwrap();
 
     // 1. Shared SpaceReservations with HTTP DownloadId(1) vs TorrentId(1).
-    let space = SpaceReservations::new();
+    //    Use `with_available_cap` so parallel tests deleting temp files cannot shift OS free space.
+    let space = SpaceReservations::with_available_cap(512 * 1024);
     let dl_dir = tmp.path().join("space_dl");
     fs::create_dir_all(&dl_dir).unwrap();
     let http_guard = space
@@ -1477,28 +1478,9 @@ fn shared_space_reservations_corrupt_resume_and_quit_edge_cases() {
             ReservationKey::Http(DownloadId(1)),
             &dl_dir,
             &[dl_dir.join("huge.ndpart")],
-            u64::MAX / 2,
+            300 * 1024,
         )
-        .unwrap_or_else(|_| {
-            // Query available space by requesting something slightly below free space.
-            let avail = match space.check_and_reserve_many(
-                ReservationKey::Http(DownloadId(99)),
-                &dl_dir,
-                &[dl_dir.join("probe.ndpart")],
-                u64::MAX,
-            ) {
-                Err(ndownloader_core::CoreError::NotEnoughSpace { available, .. }) => available,
-                _ => 1024 * 1024,
-            };
-            space
-                .check_and_reserve_many(
-                    ReservationKey::Http(DownloadId(1)),
-                    &dl_dir,
-                    &[dl_dir.join("huge.ndpart")],
-                    avail.saturating_sub(4096),
-                )
-                .expect("reserve nearly all free space")
-        });
+        .expect("reserve 300 KiB out of 512 KiB cap");
 
     let space_data = tmp.path().join("space_mgr");
     let mgr_space = TorrentManager::new(TorrentManagerOptions::loopback(

@@ -42,6 +42,7 @@ pub mod bridge {
         TorrentPaused = 12,
         CacheFlushed = 13,
         FilePrio = 14,
+        FileError = 15,
     }
 
     #[derive(Clone, Debug)]

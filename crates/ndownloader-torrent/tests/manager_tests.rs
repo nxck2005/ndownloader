@@ -701,12 +701,18 @@ fn move_storage_fail_if_exist_refuses_overwrite_and_succeeds_to_clean_dir() {
         snap_of(&mgr, id).filter(|s| s.ready_to_open)
     });
 
-    // Moving onto colliding `dir_b` must FAIL without overwriting `dir_b/pack.bin`!
+    // Moving onto colliding `dir_b` must FAIL with a real message (never "Success")
+    // without overwriting `dir_b/pack.bin`!
     mgr.change_save_folder(id, &dir_b).unwrap();
     let failed_snap = wait_until(Duration::from_secs(10), "move failed error", || {
         mgr.refresh_now();
         snap_of(&mgr, id).filter(|s| s.error.is_some())
     });
+    assert!(
+        !failed_snap.error.as_deref().unwrap().contains("Success"),
+        "move error must be meaningful, got: {:?}",
+        failed_snap.error
+    );
     assert_eq!(failed_snap.save_dir, dir_a);
     assert_eq!(
         fs::read(dir_b.join("pack.bin")).unwrap(),
@@ -1709,4 +1715,639 @@ fn concurrent_multithreaded_add_pause_resume_remove_snapshot_never_deadlocks() {
             panic!("concurrent TorrentManager stress test deadlocked (exceeded 30s)");
         }
     }
+}
+
+#[test]
+fn disk_write_error_surfaces_errored_deduped_notice_and_recovers_on_resume_and_restart() {
+    let tmp = TempDir::new().unwrap();
+    let seed_dir = tmp.path().join("seed");
+    fs::create_dir_all(&seed_dir).unwrap();
+    let data = pattern_bytes(128 * 1024, 171);
+    fs::write(seed_dir.join("payload.bin"), &data).unwrap();
+    let torrent = create_torrent_bytes(
+        &seed_dir.join("payload.bin"),
+        32 * 1024,
+        TorrentFormat::V1Only,
+        false,
+    )
+    .unwrap();
+
+    // Skip only if running as Unix root (UID 0 bypasses directory mode bits).
+    #[cfg(unix)]
+    if std::env::var("USER").ok().is_some_and(|u| u == "root") {
+        return;
+    }
+
+    let (seeder, _) = open_loopback_manager(tmp.path(), "seeder");
+    let mut sreq = AddTorrentRequest::new(torrent.clone(), &seed_dir);
+    sreq.max_ratio = Some(10.0);
+    let sid = seeder.add_torrent_bytes(sreq).unwrap();
+    wait_until(Duration::from_secs(15), "seeder ready", || {
+        seeder.refresh_now();
+        snap_of(&seeder, sid).filter(|s| s.ready_to_open)
+    });
+
+    // Helper that blocks writes to `dir/payload.bin` cleanly on Unix (read-only dir)
+    // and Windows (read-only pre-existing target file so `CreateFileW(WRITE)` fails).
+    let make_unwritable = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let target = dir.join("payload.bin");
+            fs::write(&target, b"x").unwrap();
+            let mut perms = fs::metadata(&target).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&target, perms).unwrap();
+        }
+    };
+    let make_writable = |dir: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let target = dir.join("payload.bin");
+            if target.exists() {
+                let mut perms = fs::metadata(&target).unwrap().permissions();
+                perms.set_readonly(false);
+                fs::set_permissions(&target, perms).unwrap();
+                let _ = fs::remove_file(&target);
+            }
+        }
+    };
+
+    // Part A: Pause + Resume recovery after fixing permissions.
+    let ro_dir_a = tmp.path().join("ro_a");
+    make_unwritable(&ro_dir_a);
+    let (leech_a, _) = open_loopback_manager(tmp.path(), "leech_a");
+    let id_a = leech_a
+        .add_torrent_bytes(AddTorrentRequest::new(torrent.clone(), &ro_dir_a))
+        .unwrap();
+    leech_a
+        .connect_peer(id_a, "127.0.0.1", seeder.listen_port())
+        .unwrap();
+
+    let err_a = wait_until(Duration::from_secs(15), "disk error state A", || {
+        leech_a.refresh_now();
+        snap_of(&leech_a, id_a).filter(|s| s.state == TorrentState::Errored && s.error.is_some())
+    });
+    assert!(err_a.error.as_deref().unwrap().contains("Disk error"));
+    let notices_a = leech_a.take_notices();
+    let disk_notices: Vec<_> = notices_a
+        .iter()
+        .filter(|n| n.message.contains("Disk error"))
+        .collect();
+    assert_eq!(
+        disk_notices.len(),
+        1,
+        "repeated file_error_alert must emit notice once, got: {disk_notices:?}"
+    );
+
+    make_writable(&ro_dir_a);
+    leech_a.pause(id_a).unwrap();
+    leech_a.resume(id_a).unwrap();
+    let _ = leech_a.connect_peer(id_a, "127.0.0.1", seeder.listen_port());
+    wait_until(
+        Duration::from_secs(20),
+        "recovered A via pause+resume",
+        || {
+            leech_a.refresh_now();
+            snap_of(&leech_a, id_a).filter(|s| s.ready_to_open && s.total_done == data.len() as u64)
+        },
+    );
+    assert_eq!(fs::read(ro_dir_a.join("payload.bin")).unwrap(), data);
+    leech_a.shutdown(ShutdownMode::NormalQuit);
+
+    // Part B: App restart recovery clears saved `upload_mode` and finishes download.
+    let ro_dir_b = tmp.path().join("ro_b");
+    make_unwritable(&ro_dir_b);
+    let (leech_b, data_b) = open_loopback_manager(tmp.path(), "leech_b");
+    let id_b = leech_b
+        .add_torrent_bytes(AddTorrentRequest::new(torrent, &ro_dir_b))
+        .unwrap();
+    leech_b
+        .connect_peer(id_b, "127.0.0.1", seeder.listen_port())
+        .unwrap();
+    wait_until(Duration::from_secs(15), "disk error state B", || {
+        leech_b.refresh_now();
+        snap_of(&leech_b, id_b).filter(|s| s.state == TorrentState::Errored)
+    });
+    leech_b.shutdown(ShutdownMode::NormalQuit);
+
+    make_writable(&ro_dir_b);
+    let leech_b2 = TorrentManager::new(TorrentManagerOptions::loopback(
+        open_store(&data_b),
+        data_b.join("previews"),
+        SpaceReservations::new(),
+    ))
+    .unwrap();
+    wait_until(Duration::from_secs(10), "B restarted ready", || {
+        leech_b2.refresh_now();
+        snap_of(&leech_b2, id_b).filter(|s| s.state != TorrentState::Checking)
+    });
+    let _ = leech_b2.connect_peer(id_b, "127.0.0.1", seeder.listen_port());
+    wait_until(Duration::from_secs(20), "recovered B via restart", || {
+        leech_b2.refresh_now();
+        snap_of(&leech_b2, id_b).filter(|s| s.ready_to_open && s.total_done == data.len() as u64)
+    });
+    assert_eq!(fs::read(ro_dir_b.join("payload.bin")).unwrap(), data);
+    leech_b2.shutdown(ShutdownMode::NormalQuit);
+    seeder.shutdown(ShutdownMode::NormalQuit);
+}
+
+#[test]
+fn change_save_folder_on_missing_files_refuses_empty_and_preserves_skips_and_counters() {
+    let tmp = TempDir::new().unwrap();
+    let seed_root = tmp.path().join("seed");
+    let pkg = seed_root.join("dual");
+    fs::create_dir_all(&pkg).unwrap();
+    let data_keep = pattern_bytes(256 * 1024, 181);
+    let data_skip = pattern_bytes(256 * 1024, 182);
+    fs::write(pkg.join("keep.bin"), &data_keep).unwrap();
+    fs::write(pkg.join("skip.bin"), &data_skip).unwrap();
+
+    let torrent = create_torrent_bytes(&pkg, 32 * 1024, TorrentFormat::V1Only, false).unwrap();
+    let parsed = parse_torrent_bytes(&torrent).unwrap();
+    let idx_skip = parsed
+        .files
+        .iter()
+        .find(|f| f.raw_path.ends_with("skip.bin"))
+        .unwrap()
+        .index;
+
+    let (seeder, _) = open_loopback_manager(tmp.path(), "seeder");
+    let mut sreq = AddTorrentRequest::new(torrent.clone(), &seed_root);
+    sreq.max_ratio = Some(10.0);
+    let sid = seeder.add_torrent_bytes(sreq).unwrap();
+    wait_until(Duration::from_secs(15), "seeder ready", || {
+        seeder.refresh_now();
+        snap_of(&seeder, sid).filter(|s| s.ready_to_open)
+    });
+
+    // Leecher 1 downloads ONLY `keep.bin` (`skip.bin` skipped), then seeds to Leecher 2
+    // so both `all_time_download` and `all_time_upload` are >= 256 KiB.
+    let dl1 = tmp.path().join("dl1");
+    let (leech1, data1) = open_loopback_manager(tmp.path(), "leech1");
+    let mut lreq = AddTorrentRequest::new(torrent.clone(), &dl1);
+    lreq.file_priorities = vec![(idx_skip, file_priority::SKIP)];
+    lreq.max_ratio = Some(10.0);
+    let id1 = leech1.add_torrent_bytes(lreq).unwrap();
+    leech1
+        .connect_peer(id1, "127.0.0.1", seeder.listen_port())
+        .unwrap();
+    wait_until(Duration::from_secs(20), "leech1 keep.bin done", || {
+        leech1.refresh_now();
+        snap_of(&leech1, id1).filter(|s| s.ready_to_open && s.total_done >= 256 * 1024)
+    });
+    seeder.shutdown(ShutdownMode::NormalQuit);
+
+    let dl2 = tmp.path().join("dl2");
+    let (leech2, _) = open_loopback_manager(tmp.path(), "leech2");
+    let mut lreq2 = AddTorrentRequest::new(torrent, &dl2);
+    lreq2.file_priorities = vec![(idx_skip, file_priority::SKIP)];
+    let id2 = leech2.add_torrent_bytes(lreq2).unwrap();
+    leech2
+        .connect_peer(id2, "127.0.0.1", leech1.listen_port())
+        .unwrap();
+    wait_until(
+        Duration::from_secs(20),
+        "leech2 got keep.bin from leech1",
+        || {
+            leech2.refresh_now();
+            snap_of(&leech2, id2).filter(|s| s.ready_to_open && s.total_done >= 256 * 1024)
+        },
+    );
+    wait_until(
+        Duration::from_secs(10),
+        "leech1 recorded all_time_upload",
+        || {
+            leech1.refresh_now();
+            snap_of(&leech1, id1).filter(|s| s.all_time_upload >= 256 * 1024)
+        },
+    );
+    leech2.shutdown(ShutdownMode::NormalQuit);
+    leech1.shutdown(ShutdownMode::NormalQuit);
+
+    // Move `dl1` to `relocated` so `leech1` enters `MissingFiles`.
+    let relocated = tmp.path().join("relocated");
+    fs::rename(&dl1, &relocated).unwrap();
+    let empty_dir = tmp.path().join("empty_wrong_folder");
+    fs::create_dir_all(&empty_dir).unwrap();
+
+    let leech1_re = TorrentManager::new(TorrentManagerOptions::loopback(
+        open_store(&data1),
+        data1.join("previews"),
+        SpaceReservations::new(),
+    ))
+    .unwrap();
+    wait_until(Duration::from_secs(10), "leech1 MissingFiles", || {
+        leech1_re.refresh_now();
+        snap_of(&leech1_re, id1).filter(|s| s.state == TorrentState::MissingFiles)
+    });
+
+    // Empty folder MUST be refused with `MissingFiles`, keeping state and resume data intact!
+    assert!(matches!(
+        leech1_re.change_save_folder(id1, &empty_dir),
+        Err(TorrentError::MissingFiles(_))
+    ));
+    assert_eq!(
+        snap_of(&leech1_re, id1).unwrap().state,
+        TorrentState::MissingFiles
+    );
+
+    // Right folder succeeds, keeps `skip.bin` skipped AND keeps upload/download totals!
+    leech1_re.change_save_folder(id1, &relocated).unwrap();
+    leech1_re.select_torrent(Some(id1));
+    let recovered = wait_until(Duration::from_secs(15), "recovered in relocated", || {
+        leech1_re.refresh_now();
+        snap_of(&leech1_re, id1)
+            .filter(|s| s.state == TorrentState::Seeding && s.save_dir == relocated)
+    });
+    assert_eq!(recovered.total_wanted, 256 * 1024);
+    assert_eq!(recovered.total_done, 256 * 1024);
+    assert!(
+        recovered.all_time_download >= 256 * 1024 && recovered.all_time_upload >= 256 * 1024,
+        "lifetime counters must survive Change save folder: {recovered:?}"
+    );
+    let details = leech1_re.selected_details().unwrap();
+    assert!(
+        details
+            .files
+            .iter()
+            .any(|f| f.index == idx_skip && f.priority == file_priority::SKIP),
+        "skipped file must stay SKIP after Change save folder: {:?}",
+        details.files
+    );
+    leech1_re.shutdown(ShutdownMode::NormalQuit);
+}
+
+#[test]
+fn quit_during_move_persists_new_folder_and_remove_during_move_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let dir0 = tmp.path().join("mv_0");
+    let pkg = dir0.join("bunch");
+    fs::create_dir_all(&pkg).unwrap();
+    let payload = pattern_bytes(128 * 1024, 191);
+    for i in 0..16 {
+        fs::write(pkg.join(format!("f_{i:02}.bin")), &payload).unwrap();
+    }
+    let torrent = create_torrent_bytes(&pkg, 64 * 1024, TorrentFormat::V1Only, false).unwrap();
+
+    let (mgr, data_dir) = open_loopback_manager(tmp.path(), "mv_mgr");
+    let mut req = AddTorrentRequest::new(torrent, &dir0);
+    req.max_ratio = Some(10.0);
+    let id = mgr.add_torrent_bytes(req).unwrap();
+    wait_until(Duration::from_secs(15), "mv_mgr seeding", || {
+        mgr.refresh_now();
+        snap_of(&mgr, id).filter(|s| s.ready_to_open)
+    });
+
+    // Item 6: calling `remove(id, true)` immediately while a move is in flight must be refused!
+    let dir1 = tmp.path().join("mv_1");
+    mgr.change_save_folder(id, &dir1).unwrap();
+    let remove_err = mgr.remove(id, true);
+    assert!(
+        matches!(remove_err, Err(TorrentError::InvalidState(_))),
+        "remove during move must be refused, got: {remove_err:?}"
+    );
+    // Item 3: immediately shutting down during the move must still persist `dir1` cleanly!
+    mgr.shutdown(ShutdownMode::NormalQuit);
+
+    // Repeat immediate quit-during-move across 8 rounds to catch timing races.
+    let mut expected_dir = dir1;
+    for round in 2..=9usize {
+        let mgr_r = TorrentManager::new(TorrentManagerOptions::loopback(
+            open_store(&data_dir),
+            data_dir.join("previews"),
+            SpaceReservations::new(),
+        ))
+        .unwrap();
+        let snap = wait_until(Duration::from_secs(15), "healthy after move+quit", || {
+            mgr_r.refresh_now();
+            snap_of(&mgr_r, id).filter(|s| s.state != TorrentState::Checking)
+        });
+        assert_ne!(
+            snap.state,
+            TorrentState::MissingFiles,
+            "quit during move must never leave torrent in MissingFiles (round {round})"
+        );
+        assert_eq!(snap.save_dir, expected_dir);
+        assert_eq!(
+            fs::read(expected_dir.join("bunch/f_00.bin")).unwrap(),
+            payload
+        );
+
+        let next_dir = tmp.path().join(format!("mv_{round}"));
+        mgr_r.change_save_folder(id, &next_dir).unwrap();
+        mgr_r.shutdown(ShutdownMode::NormalQuit);
+        expected_dir = next_dir;
+    }
+
+    // Final reopen confirms the last move persisted cleanly too.
+    let mgr_final = TorrentManager::new(TorrentManagerOptions::loopback(
+        open_store(&data_dir),
+        data_dir.join("previews"),
+        SpaceReservations::new(),
+    ))
+    .unwrap();
+    let final_snap = wait_until(Duration::from_secs(15), "final healthy after move", || {
+        mgr_final.refresh_now();
+        snap_of(&mgr_final, id).filter(|s| s.state == TorrentState::Seeding)
+    });
+    assert_eq!(final_snap.save_dir, expected_dir);
+    assert_eq!(
+        fs::read(expected_dir.join("bunch/f_00.bin")).unwrap(),
+        payload
+    );
+    mgr_final.shutdown(ShutdownMode::NormalQuit);
+}
+
+#[test]
+fn initial_resume_save_after_add_preserves_file_selection_without_clean_shutdown() {
+    let tmp = TempDir::new().unwrap();
+    let src_root = tmp.path().join("src");
+    let pkg = src_root.join("sel");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("want.bin"), pattern_bytes(128 * 1024, 201)).unwrap();
+    fs::write(pkg.join("skip.bin"), pattern_bytes(128 * 1024, 202)).unwrap();
+
+    let torrent = create_torrent_bytes(&pkg, 32 * 1024, TorrentFormat::V1Only, false).unwrap();
+    let parsed = parse_torrent_bytes(&torrent).unwrap();
+    let idx_skip = parsed
+        .files
+        .iter()
+        .find(|f| f.raw_path.ends_with("skip.bin"))
+        .unwrap()
+        .index;
+
+    let dl_dir = tmp.path().join("dl_init");
+    let (mgr, data_dir) = open_loopback_manager(tmp.path(), "init_save");
+    let mut req = AddTorrentRequest::new(torrent, &dl_dir);
+    req.file_priorities = vec![(idx_skip, file_priority::SKIP)];
+    req.start_paused = true;
+    let id = mgr.add_torrent_bytes(req).unwrap();
+
+    // Without pausing or shutting down, initial resume data MUST land in SQLite right away!
+    let saved_blob = wait_until(Duration::from_secs(5), "initial resume_data saved", || {
+        mgr.refresh_now();
+        open_store(&data_dir).load_resume_data(id).unwrap()
+    });
+    assert!(!saved_blob.is_empty());
+
+    // Copy the persisted SQLite rows + saved_blob into a brand-new DB BEFORE any clean
+    // shutdown of `mgr` (works cleanly on Windows without touching open `-shm`/`-wal` files).
+    let src_store = open_store(&data_dir);
+    let src_rec = src_store.load_all().unwrap().pop().unwrap();
+    let src_meta = src_store.load_metadata(id).unwrap().unwrap();
+
+    let crash_dir = tmp.path().join("crash_clone");
+    let crash_store = open_store(&crash_dir);
+    let crash_id = crash_store
+        .insert_torrent(&NewTorrentRecord {
+            infohash_v1: src_rec.infohash_v1,
+            infohash_v2: src_rec.infohash_v2,
+            display_name: src_rec.display_name,
+            magnet_uri: src_rec.magnet_uri,
+            save_dir: src_rec.save_dir,
+            stop_reason: src_rec.stop_reason,
+            ignore_seeding_limits: src_rec.ignore_seeding_limits,
+            max_ratio: src_rec.max_ratio,
+            max_seed_minutes: src_rec.max_seed_minutes,
+            sanitized_files: src_rec.sanitized_files,
+            created_files_mask: src_rec.created_files_mask,
+            torrent_data: Some(src_meta),
+        })
+        .unwrap();
+    crash_store.save_resume_data(crash_id, &saved_blob).unwrap();
+    drop(crash_store);
+
+    let mgr_after_crash = TorrentManager::new(TorrentManagerOptions::loopback(
+        open_store(&crash_dir),
+        crash_dir.join("previews"),
+        SpaceReservations::new(),
+    ))
+    .unwrap();
+    mgr_after_crash.select_torrent(Some(crash_id));
+    let snap = wait_until(Duration::from_secs(10), "crash reload status", || {
+        mgr_after_crash.refresh_now();
+        snap_of(&mgr_after_crash, crash_id).filter(|s| s.total_pieces > 0)
+    });
+    assert_eq!(
+        snap.total_wanted,
+        128 * 1024,
+        "skipped file must stay skipped after sudden crash right after add"
+    );
+    let details = mgr_after_crash.selected_details().unwrap();
+    assert!(
+        details
+            .files
+            .iter()
+            .any(|f| f.index == idx_skip && f.priority == file_priority::SKIP)
+    );
+
+    mgr_after_crash.shutdown(ShutdownMode::NormalQuit);
+    mgr.shutdown(ShutdownMode::NormalQuit);
+}
+
+#[test]
+fn start_with_unplugged_drive_and_immediate_quit_never_wipes_saved_progress() {
+    let tmp = TempDir::new().unwrap();
+    let save_dir = tmp.path().join("ext_drive");
+    fs::create_dir_all(&save_dir).unwrap();
+    let data = pattern_bytes(256 * 1024, 211);
+    fs::write(save_dir.join("archive.bin"), &data).unwrap();
+    let torrent = create_torrent_bytes(
+        &save_dir.join("archive.bin"),
+        32 * 1024,
+        TorrentFormat::V1Only,
+        false,
+    )
+    .unwrap();
+
+    let (mgr, data_dir) = open_loopback_manager(tmp.path(), "unplug_race");
+    let mut req = AddTorrentRequest::new(torrent, &save_dir);
+    req.max_ratio = Some(10.0);
+    let id = mgr.add_torrent_bytes(req).unwrap();
+    wait_until(Duration::from_secs(15), "seeding before unplug", || {
+        mgr.refresh_now();
+        snap_of(&mgr, id).filter(|s| s.ready_to_open && s.total_done == 256 * 1024)
+    });
+    mgr.shutdown(ShutdownMode::NormalQuit);
+
+    let original_resume = open_store(&data_dir)
+        .load_resume_data(id)
+        .unwrap()
+        .expect("saved resume_data");
+
+    // Unplug drive.
+    fs::remove_dir_all(&save_dir).unwrap();
+
+    // Repeatedly start and quit immediately before initial check finishes: saved resume_data
+    // must remain byte-for-byte identical in every single round!
+    for round in 0..20 {
+        let m = TorrentManager::new(TorrentManagerOptions::loopback(
+            open_store(&data_dir),
+            data_dir.join("previews"),
+            SpaceReservations::new(),
+        ))
+        .unwrap();
+        m.shutdown(ShutdownMode::NormalQuit);
+        let after = open_store(&data_dir)
+            .load_resume_data(id)
+            .unwrap()
+            .expect("resume_data still present");
+        assert_eq!(
+            original_resume, after,
+            "immediate quit with unplugged drive wiped saved progress on round {round}"
+        );
+    }
+}
+
+#[test]
+fn removed_magnet_tracker_raised_ratio_partial_seed_time_and_keep_files_partfile_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let seed_root = tmp.path().join("seed");
+    let pkg = seed_root.join("multi");
+    fs::create_dir_all(&pkg).unwrap();
+    // Choose non-piece-aligned sizes (40 KiB + 40 KiB with 32 KiB pieces) so skipping
+    // file 2 forces libtorrent to create a hidden `.parts` file for the shared boundary piece!
+    let data_a = pattern_bytes(40 * 1024, 221);
+    let data_b = pattern_bytes(40 * 1024, 222);
+    fs::write(pkg.join("a.bin"), &data_a).unwrap();
+    fs::write(pkg.join("b.bin"), &data_b).unwrap();
+
+    let torrent = create_torrent_bytes(&pkg, 32 * 1024, TorrentFormat::V1Only, false).unwrap();
+    let parsed = parse_torrent_bytes(&torrent).unwrap();
+    let v1 = parsed.infohash_v1.clone().unwrap();
+    let idx_b = parsed
+        .files
+        .iter()
+        .find(|f| f.raw_path.ends_with("b.bin"))
+        .unwrap()
+        .index;
+
+    // 1. Removed magnet tracker must NOT reappear after restart!
+    let (mgr_tr, data_tr) = open_loopback_manager(tmp.path(), "mgr_tr");
+    let tr_url = "http://127.0.0.1:7777/remove-me";
+    let mut tr_req = AddTorrentRequest::new(torrent.clone(), &seed_root);
+    tr_req.magnet_uri = Some(format!(
+        "magnet:?xt=urn:btih:{v1}&tr=http%3A%2F%2F127.0.0.1%3A7777%2Fremove-me"
+    ));
+    tr_req.extra_trackers = vec![tr_url.to_string()];
+    tr_req.max_ratio = Some(10.0);
+    let tr_id = mgr_tr.add_torrent_bytes(tr_req).unwrap();
+    mgr_tr.select_torrent(Some(tr_id));
+    wait_until(Duration::from_secs(10), "tracker present", || {
+        mgr_tr.refresh_now();
+        mgr_tr
+            .selected_details()
+            .filter(|d| d.trackers.iter().any(|t| t.url == tr_url))
+    });
+    mgr_tr.remove_tracker(tr_id, tr_url).unwrap();
+    mgr_tr.shutdown(ShutdownMode::NormalQuit);
+
+    let mgr_tr2 = TorrentManager::new(TorrentManagerOptions::loopback(
+        open_store(&data_tr),
+        data_tr.join("previews"),
+        SpaceReservations::new(),
+    ))
+    .unwrap();
+    mgr_tr2.select_torrent(Some(tr_id));
+    wait_until(Duration::from_secs(10), "reloaded tracker list", || {
+        mgr_tr2.refresh_now();
+        snap_of(&mgr_tr2, tr_id).filter(|s| s.total_pieces > 0)
+    });
+    let tr_after = mgr_tr2.selected_details().unwrap().trackers;
+    assert!(
+        !tr_after.iter().any(|t| t.url == tr_url),
+        "removed magnet tracker must not come back after restart: {tr_after:?}"
+    );
+    mgr_tr2.shutdown(ShutdownMode::NormalQuit);
+
+    // 2. Partial seed (file B skipped):
+    //    - `max_seed_minutes = Some(0)` triggers via `finished_duration_secs` (even though `seeding_duration_secs == 0`)
+    //    - Raising ratio limit before `resume()` keeps `ignore_seeding_limits == false`
+    //    - `"Remove, keep files"` deletes the hidden `.<v1>.parts` file while keeping `a.bin`!
+    let (seeder, _) = open_loopback_manager(tmp.path(), "seeder_s");
+    let mut sreq = AddTorrentRequest::new(torrent.clone(), &seed_root);
+    sreq.max_ratio = Some(10.0);
+    let sid = seeder.add_torrent_bytes(sreq).unwrap();
+    wait_until(Duration::from_secs(15), "seeder_s ready", || {
+        seeder.refresh_now();
+        snap_of(&seeder, sid).filter(|s| s.ready_to_open)
+    });
+
+    let dl_dir = tmp.path().join("dl_partial");
+    let (leecher, _) = open_loopback_manager(tmp.path(), "leecher_s");
+    let mut lreq = AddTorrentRequest::new(torrent, &dl_dir);
+    lreq.file_priorities = vec![(idx_b, file_priority::SKIP)];
+    lreq.max_seed_minutes = Some(0);
+    let lid = leecher.add_torrent_bytes(lreq).unwrap();
+    leecher
+        .connect_peer(lid, "127.0.0.1", seeder.listen_port())
+        .unwrap();
+
+    // Must auto-stop on `max_seed_minutes = Some(0)` even though `b.bin` is skipped!
+    let stopped = wait_until(Duration::from_secs(20), "partial seed time stop", || {
+        leecher.refresh_now();
+        snap_of(&leecher, lid).filter(|s| s.state == TorrentState::Completed)
+    });
+    assert_eq!(stopped.stop_reason, StopReason::SeedingLimit);
+
+    // Raise seeding limits so the current limit is no longer reached, then Resume ->
+    // `ignore_seeding_limits` must stay `false` so the new limit remains active!
+    leecher
+        .set_seeding_limits(lid, Some(5.0), Some(60))
+        .unwrap();
+    leecher.resume(lid).unwrap();
+    leecher.refresh_now();
+    let resumed = snap_of(&leecher, lid).unwrap();
+    assert_eq!(resumed.stop_reason, StopReason::None);
+    assert!(
+        !resumed.ignore_seeding_limits,
+        "resuming after raising seeding limit must NOT set ignore_seeding_limits"
+    );
+
+    // Confirm real libtorrent ticks `finished_duration_secs` (not `seeding_duration_secs`) on a partial seed.
+    let ticked = wait_until(
+        Duration::from_secs(5),
+        "partial seed finished_duration ticks",
+        || {
+            leecher.refresh_now();
+            snap_of(&leecher, lid).filter(|s| s.finished_duration_secs >= 1)
+        },
+    );
+    assert_eq!(
+        ticked.seeding_duration_secs, 0,
+        "partial seed keeps seeding_duration_secs == 0 while finished_duration_secs increments"
+    );
+
+    // Hidden `.parts` file was created for the shared boundary piece; "Remove, keep files"
+    // must delete `.parts` while keeping `multi/a.bin` intact!
+    let partfile = dl_dir.join(format!(".{v1}.parts"));
+    assert!(
+        partfile.exists(),
+        "expected libtorrent partfile at {}",
+        partfile.display()
+    );
+    leecher.remove(lid, false).unwrap();
+    wait_until(
+        Duration::from_secs(10),
+        ".parts deleted on keep-files remove",
+        || {
+            leecher.refresh_now();
+            (!partfile.exists()).then_some(())
+        },
+    );
+    assert_eq!(fs::read(dl_dir.join("multi/a.bin")).unwrap(), data_a);
+
+    leecher.shutdown(ShutdownMode::NormalQuit);
+    seeder.shutdown(ShutdownMode::NormalQuit);
 }

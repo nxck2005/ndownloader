@@ -295,10 +295,10 @@ std::int64_t SessionBridge::add_torrent(AddTorrentParamsFfi const& opts) {
         atp.flags &= ~lt::torrent_flags::paused;
     } else if (opts.paused) {
         atp.flags |= lt::torrent_flags::paused;
-        atp.flags &= ~lt::torrent_flags::auto_managed;
+        atp.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::upload_mode);
     } else {
         atp.flags |= lt::torrent_flags::auto_managed;
-        atp.flags &= ~lt::torrent_flags::paused;
+        atp.flags &= ~(lt::torrent_flags::paused | lt::torrent_flags::upload_mode);
     }
 
     if (opts.stop_when_ready) {
@@ -432,7 +432,8 @@ void SessionBridge::pause_torrent(std::int64_t id) const {
 
 void SessionBridge::resume_torrent(std::int64_t id) const {
     auto h = require_handle(id);
-    h.unset_flags(lt::torrent_flags::stop_when_ready);
+    h.clear_error();
+    h.unset_flags(lt::torrent_flags::stop_when_ready | lt::torrent_flags::upload_mode);
     h.set_flags(lt::torrent_flags::auto_managed);
     h.resume();
 }
@@ -719,7 +720,16 @@ rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
             rec.kind = AlertKind::StorageMovedFailed;
             rec.torrent_id = lookup_id(smf->handle);
             rec.error_code = smf->error.value();
-            rec.message = smf->error.message();
+            if (smf->error) {
+                rec.message = smf->error.message();
+            } else {
+                char const* fp = smf->file_path();
+                if (fp && *fp) {
+                    rec.message = std::string("destination file already exists: ") + fp;
+                } else {
+                    rec.message = "destination already has a file with the same name";
+                }
+            }
             out.push_back(std::move(rec));
         } else if (auto* tf = lt::alert_cast<lt::torrent_finished_alert>(a)) {
             AlertRecordFfi rec{};
@@ -744,6 +754,20 @@ rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
             rec.kind = AlertKind::TorrentPaused;
             rec.torrent_id = lookup_id(tp->handle);
             rec.message = tp->message();
+            out.push_back(std::move(rec));
+        } else if (auto* fe = lt::alert_cast<lt::file_error_alert>(a)) {
+            AlertRecordFfi rec{};
+            rec.kind = AlertKind::FileError;
+            rec.torrent_id = lookup_id(fe->handle);
+            rec.error_code = fe->error.value();
+            char const* fname = fe->filename();
+            if (fname && *fname) {
+                rec.message = std::string(fname) + ": " + fe->error.message();
+            } else if (fe->error) {
+                rec.message = fe->error.message();
+            } else {
+                rec.message = fe->message();
+            }
             out.push_back(std::move(rec));
         } else if (auto* te = lt::alert_cast<lt::torrent_error_alert>(a)) {
             AlertRecordFfi rec{};

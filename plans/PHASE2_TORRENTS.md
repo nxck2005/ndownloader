@@ -221,15 +221,17 @@ crates/
 
 ### P2-M2 — Sidebar Two-Tab Shell, Torrents List & Add Dialog (`ndownloader-gui`)
 - Add `Downloads | Torrents` two-tab switcher at the top of the sidebar in `app.rs` (preserving all existing Downloads tab IDs and tests).
+- Keep all blocking `TorrentManager` calls off the GPUI UI thread (dispatch commands asynchronously and render from cached snapshots).
 - Add `torrents_view.rs`: status filters (`All`, `Downloading`, `Seeding`, `Completed`, `Paused`, `Checking`, `Missing files`, `Errored`) with counts, roomy + compact rows, steady 5s Down/Up speeds & 30s ETA, search, toolbar actions (including Change save folder / Move), and paste `magnet:?` shortcut.
 - Add Torrent modal (`dialogs.rs`): magnet or `.torrent` picker (parsed off-UI), save folder (`~` expansion), pre-existing files confirmation, start paused toggle, **"Add now"** before metadata arrives, and live file checkboxes (`upload_mode` + `!auto_managed` + `!paused` temp preview for magnets, duplicate rejection before and after metadata).
 - Add Remove Torrent modal ("Also delete downloaded files" unchecked by default, surfacing kept pre-existing/shared files or locked-file errors in the banner) and Torrent Speed Limit modal (Down + Up caps; rename existing HTTP cap clearly).
 - **Verify:** Headless `gpui-kit` tests using the thin UI test fake + all existing Downloads GUI tests untouched.
 
 ### P2-M3 — qBittorrent Details Inspector, Torrent Settings & Tray/Shutdown Wiring
+- Reduce idle torrent polling overhead (e.g., `post_torrent_updates()` / `state_update_alert` or slower polling for idle/paused torrents so 200+ paused torrents stay near 0% CPU).
 - Add `torrent_inspector.rs`: collapsible right-hand panel with 4 tabs (**General** + piece grid, **Files** with checkboxes & priorities, **Trackers** with add/remove, **Peers**).
 - Add **Torrents** card to `settings_view.rs` backed by `torrents.sqlite` per-field settings (default folder, listen port, UPnP/NAT-PMP, DHT/PEX/LSD, encryption mode, Down/Up caps, max active downloads/seeds, default ratio `1.0` & max seeding time).
-- Wire `TorrentManager` into `main.rs` (lazy start, save before live window closes + Windows shutdown hook, keep IPC open in shutting-down mode so `ShowWindow` triggers clean reopen or `/update=restart` without racing `/FORCECLOSEAPPLICATIONS`) and `tray.rs` (`Pause All` / `Resume All` across both tabs).
+- Wire `TorrentManager` into `main.rs` (lazy start, save before live window closes + Windows shutdown hook with a reversible OS-shutdown pause/save path so a cancelled Windows shutdown can recover cleanly alongside HTTP downloads, sharing one ~20 s total deadline across HTTP and torrent saves; keep IPC open in shutting-down mode so `ShowWindow` triggers clean reopen or `/update=restart` without racing `/FORCECLOSEAPPLICATIONS`) and `tray.rs` (`Pause All` / `Resume All` across both tabs).
 - **Verify:** Headless GPUI tests for all 4 inspector tabs, file toggles/priorities, settings persistence (including `v0.6.1` settings upgrade test), IPC reopen-while-closing test, and real-`libtorrent` shutdown integration test.
 
 ### P2-M4 — Packaging, Docs & `v0.7.0-beta.1` Release

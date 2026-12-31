@@ -426,12 +426,13 @@ void SessionBridge::resume_session() {
 
 void SessionBridge::pause_torrent(std::int64_t id) const {
     auto h = require_handle(id);
-    h.unset_flags(lt::torrent_flags::auto_managed);
+    h.unset_flags(lt::torrent_flags::auto_managed | lt::torrent_flags::stop_when_ready);
     h.pause();
 }
 
 void SessionBridge::resume_torrent(std::int64_t id) const {
     auto h = require_handle(id);
+    h.unset_flags(lt::torrent_flags::stop_when_ready);
     h.set_flags(lt::torrent_flags::auto_managed);
     h.resume();
 }

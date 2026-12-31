@@ -499,7 +499,8 @@ fn pause_restart_resume_keeps_verified_pieces_and_paused_force_recheck_stays_pau
     leecher2.refresh_now();
     assert_eq!(snap_of(&leecher2, id).unwrap().state, TorrentState::Paused);
 
-    // Force Recheck while paused: must run and return to Paused with 512 KiB kept.
+    // Force Recheck while paused: stays Checking while `paused_recheck_in_progress` is true,
+    // then returns to Paused once `TorrentChecked` arrives with all 512 KiB kept.
     leecher2.force_recheck(id).unwrap();
     let after_recheck = wait_until(Duration::from_secs(15), "paused recheck done", || {
         leecher2.refresh_now();

@@ -1942,6 +1942,7 @@ impl WorkerEngine {
             let entry = self.torrents.get_mut(&id).expect("checked");
             entry.record.stop_reason = StopReason::None;
             entry.record.ignore_seeding_limits = ignore_limits;
+            entry.paused_recheck_in_progress = false;
             entry.space_guard = Some(guard);
             entry.last_error = None;
             entry.handle_id
@@ -3552,9 +3553,9 @@ fn classify_state(entry: &ManagedTorrent, st: Option<&TorrentStatus>) -> Torrent
         // libtorrent `state_t`: 1 = checking_files, 7 = checking_resume_data.
         // A newly added `paused && !auto_managed` torrent sits in `state == checking_files`
         // while paused and not actively checking; only report `Checking` when an actual
-        // check is running.
-        if (st.state == 1 || st.state == 7)
-            && (!st.is_paused || entry.paused_recheck_in_progress || entry.awaiting_initial_check)
+        // check is running (including while an async paused `force_recheck` is in flight).
+        if entry.paused_recheck_in_progress
+            || ((st.state == 1 || st.state == 7) && (!st.is_paused || entry.awaiting_initial_check))
         {
             return TorrentState::Checking;
         }

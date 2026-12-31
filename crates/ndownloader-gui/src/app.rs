@@ -135,7 +135,8 @@ pub struct AppShell {
     selected_id: Option<DownloadId>,
     inspector_open: bool,
     rates: RateTracker,
-    status_banner: Option<(SharedString, bool, Option<Instant>)>,
+    sticky_warning: Option<SharedString>,
+    status_banner: Option<(SharedString, bool, Instant)>,
     firefox_pings: u64,
     chromium_pings: u64,
     _subscriptions: Vec<Subscription>,
@@ -208,6 +209,7 @@ impl AppShell {
             selected_id: None,
             inspector_open: false,
             rates: RateTracker::default(),
+            sticky_warning: None,
             status_banner: None,
             firefox_pings: 0,
             chromium_pings: 0,
@@ -431,16 +433,16 @@ impl AppShell {
     }
 
     pub fn refresh_snapshot(&mut self, now: Instant) {
-        if let Some((_, _, Some(at))) = &self.status_banner
+        if let Some((_, _, at)) = &self.status_banner
             && now.saturating_duration_since(*at) >= STATUS_LIFE
         {
             self.status_banner = None;
         }
         if let Some(msg) = self.store.take_settings_warning() {
-            self.status_banner = Some((msg.into(), true, None));
+            self.sticky_warning = Some(msg.into());
         }
         if let Some(err) = self.manager.take_cleanup_errors().into_iter().last() {
-            self.status_banner = Some((err.into(), true, Some(now)));
+            self.status_banner = Some((err.into(), true, now));
         }
         self.rows = self.manager.snapshot();
         self.grab_packages = self.grabber.snapshot();
@@ -540,7 +542,7 @@ impl AppShell {
         is_err: bool,
         cx: &mut Context<Self>,
     ) {
-        self.status_banner = Some((text.into(), is_err, Some(Instant::now())));
+        self.status_banner = Some((text.into(), is_err, Instant::now()));
         cx.notify();
     }
 
@@ -1335,9 +1337,56 @@ impl AppShell {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let (text, is_err, expires_at) = self.status_banner.as_ref()?;
-        let text_color = if *is_err { p.bad } else { p.fg };
-        let sticky = expires_at.is_none();
+        if self.sticky_warning.is_none() && self.status_banner.is_none() {
+            return None;
+        }
+        let sticky = self.sticky_warning.as_ref().map(|text| {
+            h_flex()
+                .id("status-banner")
+                .aria_label(text.clone())
+                .test_support()
+                .items_center()
+                .max_w(px(560.))
+                .px(px(14.))
+                .py(px(10.))
+                .gap(px(8.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(p.line)
+                .bg(p.raise)
+                .text_color(p.bad)
+                .child(icon(IconName::TriangleAlert, p.bad))
+                .child(div().min_w_0().child(text.clone()))
+                .child(
+                    Button::new("status-banner-close")
+                        .ghost()
+                        .icon(icon(IconName::X, p.fg2))
+                        .tooltip("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sticky_warning = None;
+                            cx.notify();
+                        })),
+                )
+        });
+        let toast = self.status_banner.as_ref().map(|(text, is_err, _)| {
+            let text_color = if *is_err { p.bad } else { p.fg };
+            h_flex()
+                .id("status-toast")
+                .aria_label(text.clone())
+                .test_support()
+                .items_center()
+                .max_w(px(560.))
+                .px(px(14.))
+                .py(px(10.))
+                .gap(px(8.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(p.line)
+                .bg(p.raise)
+                .text_color(text_color)
+                .when(*is_err, |s| s.child(icon(IconName::TriangleAlert, p.bad)))
+                .child(div().min_w_0().child(text.clone()))
+        });
         Some(
             div()
                 .absolute()
@@ -1352,34 +1401,11 @@ impl AppShell {
                 .justify_center()
                 .px(px(24.))
                 .child(
-                    h_flex()
-                        .id("status-banner")
-                        .aria_label(text.clone())
-                        .test_support()
+                    v_flex()
                         .items_center()
-                        .max_w(px(560.))
-                        .px(px(14.))
-                        .py(px(10.))
                         .gap(px(8.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(p.line)
-                        .bg(p.raise)
-                        .text_color(text_color)
-                        .when(*is_err, |s| s.child(icon(IconName::TriangleAlert, p.bad)))
-                        .child(div().min_w_0().child(text.clone()))
-                        .when(sticky, |s| {
-                            s.child(
-                                Button::new("status-banner-close")
-                                    .ghost()
-                                    .icon(icon(IconName::X, p.fg2))
-                                    .tooltip("Dismiss")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.status_banner = None;
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
+                        .children(sticky)
+                        .children(toast),
                 ),
         )
     }
@@ -2250,8 +2276,9 @@ mod tests {
 
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
-            // Reset warning stays visible past STATUS_LIFE until dismissed.
+            // Reset warning stays visible past STATUS_LIFE and survives transient status toasts.
             shell.update(cx, |s, cx| {
+                s.set_status("Transient error toast", true, cx);
                 s.refresh_snapshot(Instant::now() + std::time::Duration::from_secs(60));
                 cx.notify();
             });
@@ -2264,10 +2291,30 @@ mod tests {
                 banner.contains("reset to defaults"),
                 "unexpected banner text: {banner}"
             );
+            assert!(
+                shell.read(cx).status_banner.is_none(),
+                "transient toast should expire after STATUS_LIFE while sticky warning stays"
+            );
+
+            // A fresh transient toast renders alongside the sticky warning without clearing it.
+            shell.update(cx, |s, cx| {
+                s.set_status("Nothing running to pause", false, cx)
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("status-toast").label(),
+                Some("Nothing running to pause")
+            );
+            assert!(
+                window
+                    .find("status-banner")
+                    .label()
+                    .is_some_and(|t| t.contains("reset to defaults"))
+            );
 
             window.click("status-banner-close", cx);
             assert!(
-                shell.read(cx).status_banner.is_none(),
+                shell.read(cx).sticky_warning.is_none(),
                 "clicking dismiss must clear the sticky warning banner"
             );
 

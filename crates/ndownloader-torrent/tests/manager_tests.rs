@@ -1772,6 +1772,7 @@ fn disk_write_error_surfaces_errored_deduped_notice_and_recovers_on_resume_and_r
             fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
         }
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let target = dir.join("payload.bin");
             if target.exists() {

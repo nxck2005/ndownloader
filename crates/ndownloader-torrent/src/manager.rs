@@ -847,6 +847,10 @@ struct WorkerEngine {
     previews: HashMap<PreviewId, ActivePreview>,
     handle_to_preview: HashMap<i64, PreviewId>,
     pending_deletes: HashMap<i64, PendingDelete>,
+    /// Number of in-flight `save_resume_data` requests per `libtorrent` handle.
+    /// Ensures `save_resume_batch` on shutdown never exits early on a stale earlier
+    /// `SaveResumeData` alert (e.g. from a pause right before a file-priority change).
+    pending_resume_saves: HashMap<i64, u32>,
     selected_id: Option<TorrentId>,
     last_periodic_save: Instant,
     last_counter_save: Instant,
@@ -874,6 +878,7 @@ impl WorkerEngine {
             previews: HashMap::new(),
             handle_to_preview: HashMap::new(),
             pending_deletes: HashMap::new(),
+            pending_resume_saves: HashMap::new(),
             selected_id: None,
             last_periodic_save: now,
             last_counter_save: now,
@@ -1823,10 +1828,12 @@ impl WorkerEngine {
             .store
             .update_stop_reason(id, StopReason::User, ignore_limits)?;
 
-        if let (Some(ses), Some(hid)) = (self.session.as_ref(), hid) {
-            ses.pause_torrent(hid)?;
+        if let Some(hid) = hid {
+            if let Some(ses) = self.session.as_ref() {
+                ses.pause_torrent(hid)?;
+            }
             if !missing {
-                let _ = ses.save_resume_data(hid, resume_flags::FLUSH_DISK_CACHE);
+                self.request_save_resume_data(hid, resume_flags::FLUSH_DISK_CACHE);
             }
         }
         Ok(())
@@ -1948,9 +1955,11 @@ impl WorkerEngine {
             entry.handle_id
         };
 
-        if let (Some(ses), Some(hid)) = (self.session.as_ref(), hid) {
-            ses.resume_torrent(hid)?;
-            let _ = ses.save_resume_data(hid, resume_flags::IF_STATE_CHANGED);
+        if let Some(hid) = hid {
+            if let Some(ses) = self.session.as_ref() {
+                ses.resume_torrent(hid)?;
+            }
+            self.request_save_resume_data(hid, resume_flags::IF_STATE_CHANGED);
         }
         Ok(())
     }
@@ -2149,6 +2158,7 @@ impl WorkerEngine {
 
         if let Some(hid) = old_hid {
             self.handle_to_torrent.remove(&hid);
+            self.pending_resume_saves.remove(&hid);
             if let Some(ses) = self.session.as_mut() {
                 let _ = ses.remove_torrent(hid, false);
             }
@@ -2212,6 +2222,7 @@ impl WorkerEngine {
         if !delete_files || !has_metadata {
             if let Some(hid) = handle_id {
                 self.handle_to_torrent.remove(&hid);
+                self.pending_resume_saves.remove(&hid);
                 if let Some(ses) = self.session.as_mut() {
                     let _ = ses.remove_torrent(hid, false);
                 }
@@ -2241,6 +2252,7 @@ impl WorkerEngine {
         //    for `torrent_deleted_alert` or `torrent_delete_failed_alert` before touching disk!
         if let Some(hid) = handle_id {
             self.handle_to_torrent.remove(&hid);
+            self.pending_resume_saves.remove(&hid);
             if let Some(entry) = self.torrents.get_mut(&id) {
                 entry.handle_id = None;
                 entry.temp_dir = None;
@@ -2382,7 +2394,7 @@ impl WorkerEngine {
             // `ready_to_open` immediately rather than reading a stale `is_finished`.
             entry.ready_to_open = false;
         }
-        let _ = ses.save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
+        self.request_save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
         Ok(())
     }
 
@@ -2427,7 +2439,7 @@ impl WorkerEngine {
             download_bps.min(i32::MAX as u64) as i32,
             upload_bps.min(i32::MAX as u64) as i32,
         )?;
-        let _ = ses.save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
+        self.request_save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
         Ok(())
     }
 
@@ -2443,7 +2455,7 @@ impl WorkerEngine {
             .as_ref()
             .ok_or_else(|| TorrentError::InvalidState("session not started".into()))?;
         ses.add_tracker(hid, url, tier)?;
-        let _ = ses.save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
+        self.request_save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
         Ok(())
     }
 
@@ -2459,7 +2471,7 @@ impl WorkerEngine {
             .as_ref()
             .ok_or_else(|| TorrentError::InvalidState("session not started".into()))?;
         ses.remove_tracker(hid, url)?;
-        let _ = ses.save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
+        self.request_save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
         Ok(())
     }
 
@@ -2537,9 +2549,11 @@ impl WorkerEngine {
                 self.on_add_now_metadata_received(id, alert.payload);
             }
             AlertKind::SaveResumeData => {
+                self.note_resume_alert(alert.torrent_id);
                 self.on_save_resume_data(id, &alert.payload);
             }
             AlertKind::SaveResumeDataFailed => {
+                self.note_resume_alert(alert.torrent_id);
                 // `resume_data_not_modified` is expected for idle periodic saves.
                 if !alert.is_not_modified && !alert.message.is_empty() {
                     self.push_notice(
@@ -2588,11 +2602,14 @@ impl WorkerEngine {
                     .unwrap_or_else(|| PathBuf::from(&alert.message));
                 if let Err(err) = self.opts.store.update_save_dir(id, &moved_dir, None) {
                     self.push_notice(format!("Could not save moved folder: {err}"), true);
-                } else if let Some(entry) = self.torrents.get_mut(&id) {
-                    entry.record.save_dir = moved_dir;
-                    entry.last_error = None;
-                    if let (Some(ses), Some(hid)) = (self.session.as_ref(), entry.handle_id) {
-                        let _ = ses.save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
+                } else {
+                    let hid = self.torrents.get_mut(&id).and_then(|entry| {
+                        entry.record.save_dir = moved_dir;
+                        entry.last_error = None;
+                        entry.handle_id
+                    });
+                    if let Some(hid) = hid {
+                        self.request_save_resume_data(hid, resume_flags::IF_CONFIG_CHANGED);
                     }
                 }
             }
@@ -2635,6 +2652,7 @@ impl WorkerEngine {
         // Remove temporary `upload_mode` preview handle and clean up its temp dir.
         if let Some(hid) = old_hid {
             self.handle_to_torrent.remove(&hid);
+            self.pending_resume_saves.remove(&hid);
             if let Some(ses) = self.session.as_mut() {
                 let _ = ses.remove_torrent(hid, false);
             }
@@ -2903,8 +2921,8 @@ impl WorkerEngine {
             }
             if let Some(ses) = self.session.as_ref() {
                 let _ = ses.pause_torrent(hid);
-                let _ = ses.save_resume_data(hid, resume_flags::FLUSH_DISK_CACHE);
             }
+            self.request_save_resume_data(hid, resume_flags::FLUSH_DISK_CACHE);
             return;
         }
 
@@ -2991,35 +3009,36 @@ impl WorkerEngine {
                 }
             }
         }
-        if save_resume_after_check && let Some(ses) = self.session.as_ref() {
-            let _ = ses.save_resume_data(hid, resume_flags::FLUSH_DISK_CACHE);
+        if save_resume_after_check {
+            self.request_save_resume_data(hid, resume_flags::FLUSH_DISK_CACHE);
         }
     }
 
     fn on_cache_flushed(&mut self, id: TorrentId) {
-        let Some(entry) = self.torrents.get_mut(&id) else {
-            return;
-        };
-        let Some(hid) = entry.handle_id else {
+        let Some((hid, missing)) = self
+            .torrents
+            .get(&id)
+            .and_then(|e| e.handle_id.map(|h| (h, e.missing_files)))
+        else {
             return;
         };
         let st = self.session.as_ref().and_then(|s| s.status(hid).ok());
         if let Some(st) = st {
             let finished = st.is_finished;
-            entry.last_status = Some(st);
-            if finished {
-                entry.ready_to_open = true;
-                entry.space_guard = None;
-                if !entry.missing_files
-                    && let Some(ses) = self.session.as_ref()
-                {
-                    let _ = ses.save_resume_data(
-                        hid,
-                        resume_flags::IF_DOWNLOAD_PROGRESS
-                            | resume_flags::IF_STATE_CHANGED
-                            | resume_flags::IF_COUNTERS_CHANGED,
-                    );
+            if let Some(entry) = self.torrents.get_mut(&id) {
+                entry.last_status = Some(st);
+                if finished {
+                    entry.ready_to_open = true;
+                    entry.space_guard = None;
                 }
+            }
+            if finished && !missing {
+                self.request_save_resume_data(
+                    hid,
+                    resume_flags::IF_DOWNLOAD_PROGRESS
+                        | resume_flags::IF_STATE_CHANGED
+                        | resume_flags::IF_COUNTERS_CHANGED,
+                );
             }
         }
     }
@@ -3090,15 +3109,15 @@ impl WorkerEngine {
                 .update_stop_reason(id, StopReason::SeedingLimit, false);
             if let Some(ses) = self.session.as_ref() {
                 let _ = ses.pause_torrent(hid);
-                let _ = ses.save_resume_data(hid, resume_flags::FLUSH_DISK_CACHE);
             }
+            self.request_save_resume_data(hid, resume_flags::FLUSH_DISK_CACHE);
         }
     }
 
     fn maybe_run_periodic_saves(&mut self) {
-        let Some(ses) = self.session.as_ref() else {
+        if self.session.is_none() {
             return;
-        };
+        }
         let now = Instant::now();
         let do_periodic = now.saturating_duration_since(self.last_periodic_save)
             >= self.opts.periodic_save_interval;
@@ -3114,6 +3133,7 @@ impl WorkerEngine {
             self.last_counter_save = now;
         }
 
+        let mut to_save = Vec::new();
         for entry in self.torrents.values() {
             if entry.record.deleting
                 || entry.missing_files
@@ -3126,10 +3146,10 @@ impl WorkerEngine {
                 continue;
             };
             if do_counters {
-                let _ = ses.save_resume_data(
+                to_save.push((
                     hid,
                     resume_flags::PERIODIC_MODIFIED | resume_flags::IF_COUNTERS_CHANGED,
-                );
+                ));
                 continue;
             }
             if entry.is_v2_or_hybrid {
@@ -3144,10 +3164,31 @@ impl WorkerEngine {
                 let due_by_time = now.saturating_duration_since(entry.last_saved_at)
                     >= self.opts.counter_save_interval;
                 if (delta > 0 && delta >= min_delta) || due_by_time {
-                    let _ = ses.save_resume_data(hid, resume_flags::PERIODIC_MODIFIED);
+                    to_save.push((hid, resume_flags::PERIODIC_MODIFIED));
                 }
             } else {
-                let _ = ses.save_resume_data(hid, resume_flags::PERIODIC_MODIFIED);
+                to_save.push((hid, resume_flags::PERIODIC_MODIFIED));
+            }
+        }
+
+        for (hid, flags) in to_save {
+            self.request_save_resume_data(hid, flags);
+        }
+    }
+
+    fn request_save_resume_data(&mut self, hid: i64, flags: u32) {
+        if let Some(ses) = self.session.as_ref()
+            && ses.save_resume_data(hid, flags).is_ok()
+        {
+            *self.pending_resume_saves.entry(hid).or_insert(0) += 1;
+        }
+    }
+
+    fn note_resume_alert(&mut self, hid: i64) {
+        if let Some(n) = self.pending_resume_saves.get_mut(&hid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.pending_resume_saves.remove(&hid);
             }
         }
     }
@@ -3178,6 +3219,10 @@ impl WorkerEngine {
                 }
             }
         }
+
+        // Drain already-queued alerts first so stale earlier `SaveResumeData`
+        // notifications are accounted for before requesting shutdown saves.
+        self.drain_alerts();
 
         let Some(mut ses) = self.session.take() else {
             return;
@@ -3256,13 +3301,16 @@ impl WorkerEngine {
         if batch.is_empty() {
             return;
         }
-        let mut outstanding: HashMap<i64, TorrentId> = HashMap::new();
+        // Track `(TorrentId, remaining_responses)` per handle so we wait past any
+        // earlier in-flight `save_resume_data` alerts until the final post-pause save lands.
+        let mut outstanding: HashMap<i64, (TorrentId, u32)> = HashMap::new();
         for &(id, hid) in batch {
             if ses
                 .save_resume_data(hid, resume_flags::FLUSH_DISK_CACHE)
                 .is_ok()
             {
-                outstanding.insert(hid, id);
+                let prior = self.pending_resume_saves.remove(&hid).unwrap_or(0);
+                outstanding.insert(hid, (id, prior + 1));
             }
         }
         let mut last_activity = Instant::now();
@@ -3282,15 +3330,37 @@ impl WorkerEngine {
             for alert in ses.pop_alerts() {
                 match alert.kind {
                     AlertKind::SaveResumeData => {
-                        if let Some(id) = outstanding.remove(&alert.torrent_id) {
+                        if let Some((id, rem)) = outstanding.get_mut(&alert.torrent_id) {
+                            let tid = *id;
+                            *rem = rem.saturating_sub(1);
+                            if *rem == 0 {
+                                outstanding.remove(&alert.torrent_id);
+                            }
                             last_activity = Instant::now();
-                            let _ = self.opts.store.save_resume_data(id, &alert.payload);
+                            let _ = self.opts.store.save_resume_data(tid, &alert.payload);
+                        } else {
+                            // Account for alerts belonging to the next batch (e.g. `priority_other`).
+                            self.note_resume_alert(alert.torrent_id);
+                            if let Some(&tid) = self.handle_to_torrent.get(&alert.torrent_id)
+                                && self
+                                    .torrents
+                                    .get(&tid)
+                                    .is_some_and(|e| !e.missing_files && !e.record.deleting)
+                            {
+                                let _ = self.opts.store.save_resume_data(tid, &alert.payload);
+                            }
                         }
                     }
-                    AlertKind::SaveResumeDataFailed
-                        if outstanding.remove(&alert.torrent_id).is_some() =>
-                    {
-                        last_activity = Instant::now();
+                    AlertKind::SaveResumeDataFailed => {
+                        if let Some((_, rem)) = outstanding.get_mut(&alert.torrent_id) {
+                            *rem = rem.saturating_sub(1);
+                            if *rem == 0 {
+                                outstanding.remove(&alert.torrent_id);
+                            }
+                            last_activity = Instant::now();
+                        } else {
+                            self.note_resume_alert(alert.torrent_id);
+                        }
                     }
                     _ => {}
                 }

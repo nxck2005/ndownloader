@@ -493,6 +493,11 @@ fn pause_restart_resume_keeps_verified_pieces_and_paused_force_recheck_stays_pau
     });
     assert_eq!(after_restart.stop_reason, StopReason::User);
     assert_eq!(after_restart.total_done, 512 * 1024);
+    assert_eq!(
+        after_restart.total_wanted,
+        1024 * 1024,
+        "un-skipped part2 priority must survive shutdown"
+    );
 
     // Give it 350ms to confirm `!auto_managed` keeps it paused.
     thread::sleep(Duration::from_millis(350));

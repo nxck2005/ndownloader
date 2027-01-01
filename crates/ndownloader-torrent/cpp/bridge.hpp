@@ -23,6 +23,7 @@ struct FilePriorityFfi;
 struct AddTorrentParamsFfi;
 struct TorrentStatusFfi;
 struct AlertRecordFfi;
+struct PoppedAlertsFfi;
 struct ParsedFileFfi;
 struct ParsedTorrentFfi;
 struct ParsedMagnetFfi;
@@ -60,7 +61,8 @@ public:
         std::int64_t id,
         std::int32_t download_bps,
         std::int32_t upload_bps) const;
-    rust::Vec<AlertRecordFfi> pop_alerts();
+    void post_torrent_updates() const;
+    PoppedAlertsFfi pop_alerts_batch();
 
 private:
     lt::torrent_handle require_handle(std::int64_t id) const;

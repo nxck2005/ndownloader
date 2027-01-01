@@ -43,6 +43,7 @@ pub mod bridge {
         CacheFlushed = 13,
         FilePrio = 14,
         FileError = 15,
+        StateUpdate = 16,
     }
 
     #[derive(Clone, Debug)]
@@ -146,6 +147,13 @@ pub mod bridge {
     }
 
     #[derive(Clone, Debug)]
+    pub struct PoppedAlertsFfi {
+        pub alerts: Vec<AlertRecordFfi>,
+        pub status_updates: Vec<TorrentStatusFfi>,
+        pub has_state_update: bool,
+    }
+
+    #[derive(Clone, Debug)]
     pub struct ParsedFileFfi {
         pub index: i32,
         pub raw_path: String,
@@ -240,7 +248,8 @@ pub mod bridge {
             download_bps: i32,
             upload_bps: i32,
         ) -> Result<()>;
-        fn pop_alerts(self: Pin<&mut SessionBridge>) -> Vec<AlertRecordFfi>;
+        fn post_torrent_updates(self: &SessionBridge);
+        fn pop_alerts_batch(self: Pin<&mut SessionBridge>) -> PoppedAlertsFfi;
 
         fn parse_torrent_bytes(bytes: &[u8]) -> Result<ParsedTorrentFfi>;
         fn parse_magnet_uri(uri: &str) -> Result<ParsedMagnetFfi>;

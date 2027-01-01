@@ -151,6 +151,53 @@ void configure_peer_class_filter(lt::session& ses, bool apply_to_local) {
     ses.set_peer_class_filter(f);
 }
 
+TorrentStatusFfi fill_torrent_status(
+    std::int64_t id,
+    lt::torrent_status const& st,
+    std::shared_ptr<lt::torrent_info const> const& ti) {
+    TorrentStatusFfi out;
+    out.id = id;
+    out.name = st.name;
+    out.infohash_v1 = hash_v1_hex(st.info_hashes);
+    out.infohash_v2 = hash_v2_hex(st.info_hashes);
+    out.partfile_name = partfile_name_for(st.info_hashes);
+    out.save_path = st.save_path;
+    out.state = static_cast<std::uint8_t>(st.state);
+    out.progress = st.progress;
+    out.total_done = st.total_done;
+    out.total_wanted_done = st.total_wanted_done;
+    out.total_wanted = st.total_wanted;
+    out.num_pieces = st.num_pieces;
+    out.total_pieces = ti ? ti->num_pieces() : 0;
+    out.piece_length = ti ? ti->piece_length() : 0;
+    out.all_time_upload = st.all_time_upload;
+    out.all_time_download = st.all_time_download;
+    out.download_payload_rate = st.download_payload_rate;
+    out.upload_payload_rate = st.upload_payload_rate;
+    out.active_duration_secs = st.active_duration.count();
+    out.finished_duration_secs = st.finished_duration.count();
+    out.seeding_duration_secs = st.seeding_duration.count();
+    out.num_seeds = st.num_seeds;
+    out.num_peers = st.num_peers;
+    out.list_seeds = st.list_seeds;
+    out.list_peers = st.list_peers;
+    out.queue_position = static_cast<std::int32_t>(st.queue_position);
+    out.is_paused = static_cast<bool>(st.flags & lt::torrent_flags::paused);
+    out.is_auto_managed = static_cast<bool>(st.flags & lt::torrent_flags::auto_managed);
+    out.is_seeding = st.is_seeding;
+    out.is_finished = st.is_finished;
+    out.has_metadata = st.has_metadata;
+    out.is_private = ti ? ti->priv() : false;
+    out.is_v2_or_hybrid = st.info_hashes.has_v2();
+    out.pex_disabled = static_cast<bool>(st.flags & lt::torrent_flags::disable_pex);
+    out.dht_disabled = static_cast<bool>(st.flags & lt::torrent_flags::disable_dht);
+    out.lsd_disabled = static_cast<bool>(st.flags & lt::torrent_flags::disable_lsd);
+    out.has_download_progress_to_save =
+        static_cast<bool>(st.need_save_resume_data & lt::torrent_handle::if_download_progress);
+    out.error = st.errc ? st.errc.message() : std::string{};
+    return out;
+}
+
 } // namespace
 
 SessionBridge::SessionBridge(std::unique_ptr<lt::session> session)
@@ -318,7 +365,7 @@ std::int64_t SessionBridge::add_torrent(AddTorrentParamsFfi const& opts) {
         atp.flags &= ~lt::torrent_flags::disable_pex;
     }
 
-    atp.flags |= lt::torrent_flags::duplicate_is_error;
+    atp.flags |= lt::torrent_flags::duplicate_is_error | lt::torrent_flags::update_subscribe;
 
     lt::error_code ec;
     lt::torrent_handle h = session_->add_torrent(std::move(atp), ec);
@@ -370,50 +417,9 @@ TorrentStatusFfi SessionBridge::status(std::int64_t id) const {
     auto st = h.status(
         lt::torrent_handle::query_name
         | lt::torrent_handle::query_save_path
-        | lt::torrent_handle::query_accurate_download_counters);
-    auto ti = h.torrent_file();
-
-    TorrentStatusFfi out;
-    out.id = id;
-    out.name = st.name;
-    out.infohash_v1 = hash_v1_hex(st.info_hashes);
-    out.infohash_v2 = hash_v2_hex(st.info_hashes);
-    out.partfile_name = partfile_name_for(st.info_hashes);
-    out.save_path = st.save_path;
-    out.state = static_cast<std::uint8_t>(st.state);
-    out.progress = st.progress;
-    out.total_done = st.total_done;
-    out.total_wanted_done = st.total_wanted_done;
-    out.total_wanted = st.total_wanted;
-    out.num_pieces = st.num_pieces;
-    out.total_pieces = ti ? ti->num_pieces() : 0;
-    out.piece_length = ti ? ti->piece_length() : 0;
-    out.all_time_upload = st.all_time_upload;
-    out.all_time_download = st.all_time_download;
-    out.download_payload_rate = st.download_payload_rate;
-    out.upload_payload_rate = st.upload_payload_rate;
-    out.active_duration_secs = st.active_duration.count();
-    out.finished_duration_secs = st.finished_duration.count();
-    out.seeding_duration_secs = st.seeding_duration.count();
-    out.num_seeds = st.num_seeds;
-    out.num_peers = st.num_peers;
-    out.list_seeds = st.list_seeds;
-    out.list_peers = st.list_peers;
-    out.queue_position = static_cast<std::int32_t>(st.queue_position);
-    out.is_paused = static_cast<bool>(st.flags & lt::torrent_flags::paused);
-    out.is_auto_managed = static_cast<bool>(st.flags & lt::torrent_flags::auto_managed);
-    out.is_seeding = st.is_seeding;
-    out.is_finished = st.is_finished;
-    out.has_metadata = st.has_metadata;
-    out.is_private = ti ? ti->priv() : false;
-    out.is_v2_or_hybrid = st.info_hashes.has_v2();
-    out.pex_disabled = static_cast<bool>(st.flags & lt::torrent_flags::disable_pex);
-    out.dht_disabled = static_cast<bool>(st.flags & lt::torrent_flags::disable_dht);
-    out.lsd_disabled = static_cast<bool>(st.flags & lt::torrent_flags::disable_lsd);
-    out.has_download_progress_to_save =
-        static_cast<bool>(st.need_save_resume_data & lt::torrent_handle::if_download_progress);
-    out.error = st.errc ? st.errc.message() : std::string{};
-    return out;
+        | lt::torrent_handle::query_accurate_download_counters
+        | lt::torrent_handle::query_torrent_file);
+    return fill_torrent_status(id, st, st.torrent_file.lock());
 }
 
 void SessionBridge::pause_session() {
@@ -652,13 +658,39 @@ void SessionBridge::set_torrent_rate_limits(
     h.set_upload_limit(upload_bps);
 }
 
-rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
+void SessionBridge::post_torrent_updates() const {
+    session_->post_torrent_updates(
+        lt::torrent_handle::query_name
+        | lt::torrent_handle::query_save_path
+        | lt::torrent_handle::query_accurate_download_counters
+        | lt::torrent_handle::query_torrent_file);
+}
+
+PoppedAlertsFfi SessionBridge::pop_alerts_batch() {
     std::vector<lt::alert*> raw;
     session_->pop_alerts(&raw);
 
-    rust::Vec<AlertRecordFfi> out;
+    PoppedAlertsFfi batch{};
+    auto& out = batch.alerts;
     for (lt::alert* a : raw) {
-        if (auto* mr = lt::alert_cast<lt::metadata_received_alert>(a)) {
+        if (auto* su = lt::alert_cast<lt::state_update_alert>(a)) {
+            batch.has_state_update = true;
+            auto const start = static_cast<std::int64_t>(batch.status_updates.size());
+            for (auto const& st : su->status) {
+                auto const id = lookup_id(st.handle);
+                if (id != 0) {
+                    batch.status_updates.push_back(
+                        fill_torrent_status(id, st, st.torrent_file.lock()));
+                }
+            }
+            auto const count = static_cast<std::int32_t>(
+                static_cast<std::int64_t>(batch.status_updates.size()) - start);
+            AlertRecordFfi rec{};
+            rec.kind = AlertKind::StateUpdate;
+            rec.torrent_id = start;
+            rec.error_code = count;
+            out.push_back(std::move(rec));
+        } else if (auto* mr = lt::alert_cast<lt::metadata_received_alert>(a)) {
             AlertRecordFfi rec{};
             rec.kind = AlertKind::MetadataReceived;
             rec.torrent_id = lookup_id(mr->handle);
@@ -792,7 +824,7 @@ rust::Vec<AlertRecordFfi> SessionBridge::pop_alerts() {
             out.push_back(std::move(rec));
         }
     }
-    return out;
+    return batch;
 }
 
 ParsedTorrentFfi parse_torrent_bytes(rust::Slice<std::uint8_t const> bytes) {

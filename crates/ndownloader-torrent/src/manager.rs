@@ -24,12 +24,17 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const TICK_INTERVAL: Duration = Duration::from_millis(100);
+const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(100);
+const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(500);
+const IDLE_STATUS_UPDATE_INTERVAL: Duration = Duration::from_secs(2);
+const DETAILS_REFRESH_INTERVAL: Duration = Duration::from_millis(400);
+const ACTIVE_DETAILS_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
+const TIMED_SEED_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_PERIODIC_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_COUNTER_SAVE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const V2_RESUME_WRITE_RATIO: u64 = 20;
 const NORMAL_QUIT_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(30);
-const WINDOWS_OS_SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
+pub const WINDOWS_OS_SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
 const TRACKER_STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// Callback supplied by the host app so torrent deletion never touches paths
@@ -419,8 +424,16 @@ enum Command {
     RefreshNow {
         reply: mpsc::Sender<()>,
     },
+    PrepareOsShutdown {
+        deadline: Instant,
+        reply: mpsc::Sender<()>,
+    },
+    RecoverCanceledOsShutdown {
+        reply: mpsc::Sender<()>,
+    },
     Shutdown {
         mode: ShutdownMode,
+        os_deadline: Instant,
         reply: mpsc::Sender<()>,
     },
 }
@@ -742,14 +755,56 @@ impl TorrentManager {
         }
     }
 
+    /// Reversibly pauses the session and flushes resume data + tracker stop
+    /// announces up to `deadline` (for Windows `WM_QUERYENDSESSION`) without
+    /// destroying the session or exiting the worker thread.
+    ///
+    /// If Windows cancels shutdown (`WM_ENDSESSION` with `wParam == 0`), call
+    /// [`Self::recover_canceled_os_shutdown`] to resume cleanly.
+    pub fn prepare_os_shutdown(&self, deadline: Instant) {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(Command::PrepareOsShutdown {
+                deadline,
+                reply: tx,
+            })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+
+    /// Resumes the `libtorrent` session after a cancelled Windows OS shutdown.
+    pub fn recover_canceled_os_shutdown(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(Command::RecoverCanceledOsShutdown { reply: tx })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+
     /// Cleanly pauses the session, flushes resume data (download-progress rows
     /// first, always skipping `Missing files`), waits for tracker stop announces,
     /// and joins the background thread.
     pub fn shutdown(&self, mode: ShutdownMode) {
+        self.shutdown_with_deadline(mode, Instant::now() + WINDOWS_OS_SHUTDOWN_BUDGET);
+    }
+
+    /// Same as [`Self::shutdown`], using a caller-supplied OS shutdown deadline
+    /// so HTTP and torrent shutdowns can share one fixed ~20 s budget.
+    pub fn shutdown_with_deadline(&self, mode: ShutdownMode, os_deadline: Instant) {
         let (tx, rx) = mpsc::channel();
         if self
             .cmd_tx
-            .send(Command::Shutdown { mode, reply: tx })
+            .send(Command::Shutdown {
+                mode,
+                os_deadline,
+                reply: tx,
+            })
             .is_ok()
         {
             let _ = rx.recv();
@@ -862,6 +917,14 @@ struct WorkerEngine {
     /// resume data so new priorities are never lost.
     pending_file_prio_updates: HashMap<i64, u32>,
     selected_id: Option<TorrentId>,
+    last_published_details_id: Option<TorrentId>,
+    snapshots_dirty: bool,
+    details_dirty: bool,
+    status_update_in_flight: bool,
+    os_shutdown_prepared: bool,
+    last_update_post: Instant,
+    last_details_refresh: Instant,
+    last_timed_seed_check: Instant,
     last_periodic_save: Instant,
     last_counter_save: Instant,
     next_temp_seq: u64,
@@ -891,13 +954,22 @@ impl WorkerEngine {
             pending_resume_saves: HashMap::new(),
             pending_file_prio_updates: HashMap::new(),
             selected_id: None,
+            last_published_details_id: None,
+            snapshots_dirty: true,
+            details_dirty: false,
+            status_update_in_flight: false,
+            os_shutdown_prepared: false,
+            last_update_post: now - IDLE_STATUS_UPDATE_INTERVAL,
+            last_details_refresh: now - ACTIVE_DETAILS_FALLBACK_INTERVAL,
+            last_timed_seed_check: now,
             last_periodic_save: now,
             last_counter_save: now,
             next_temp_seq: 1,
         };
 
         engine.restore_from_store()?;
-        engine.publish_snapshots();
+        engine.post_status_updates_if_ready();
+        engine.publish_snapshots(true);
         Ok(engine)
     }
 
@@ -1183,7 +1255,12 @@ impl WorkerEngine {
 
     fn run(&mut self, cmd_rx: mpsc::Receiver<Command>) {
         loop {
-            match cmd_rx.recv_timeout(TICK_INTERVAL) {
+            let wait = if self.has_active_work() {
+                ACTIVE_TICK_INTERVAL
+            } else {
+                IDLE_TICK_INTERVAL
+            };
+            match cmd_rx.recv_timeout(wait) {
                 Ok(cmd) => {
                     if self.handle_command(cmd) {
                         return;
@@ -1197,11 +1274,56 @@ impl WorkerEngine {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.perform_shutdown(ShutdownMode::NormalQuit);
+                    self.perform_shutdown(
+                        ShutdownMode::NormalQuit,
+                        Instant::now() + WINDOWS_OS_SHUTDOWN_BUDGET,
+                    );
                     return;
                 }
             }
             self.tick();
+        }
+    }
+
+    fn has_active_work(&self) -> bool {
+        if self.os_shutdown_prepared {
+            return false;
+        }
+        if !self.previews.is_empty()
+            || !self.pending_deletes.is_empty()
+            || !self.pending_resume_saves.is_empty()
+            || !self.pending_file_prio_updates.is_empty()
+            || self.status_update_in_flight
+        {
+            return true;
+        }
+        self.torrents.values().any(|e| {
+            !e.record.deleting
+                && (!e.record.stop_reason.is_stopped()
+                    || e.awaiting_initial_check
+                    || e.paused_recheck_in_progress
+                    || e.pending_move_dir.is_some()
+                    || (e.record.has_metadata && e.handle_id.is_some() && e.last_status.is_none()))
+        })
+    }
+
+    fn has_missing_initial_status(&self) -> bool {
+        self.torrents.values().any(|e| {
+            !e.record.deleting
+                && e.record.has_metadata
+                && e.handle_id.is_some()
+                && e.last_status.is_none()
+        })
+    }
+
+    fn post_status_updates_if_ready(&mut self) {
+        if self.os_shutdown_prepared || self.status_update_in_flight {
+            return;
+        }
+        if let Some(ses) = self.session.as_ref() {
+            ses.post_torrent_updates();
+            self.status_update_in_flight = true;
+            self.last_update_post = Instant::now();
         }
     }
 
@@ -1245,12 +1367,16 @@ impl WorkerEngine {
             }
             Command::AddTorrent { req, reply } => {
                 let res = self.cmd_add_torrent(*req);
-                self.publish_snapshots();
+                self.snapshots_dirty = true;
+                self.post_status_updates_if_ready();
+                self.publish_snapshots(false);
                 let _ = reply.send(res);
             }
             Command::AddMagnetNow { req, reply } => {
                 let res = self.cmd_add_magnet_now(req);
-                self.publish_snapshots();
+                self.snapshots_dirty = true;
+                self.post_status_updates_if_ready();
+                self.publish_snapshots(false);
                 let _ = reply.send(res);
             }
             Command::ConnectPeer {
@@ -1264,32 +1390,44 @@ impl WorkerEngine {
             }
             Command::Pause { id, reply } => {
                 let res = self.cmd_pause(id);
-                self.publish_snapshots();
+                self.mark_mutated(Some(id));
+                self.post_status_updates_if_ready();
+                self.publish_snapshots(self.selected_id == Some(id));
                 let _ = reply.send(res);
             }
             Command::Resume { id, reply } => {
                 let res = self.cmd_resume(id);
-                self.publish_snapshots();
+                self.mark_mutated(Some(id));
+                self.post_status_updates_if_ready();
+                self.publish_snapshots(self.selected_id == Some(id));
                 let _ = reply.send(res);
             }
             Command::PauseAll { reply } => {
                 let res = self.cmd_pause_all();
-                self.publish_snapshots();
+                self.mark_mutated(None);
+                self.post_status_updates_if_ready();
+                self.publish_snapshots(self.selected_id.is_some());
                 let _ = reply.send(res);
             }
             Command::ResumeAll { reply } => {
                 let res = self.cmd_resume_all();
-                self.publish_snapshots();
+                self.mark_mutated(None);
+                self.post_status_updates_if_ready();
+                self.publish_snapshots(self.selected_id.is_some());
                 let _ = reply.send(res);
             }
             Command::ForceRecheck { id, reply } => {
                 let res = self.cmd_force_recheck(id);
-                self.publish_snapshots();
+                self.mark_mutated(Some(id));
+                self.post_status_updates_if_ready();
+                self.publish_snapshots(self.selected_id == Some(id));
                 let _ = reply.send(res);
             }
             Command::ChangeSaveFolder { id, new_dir, reply } => {
                 let res = self.cmd_change_save_folder(id, new_dir);
-                self.publish_snapshots();
+                self.mark_mutated(Some(id));
+                self.post_status_updates_if_ready();
+                self.publish_snapshots(self.selected_id == Some(id));
                 let _ = reply.send(res);
             }
             Command::Remove {
@@ -1298,12 +1436,14 @@ impl WorkerEngine {
                 reply,
             } => {
                 let res = self.cmd_remove(id, delete_files);
-                self.publish_snapshots();
+                self.mark_mutated(Some(id));
+                self.publish_snapshots(true);
                 let _ = reply.send(res);
             }
             Command::RetryDelete { id, reply } => {
                 let res = self.cmd_retry_delete(id);
-                self.publish_snapshots();
+                self.mark_mutated(Some(id));
+                self.publish_snapshots(true);
                 let _ = reply.send(res);
             }
             Command::SetFilePriorities {
@@ -1312,7 +1452,9 @@ impl WorkerEngine {
                 reply,
             } => {
                 let res = self.cmd_set_file_priorities(id, &priorities);
-                self.publish_snapshots();
+                self.mark_mutated(Some(id));
+                self.post_status_updates_if_ready();
+                self.publish_snapshots(self.selected_id == Some(id));
                 let _ = reply.send(res);
             }
             Command::SetSeedingLimits {
@@ -1322,7 +1464,8 @@ impl WorkerEngine {
                 reply,
             } => {
                 let res = self.cmd_set_seeding_limits(id, max_ratio, max_seed_minutes);
-                self.publish_snapshots();
+                self.mark_mutated(Some(id));
+                self.publish_snapshots(self.selected_id == Some(id));
                 let _ = reply.send(res);
             }
             Command::SetTorrentRateLimits {
@@ -1341,29 +1484,48 @@ impl WorkerEngine {
                 reply,
             } => {
                 let res = self.cmd_add_tracker(id, &url, tier);
-                self.publish_snapshots();
+                self.mark_mutated(Some(id));
+                self.publish_snapshots(self.selected_id == Some(id));
                 let _ = reply.send(res);
             }
             Command::RemoveTracker { id, url, reply } => {
                 let res = self.cmd_remove_tracker(id, &url);
-                self.publish_snapshots();
+                self.mark_mutated(Some(id));
+                self.publish_snapshots(self.selected_id == Some(id));
                 let _ = reply.send(res);
             }
             Command::UpdateSettings { settings, reply } => {
                 let res = self.cmd_update_settings(settings);
-                self.publish_snapshots();
+                self.mark_mutated(None);
+                self.post_status_updates_if_ready();
+                self.publish_snapshots(false);
                 let _ = reply.send(res);
             }
             Command::SelectTorrent { id } => {
-                self.selected_id = id;
-                self.publish_snapshots();
+                if self.selected_id != id {
+                    self.selected_id = id;
+                    self.details_dirty = true;
+                    self.publish_snapshots(true);
+                }
             }
             Command::RefreshNow { reply } => {
-                self.tick();
+                self.cmd_refresh_now();
                 let _ = reply.send(());
             }
-            Command::Shutdown { mode, reply } => {
-                self.perform_shutdown(mode);
+            Command::PrepareOsShutdown { deadline, reply } => {
+                self.perform_prepare_os_shutdown(deadline);
+                let _ = reply.send(());
+            }
+            Command::RecoverCanceledOsShutdown { reply } => {
+                self.perform_recover_canceled_os_shutdown();
+                let _ = reply.send(());
+            }
+            Command::Shutdown {
+                mode,
+                os_deadline,
+                reply,
+            } => {
+                self.perform_shutdown(mode, os_deadline);
                 let _ = reply.send(());
                 return true;
             }
@@ -1371,11 +1533,37 @@ impl WorkerEngine {
         false
     }
 
+    fn mark_mutated(&mut self, id: Option<TorrentId>) {
+        self.snapshots_dirty = true;
+        if id.is_none() || self.selected_id == id {
+            self.details_dirty = true;
+        }
+    }
+
     fn tick(&mut self) {
         self.drain_alerts();
-        self.refresh_statuses_and_enforce_seeding();
-        self.maybe_run_periodic_saves();
-        self.publish_snapshots();
+        if !self.os_shutdown_prepared {
+            self.maybe_post_status_updates();
+            self.check_timed_seeding_limits();
+            self.maybe_run_periodic_saves();
+        }
+        self.publish_snapshots(false);
+    }
+
+    fn cmd_refresh_now(&mut self) {
+        self.drain_alerts();
+        if self.session.is_some() && !self.os_shutdown_prepared {
+            self.post_status_updates_if_ready();
+            let wait_end = Instant::now() + Duration::from_millis(50);
+            while self.status_update_in_flight && Instant::now() < wait_end {
+                thread::sleep(Duration::from_millis(2));
+                self.drain_alerts();
+            }
+            self.check_timed_seeding_limits_inner(true);
+        }
+        self.snapshots_dirty = true;
+        self.details_dirty = true;
+        self.publish_snapshots(true);
     }
 
     // -----------------------------------------------------------------------
@@ -2487,17 +2675,30 @@ impl WorkerEngine {
         max_ratio: Option<f64>,
         max_seed_minutes: Option<u32>,
     ) -> Result<(), TorrentError> {
-        let entry = self
-            .torrents
-            .get_mut(&id)
-            .ok_or(TorrentError::NotFound(id))?;
-        // Setting a new limit clears the keep-seeding override so the new limit applies.
-        entry.record.max_ratio = max_ratio;
-        entry.record.max_seed_minutes = max_seed_minutes;
-        entry.record.ignore_seeding_limits = false;
-        self.opts
-            .store
-            .update_seeding_limits(id, max_ratio, max_seed_minutes, false)?;
+        let should_stop = {
+            let entry = self
+                .torrents
+                .get_mut(&id)
+                .ok_or(TorrentError::NotFound(id))?;
+            // Setting a new limit clears the keep-seeding override so the new limit applies.
+            entry.record.max_ratio = max_ratio;
+            entry.record.max_seed_minutes = max_seed_minutes;
+            entry.record.ignore_seeding_limits = false;
+            self.opts
+                .store
+                .update_seeding_limits(id, max_ratio, max_seed_minutes, false)?;
+            entry.handle_id.filter(|_| {
+                entry.ready_to_open
+                    && entry.record.stop_reason == StopReason::None
+                    && !entry.missing_files
+                    && entry.last_status.as_ref().is_some_and(|st| {
+                        st.is_finished && seeding_limit_reached(entry, st, &self.settings)
+                    })
+            })
+        };
+        if let Some(hid) = should_stop {
+            self.stop_for_seeding_limit(id, hid);
+        }
         Ok(())
     }
 
@@ -2559,6 +2760,7 @@ impl WorkerEngine {
     }
 
     fn cmd_update_settings(&mut self, settings: TorrentSettings) -> Result<(), TorrentError> {
+        let pex_changed = self.settings.enable_pex != settings.enable_pex;
         self.opts.store.save_settings(&settings)?;
         self.settings = settings.clone();
         self.shared.lock().expect("shared mutex poisoned").settings = settings;
@@ -2566,6 +2768,17 @@ impl WorkerEngine {
         let disable_pex = !self.settings.enable_pex;
         if let Some(ses) = self.session.as_mut() {
             ses.apply_settings(&cfg, disable_pex);
+            // Toggling `disable_pex` flag does not always trigger `state_update_alert`
+            // in libtorrent, so refresh cached statuses once when PEX changes.
+            if pex_changed {
+                for entry in self.torrents.values_mut() {
+                    if let Some(hid) = entry.handle_id
+                        && let Ok(st) = ses.status(hid)
+                    {
+                        entry.last_status = Some(st);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2575,13 +2788,86 @@ impl WorkerEngine {
     // -----------------------------------------------------------------------
 
     fn drain_alerts(&mut self) {
-        let alerts = match self.session.as_mut() {
-            Some(ses) => ses.pop_alerts(),
+        let (alerts, statuses, has_state_update) = match self.session.as_mut() {
+            Some(ses) => ses.pop_alerts_with_updates(),
             None => return,
         };
-        for alert in alerts {
-            self.handle_alert(alert);
+        if has_state_update {
+            self.status_update_in_flight = false;
         }
+        // Replay `StateUpdate` slices in their exact chronological position among all
+        // other alerts so an earlier status snapshot can never clobber a later
+        // `TorrentChecked` or `CacheFlushed` transition.
+        let mut slots: Vec<Option<TorrentStatus>> = statuses.into_iter().map(Some).collect();
+        for alert in alerts {
+            if alert.kind == AlertKind::StateUpdate {
+                let start = alert.torrent_id.max(0) as usize;
+                let count = alert.error_code.max(0) as usize;
+                let end = start.saturating_add(count).min(slots.len());
+                let slice: Vec<TorrentStatus> = slots[start..end]
+                    .iter_mut()
+                    .filter_map(Option::take)
+                    .collect();
+                if !slice.is_empty() {
+                    self.apply_status_updates(slice);
+                }
+            } else {
+                self.handle_alert(alert);
+            }
+        }
+    }
+
+    fn apply_status_updates(&mut self, statuses: Vec<TorrentStatus>) {
+        let mut to_stop_seeding: Vec<(TorrentId, i64)> = Vec::new();
+        for st in statuses {
+            let Some(&id) = self.handle_to_torrent.get(&st.id) else {
+                continue;
+            };
+            let Some(entry) = self.torrents.get_mut(&id) else {
+                continue;
+            };
+            if entry.record.deleting || !entry.record.has_metadata {
+                continue;
+            }
+            if !st.is_finished {
+                entry.ready_to_open = false;
+            }
+            if !self.os_shutdown_prepared
+                && st.is_finished
+                && entry.ready_to_open
+                && entry.record.stop_reason == StopReason::None
+                && !entry.record.ignore_seeding_limits
+                && !entry.missing_files
+                && seeding_limit_reached(entry, &st, &self.settings)
+                && let Some(hid) = entry.handle_id
+            {
+                to_stop_seeding.push((id, hid));
+            }
+            entry.last_status = Some(st);
+            self.snapshots_dirty = true;
+            if self.selected_id == Some(id) {
+                self.details_dirty = true;
+            }
+        }
+        for (id, hid) in to_stop_seeding {
+            self.stop_for_seeding_limit(id, hid);
+        }
+    }
+
+    fn stop_for_seeding_limit(&mut self, id: TorrentId, hid: i64) {
+        if let Some(entry) = self.torrents.get_mut(&id) {
+            entry.record.stop_reason = StopReason::SeedingLimit;
+            entry.space_guard = None;
+        }
+        let _ = self
+            .opts
+            .store
+            .update_stop_reason(id, StopReason::SeedingLimit, false);
+        if let Some(ses) = self.session.as_ref() {
+            let _ = ses.pause_torrent(hid);
+        }
+        self.request_save_resume_data(hid, resume_flags::FLUSH_DISK_CACHE);
+        self.mark_mutated(Some(id));
     }
 
     fn handle_alert(&mut self, alert: TorrentAlert) {
@@ -2630,6 +2916,11 @@ impl WorkerEngine {
         let Some(&id) = self.handle_to_torrent.get(&alert.torrent_id) else {
             return;
         };
+
+        self.snapshots_dirty = true;
+        if self.selected_id == Some(id) {
+            self.details_dirty = true;
+        }
 
         match alert.kind {
             AlertKind::MetadataReceived => {
@@ -3180,20 +3471,56 @@ impl WorkerEngine {
     }
 
     // -----------------------------------------------------------------------
-    // Periodic status polling, seeding limits, and resume-data timers
+    // Async status updates, timed seeding limits, and resume-data timers
     // -----------------------------------------------------------------------
 
-    fn refresh_statuses_and_enforce_seeding(&mut self) {
+    fn maybe_post_status_updates(&mut self) {
+        if self.session.is_none() || self.status_update_in_flight || self.os_shutdown_prepared {
+            return;
+        }
+        if self.has_active_work()
+            || self.has_missing_initial_status()
+            || self.last_update_post.elapsed() >= IDLE_STATUS_UPDATE_INTERVAL
+        {
+            self.post_status_updates_if_ready();
+        }
+    }
+
+    fn check_timed_seeding_limits(&mut self) {
+        self.check_timed_seeding_limits_inner(false);
+    }
+
+    /// Queries status ONLY for unpaused finished torrents that have a max-seed-time
+    /// cap so 0-peer seeding torrents still stop on schedule when `finished_duration`
+    /// elapses, without touching paused torrents.
+    fn check_timed_seeding_limits_inner(&mut self, force: bool) {
+        if !force && self.last_timed_seed_check.elapsed() < TIMED_SEED_CHECK_INTERVAL {
+            return;
+        }
+        self.last_timed_seed_check = Instant::now();
         let Some(ses) = self.session.as_ref() else {
             return;
         };
-        let mut to_stop_seeding: Vec<(TorrentId, i64)> = Vec::new();
-
+        let mut to_stop = Vec::new();
         for &id in &self.order {
             let Some(entry) = self.torrents.get_mut(&id) else {
                 continue;
             };
-            if entry.record.deleting || !entry.record.has_metadata {
+            if entry.record.deleting
+                || !entry.record.has_metadata
+                || entry.missing_files
+                || entry.record.stop_reason != StopReason::None
+                || entry.record.ignore_seeding_limits
+                || !entry.ready_to_open
+            {
+                continue;
+            }
+            let has_time_cap = entry
+                .record
+                .max_seed_minutes
+                .or(self.settings.default_max_seed_minutes)
+                .is_some();
+            if !has_time_cap {
                 continue;
             }
             let Some(hid) = entry.handle_id else {
@@ -3202,38 +3529,14 @@ impl WorkerEngine {
             let Ok(st) = ses.status(hid) else {
                 continue;
             };
-
-            if !st.is_finished {
-                entry.ready_to_open = false;
+            if st.is_finished && seeding_limit_reached(entry, &st, &self.settings) {
+                to_stop.push((id, hid));
             }
-
-            // Enforce seeding ratio & max seed time once finished and flushed (unless overridden).
-            if st.is_finished
-                && entry.ready_to_open
-                && entry.record.stop_reason == StopReason::None
-                && !entry.record.ignore_seeding_limits
-                && !entry.missing_files
-                && seeding_limit_reached(entry, &st, &self.settings)
-            {
-                to_stop_seeding.push((id, hid));
-            }
-
             entry.last_status = Some(st);
+            self.snapshots_dirty = true;
         }
-
-        for (id, hid) in to_stop_seeding {
-            if let Some(entry) = self.torrents.get_mut(&id) {
-                entry.record.stop_reason = StopReason::SeedingLimit;
-                entry.space_guard = None;
-            }
-            let _ = self
-                .opts
-                .store
-                .update_stop_reason(id, StopReason::SeedingLimit, false);
-            if let Some(ses) = self.session.as_ref() {
-                let _ = ses.pause_torrent(hid);
-            }
-            self.request_save_resume_data(hid, resume_flags::FLUSH_DISK_CACHE);
+        for (id, hid) in to_stop {
+            self.stop_for_seeding_limit(id, hid);
         }
     }
 
@@ -3327,82 +3630,54 @@ impl WorkerEngine {
     }
 
     // -----------------------------------------------------------------------
-    // Clean shutdown (progress-first resume saves, then trackers)
+    // Clean shutdown & reversible Windows OS shutdown
     // -----------------------------------------------------------------------
 
-    fn perform_shutdown(&mut self, mode: ShutdownMode) {
-        let start = Instant::now();
-        let os_deadline = start + WINDOWS_OS_SHUTDOWN_BUDGET;
-
-        // 1. Clean up active magnet previews immediately.
-        let preview_ids: Vec<PreviewId> = self.previews.keys().copied().collect();
-        for pid in preview_ids {
-            self.cleanup_preview(pid);
-        }
-
-        // Remove temp dirs of any active "Add now" magnet fetches (their SQLite rows
-        // stay intact with no `torrent_metadata` row so next start resumes fetching).
-        for entry in self.torrents.values_mut() {
-            if !entry.record.has_metadata {
-                if let Some(hid) = entry.handle_id.take() {
-                    self.handle_to_torrent.remove(&hid);
-                    if let Some(ses) = self.session.as_mut() {
-                        let _ = ses.remove_torrent(hid, false);
-                    }
-                }
-                if let Some(td) = entry.temp_dir.take() {
-                    let _ = fs::remove_dir_all(&td);
-                }
-            }
-        }
-
-        // 2. Wait for in-flight `move_storage()` jobs (`pending_move_dir`) and
-        //    `prioritize_files()` disk round-trips so SQLite records the new folder
-        //    and shutdown saves updated file priorities.
-        if self.session.is_some()
-            && (self.pending_move_count() > 0 || !self.pending_file_prio_updates.is_empty())
+    fn wait_for_pending_moves_and_prios(&mut self, mode: ShutdownMode, os_deadline: Instant) {
+        if self.session.is_none()
+            || (self.pending_move_count() == 0 && self.pending_file_prio_updates.is_empty())
         {
-            let mut last_activity = Instant::now();
-            let prio_only_deadline = Instant::now() + Duration::from_secs(2);
-            while self.pending_move_count() > 0 || !self.pending_file_prio_updates.is_empty() {
-                if mode == ShutdownMode::OsShutdown && Instant::now() >= os_deadline {
-                    break;
-                }
-                if self.pending_move_count() == 0 && Instant::now() >= prio_only_deadline {
-                    break;
-                }
-                if last_activity.elapsed() >= NORMAL_QUIT_INACTIVITY_TIMEOUT {
-                    break;
-                }
-                let before_moves = self.pending_move_count();
-                let before_prios = self.pending_file_prio_updates.len();
-                self.drain_alerts();
-                if self.pending_move_count() != before_moves
-                    || self.pending_file_prio_updates.len() != before_prios
-                {
-                    last_activity = Instant::now();
-                } else {
-                    thread::sleep(Duration::from_millis(10));
-                }
+            return;
+        }
+        let mut last_activity = Instant::now();
+        let prio_only_deadline = Instant::now() + Duration::from_secs(2);
+        while self.pending_move_count() > 0 || !self.pending_file_prio_updates.is_empty() {
+            if mode == ShutdownMode::OsShutdown && Instant::now() >= os_deadline {
+                break;
+            }
+            if self.pending_move_count() == 0 && Instant::now() >= prio_only_deadline {
+                break;
+            }
+            if last_activity.elapsed() >= NORMAL_QUIT_INACTIVITY_TIMEOUT {
+                break;
+            }
+            let before_moves = self.pending_move_count();
+            let before_prios = self.pending_file_prio_updates.len();
+            self.drain_alerts();
+            if self.pending_move_count() != before_moves
+                || self.pending_file_prio_updates.len() != before_prios
+            {
+                last_activity = Instant::now();
+            } else {
+                thread::sleep(Duration::from_millis(10));
             }
         }
+    }
 
-        // Drain already-queued alerts first so stale earlier `SaveResumeData`
-        // notifications are accounted for before requesting shutdown saves.
-        self.drain_alerts();
-
-        let Some(mut ses) = self.session.take() else {
-            return;
-        };
-
-        // 3. Call `session.pause()` — NOT per-torrent `pause()`, so active torrents
-        //    keep `stop_reason == StopReason::None`!
+    fn flush_paused_session(
+        &mut self,
+        ses: &mut TorrentSession,
+        mode: ShutdownMode,
+        os_deadline: Instant,
+    ) {
+        // Call `session.pause()` — NOT per-torrent `pause()`, so active torrents
+        // keep `stop_reason == StopReason::None`!
         ses.pause_session();
 
-        // 4. Partition live, metadata-present, checked, non-MissingFiles torrents into
-        //    Priority 1 (`has_download_progress_to_save`) and Priority 2 (rest).
-        //    Skip `awaiting_initial_check` so an immediate quit with an unplugged drive
-        //    can never overwrite preserved `resume_data` with 0%.
+        // Partition live, metadata-present, checked, non-MissingFiles torrents into
+        // Priority 1 (`has_download_progress_to_save`) and Priority 2 (rest).
+        // Skip `awaiting_initial_check` so an immediate quit with an unplugged drive
+        // can never overwrite preserved `resume_data` with 0%.
         let mut priority_progress = Vec::new();
         let mut priority_other = Vec::new();
         for &id in &self.order {
@@ -3431,13 +3706,13 @@ impl WorkerEngine {
         }
 
         // Save Priority 1 (new download progress) first, then Priority 2 while time remains.
-        self.save_resume_batch(&mut ses, &priority_progress, mode, os_deadline);
+        self.save_resume_batch(ses, &priority_progress, mode, os_deadline);
         if mode == ShutdownMode::NormalQuit || Instant::now() < os_deadline {
-            self.save_resume_batch(&mut ses, &priority_other, mode, os_deadline);
+            self.save_resume_batch(ses, &priority_other, mode, os_deadline);
         }
 
-        // 5. Allow up to 2 s (capped by remaining OS deadline) for tracker `stopped` announces,
-        //    still applying any late `StorageMoved` alert so SQLite never misses a finished move.
+        // Allow up to 2 s (capped by remaining OS deadline) for tracker `stopped` announces,
+        // still applying any late `StorageMoved` alert so SQLite never misses a finished move.
         let tracker_wait = match mode {
             ShutdownMode::NormalQuit => self.opts.tracker_stop_wait,
             ShutdownMode::OsShutdown => self
@@ -3454,8 +3729,79 @@ impl WorkerEngine {
                 thread::sleep(Duration::from_millis(20));
             }
         }
+    }
 
-        drop(ses);
+    fn perform_prepare_os_shutdown(&mut self, os_deadline: Instant) {
+        if self.os_shutdown_prepared {
+            return;
+        }
+        self.wait_for_pending_moves_and_prios(ShutdownMode::OsShutdown, os_deadline);
+        self.drain_alerts();
+
+        if let Some(mut ses) = self.session.take() {
+            self.flush_paused_session(&mut ses, ShutdownMode::OsShutdown, os_deadline);
+            // Keep session alive so a cancelled Windows shutdown can resume cleanly.
+            self.session = Some(ses);
+        }
+        self.os_shutdown_prepared = true;
+    }
+
+    fn perform_recover_canceled_os_shutdown(&mut self) {
+        if !self.os_shutdown_prepared {
+            return;
+        }
+        self.os_shutdown_prepared = false;
+        if let Some(ses) = self.session.as_mut() {
+            ses.resume_session();
+            ses.post_torrent_updates();
+            self.status_update_in_flight = true;
+            self.last_update_post = Instant::now();
+        }
+        self.snapshots_dirty = true;
+        self.details_dirty = true;
+        self.publish_snapshots(true);
+    }
+
+    fn perform_shutdown(&mut self, mode: ShutdownMode, os_deadline: Instant) {
+        // 1. Clean up active magnet previews immediately.
+        let preview_ids: Vec<PreviewId> = self.previews.keys().copied().collect();
+        for pid in preview_ids {
+            self.cleanup_preview(pid);
+        }
+
+        // Remove temp dirs of any active "Add now" magnet fetches (their SQLite rows
+        // stay intact with no `torrent_metadata` row so next start resumes fetching).
+        for entry in self.torrents.values_mut() {
+            if !entry.record.has_metadata {
+                if let Some(hid) = entry.handle_id.take() {
+                    self.handle_to_torrent.remove(&hid);
+                    if let Some(ses) = self.session.as_mut() {
+                        let _ = ses.remove_torrent(hid, false);
+                    }
+                }
+                if let Some(td) = entry.temp_dir.take() {
+                    let _ = fs::remove_dir_all(&td);
+                }
+            }
+        }
+
+        if self.os_shutdown_prepared {
+            // `prepare_os_shutdown` already paused the session and flushed resume data.
+            if let Some(mut ses) = self.session.take() {
+                for alert in ses.pop_alerts() {
+                    self.handle_shutdown_move_alert(&alert);
+                }
+                drop(ses);
+            }
+        } else {
+            self.wait_for_pending_moves_and_prios(mode, os_deadline);
+            self.drain_alerts();
+            if let Some(mut ses) = self.session.take() {
+                self.flush_paused_session(&mut ses, mode, os_deadline);
+                drop(ses);
+            }
+        }
+
         let mut s = self.shared.lock().expect("shared mutex poisoned");
         s.session_active = false;
         s.listen_port = 0;
@@ -3565,20 +3911,67 @@ impl WorkerEngine {
     // Snapshots & helpers
     // -----------------------------------------------------------------------
 
-    fn publish_snapshots(&self) {
-        let mut rows = Vec::with_capacity(self.order.len());
-        for &id in &self.order {
-            let Some(entry) = self.torrents.get(&id) else {
-                continue;
-            };
-            rows.push(build_snapshot(entry));
+    fn is_torrent_active(&self, id: TorrentId) -> bool {
+        self.torrents.get(&id).is_some_and(|e| {
+            !e.record.deleting
+                && (!e.record.stop_reason.is_stopped()
+                    || e.awaiting_initial_check
+                    || e.paused_recheck_in_progress
+                    || e.pending_move_dir.is_some())
+        })
+    }
+
+    fn publish_snapshots(&mut self, force_details: bool) {
+        let now = Instant::now();
+        let rebuild_details = match self.selected_id {
+            None => self.last_published_details_id.is_some(),
+            Some(sel_id) => {
+                force_details
+                    || self.last_published_details_id != Some(sel_id)
+                    || (self.details_dirty
+                        && now.saturating_duration_since(self.last_details_refresh)
+                            >= DETAILS_REFRESH_INTERVAL)
+                    || (self.is_torrent_active(sel_id)
+                        && now.saturating_duration_since(self.last_details_refresh)
+                            >= ACTIVE_DETAILS_FALLBACK_INTERVAL)
+            }
+        };
+
+        let rebuild_rows = self.snapshots_dirty || force_details;
+        if !rebuild_rows && !rebuild_details {
+            return;
         }
 
-        let details = self.selected_id.and_then(|id| self.build_details(id));
+        let rows = rebuild_rows.then(|| {
+            let mut v = Vec::with_capacity(self.order.len());
+            for &id in &self.order {
+                if let Some(entry) = self.torrents.get(&id) {
+                    v.push(build_snapshot(entry));
+                }
+            }
+            v
+        });
+
+        let details = if rebuild_details {
+            self.last_details_refresh = now;
+            self.last_published_details_id = self.selected_id;
+            self.details_dirty = false;
+            Some(self.selected_id.and_then(|id| self.build_details(id)))
+        } else {
+            None
+        };
+
+        if rebuild_rows {
+            self.snapshots_dirty = false;
+        }
 
         let mut shared = self.shared.lock().expect("shared mutex poisoned");
-        shared.rows = rows;
-        shared.details = details;
+        if let Some(rows) = rows {
+            shared.rows = rows;
+        }
+        if let Some(details) = details {
+            shared.details = details;
+        }
     }
 
     fn build_details(&self, id: TorrentId) -> Option<TorrentDetails> {

@@ -409,47 +409,7 @@ impl TorrentSession {
     }
 
     pub fn status(&self, id: i64) -> Result<TorrentStatus, TorrentError> {
-        let st = self.inner.status(id)?;
-        Ok(TorrentStatus {
-            id: st.id,
-            name: st.name,
-            infohash_v1: st.infohash_v1,
-            infohash_v2: st.infohash_v2,
-            partfile_name: st.partfile_name,
-            save_path: PathBuf::from(st.save_path),
-            state: st.state,
-            progress: st.progress,
-            total_done: st.total_done,
-            total_wanted_done: st.total_wanted_done,
-            total_wanted: st.total_wanted,
-            num_pieces: st.num_pieces,
-            total_pieces: st.total_pieces,
-            piece_length: st.piece_length,
-            all_time_upload: st.all_time_upload,
-            all_time_download: st.all_time_download,
-            download_payload_rate: st.download_payload_rate,
-            upload_payload_rate: st.upload_payload_rate,
-            active_duration_secs: st.active_duration_secs,
-            finished_duration_secs: st.finished_duration_secs,
-            seeding_duration_secs: st.seeding_duration_secs,
-            num_seeds: st.num_seeds,
-            num_peers: st.num_peers,
-            list_seeds: st.list_seeds,
-            list_peers: st.list_peers,
-            queue_position: st.queue_position,
-            is_paused: st.is_paused,
-            is_auto_managed: st.is_auto_managed,
-            is_seeding: st.is_seeding,
-            is_finished: st.is_finished,
-            has_metadata: st.has_metadata,
-            is_private: st.is_private,
-            is_v2_or_hybrid: st.is_v2_or_hybrid,
-            pex_disabled: st.pex_disabled,
-            dht_disabled: st.dht_disabled,
-            lsd_disabled: st.lsd_disabled,
-            has_download_progress_to_save: st.has_download_progress_to_save,
-            error: st.error,
-        })
+        Ok(map_status_ffi(self.inner.status(id)?))
     }
 
     pub fn pause_session(&mut self) {
@@ -570,10 +530,14 @@ impl TorrentSession {
             .set_torrent_rate_limits(id, download_bps, upload_bps)?)
     }
 
-    pub fn pop_alerts(&mut self) -> Vec<TorrentAlert> {
-        self.inner
-            .pin_mut()
-            .pop_alerts()
+    pub fn post_torrent_updates(&self) {
+        self.inner.post_torrent_updates();
+    }
+
+    pub fn pop_alerts_with_updates(&mut self) -> (Vec<TorrentAlert>, Vec<TorrentStatus>, bool) {
+        let batch = self.inner.pin_mut().pop_alerts_batch();
+        let alerts = batch
+            .alerts
             .into_iter()
             .map(|a| TorrentAlert {
                 kind: a.kind,
@@ -584,7 +548,60 @@ impl TorrentSession {
                 message: a.message,
                 payload: a.payload,
             })
-            .collect()
+            .collect();
+        let statuses = batch
+            .status_updates
+            .into_iter()
+            .map(map_status_ffi)
+            .collect();
+        (alerts, statuses, batch.has_state_update)
+    }
+
+    pub fn pop_alerts(&mut self) -> Vec<TorrentAlert> {
+        self.pop_alerts_with_updates().0
+    }
+}
+
+fn map_status_ffi(st: bridge::TorrentStatusFfi) -> TorrentStatus {
+    TorrentStatus {
+        id: st.id,
+        name: st.name,
+        infohash_v1: st.infohash_v1,
+        infohash_v2: st.infohash_v2,
+        partfile_name: st.partfile_name,
+        save_path: PathBuf::from(st.save_path),
+        state: st.state,
+        progress: st.progress,
+        total_done: st.total_done,
+        total_wanted_done: st.total_wanted_done,
+        total_wanted: st.total_wanted,
+        num_pieces: st.num_pieces,
+        total_pieces: st.total_pieces,
+        piece_length: st.piece_length,
+        all_time_upload: st.all_time_upload,
+        all_time_download: st.all_time_download,
+        download_payload_rate: st.download_payload_rate,
+        upload_payload_rate: st.upload_payload_rate,
+        active_duration_secs: st.active_duration_secs,
+        finished_duration_secs: st.finished_duration_secs,
+        seeding_duration_secs: st.seeding_duration_secs,
+        num_seeds: st.num_seeds,
+        num_peers: st.num_peers,
+        list_seeds: st.list_seeds,
+        list_peers: st.list_peers,
+        queue_position: st.queue_position,
+        is_paused: st.is_paused,
+        is_auto_managed: st.is_auto_managed,
+        is_seeding: st.is_seeding,
+        is_finished: st.is_finished,
+        has_metadata: st.has_metadata,
+        is_private: st.is_private,
+        is_v2_or_hybrid: st.is_v2_or_hybrid,
+        pex_disabled: st.pex_disabled,
+        dht_disabled: st.dht_disabled,
+        lsd_disabled: st.lsd_disabled,
+        has_download_progress_to_save: st.has_download_progress_to_save,
+        error: st.error,
     }
 }
 

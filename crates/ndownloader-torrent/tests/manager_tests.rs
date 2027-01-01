@@ -2334,3 +2334,152 @@ fn removed_magnet_tracker_raised_ratio_partial_seed_time_and_keep_files_partfile
     leecher.shutdown(ShutdownMode::NormalQuit);
     seeder.shutdown(ShutdownMode::NormalQuit);
 }
+
+#[test]
+fn reversible_os_shutdown_resumes_and_completes_byte_exact() {
+    let tmp = TempDir::new().unwrap();
+    let seed_dir = tmp.path().join("seed");
+    let dl_dir = tmp.path().join("dl");
+    fs::create_dir_all(&seed_dir).unwrap();
+    fs::create_dir_all(&dl_dir).unwrap();
+
+    let payload = pattern_bytes(2 * 1024 * 1024, 91);
+    fs::write(seed_dir.join("os_shut.bin"), &payload).unwrap();
+    let torrent = create_torrent_bytes(
+        &seed_dir.join("os_shut.bin"),
+        32 * 1024,
+        TorrentFormat::V1Only,
+        false,
+    )
+    .unwrap();
+
+    let (seeder, _) = open_loopback_manager(tmp.path(), "seeder_os");
+    let mut sreq = AddTorrentRequest::new(torrent.clone(), &seed_dir);
+    sreq.max_ratio = Some(10.0);
+    let sid = seeder.add_torrent_bytes(sreq).unwrap();
+    wait_until(Duration::from_secs(15), "seeder_os ready", || {
+        seeder.refresh_now();
+        snap_of(&seeder, sid).filter(|s| s.ready_to_open)
+    });
+
+    let (leecher, leecher_data) = open_loopback_manager(tmp.path(), "leecher_os");
+    let lid = leecher
+        .add_torrent_bytes(AddTorrentRequest::new(torrent, &dl_dir))
+        .unwrap();
+    // Throttle briefly so we catch a mid-download snapshot before prepare_os_shutdown.
+    leecher.set_torrent_rate_limits(lid, 256 * 1024, 0).unwrap();
+    leecher
+        .connect_peer(lid, "127.0.0.1", seeder.listen_port())
+        .unwrap();
+
+    wait_until(Duration::from_secs(15), "partway downloaded", || {
+        leecher.refresh_now();
+        snap_of(&leecher, lid)
+            .filter(|s| s.total_done >= 128 * 1024 && s.total_done < payload.len() as u64)
+    });
+
+    // Simulate Windows WM_QUERYENDSESSION: reversible pause + flush inside 20 s deadline.
+    leecher.prepare_os_shutdown(Instant::now() + Duration::from_secs(20));
+    assert!(
+        leecher.is_session_active(),
+        "prepare_os_shutdown must keep the libtorrent session alive for recovery"
+    );
+    assert!(
+        open_store(&leecher_data)
+            .load_resume_data(lid)
+            .unwrap()
+            .is_some(),
+        "prepare_os_shutdown must flush resume_data to SQLite"
+    );
+
+    // Simulate Windows WM_ENDSESSION(wParam = 0): user cancelled shutdown!
+    leecher.recover_canceled_os_shutdown();
+    leecher.set_torrent_rate_limits(lid, 0, 0).unwrap();
+    leecher
+        .connect_peer(lid, "127.0.0.1", seeder.listen_port())
+        .unwrap();
+
+    wait_until(
+        Duration::from_secs(25),
+        "finished byte-exact after canceled OS shutdown",
+        || {
+            leecher.refresh_now();
+            snap_of(&leecher, lid)
+                .filter(|s| s.ready_to_open && s.total_done == payload.len() as u64)
+        },
+    );
+    assert_eq!(fs::read(dl_dir.join("os_shut.bin")).unwrap(), payload);
+
+    // Also verify prepare_os_shutdown followed by final shutdown exits cleanly.
+    leecher.prepare_os_shutdown(Instant::now() + Duration::from_secs(20));
+    leecher.shutdown(ShutdownMode::OsShutdown);
+    seeder.shutdown(ShutdownMode::NormalQuit);
+}
+
+#[test]
+fn two_hundred_paused_torrents_stay_responsive_with_low_idle_cpu() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src200");
+    let dl_dir = tmp.path().join("dl200");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dl_dir).unwrap();
+
+    let (mgr, _) = open_loopback_manager(tmp.path(), "idle200");
+    for i in 0..200u32 {
+        let p = src_dir.join(format!("item_{i:03}.bin"));
+        let mut bytes = vec![0u8; 4096];
+        bytes[..4].copy_from_slice(&i.to_le_bytes());
+        fs::write(&p, &bytes).unwrap();
+        let torrent = create_torrent_bytes(&p, 16 * 1024, TorrentFormat::V1Only, false).unwrap();
+        let mut req = AddTorrentRequest::new(torrent, &dl_dir);
+        req.start_paused = true;
+        mgr.add_torrent_bytes(req).unwrap();
+    }
+
+    // Let initial status updates and initial resume saves finish cleanly.
+    let settle_end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < settle_end {
+        mgr.refresh_now();
+        let rows = mgr.snapshot();
+        if rows.len() == 200 && rows.iter().all(|r| r.state == TorrentState::Paused) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(mgr.snapshot().len(), 200);
+    // Allow any trailing initial save_resume_data alerts to drain before sampling idle CPU.
+    thread::sleep(Duration::from_millis(400));
+
+    // Measure process CPU over 2 seconds of idle time on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        let read_cpu_ticks = || -> Option<u64> {
+            let text = fs::read_to_string("/proc/self/stat").ok()?;
+            let after_comm = text.rsplit_once(')')?.1;
+            let fields: Vec<&str> = after_comm.split_whitespace().collect();
+            let utime: u64 = fields.get(11)?.parse().ok()?;
+            let stime: u64 = fields.get(12)?.parse().ok()?;
+            Some(utime + stime)
+        };
+        let t0 = read_cpu_ticks();
+        let wall0 = Instant::now();
+        thread::sleep(Duration::from_secs(2));
+        let wall = wall0.elapsed().as_secs_f64();
+        if let (Some(c0), Some(c1)) = (t0, read_cpu_ticks()) {
+            // Linux USER_HZ is 100 ticks/sec.
+            let cpu_secs = c1.saturating_sub(c0) as f64 / 100.0;
+            let pct = (cpu_secs / wall) * 100.0;
+            eprintln!(
+                "idle 200 paused torrents CPU: {pct:.2}% ({cpu_secs:.3}s CPU over {wall:.2}s wall)"
+            );
+            // Other tests may run in parallel unless run solo, so keep assertion generous here
+            // and verify solo with `--test-threads=1`.
+            assert!(
+                pct < 50.0,
+                "idle CPU unexpectedly high ({pct:.2}%) with 200 paused torrents"
+            );
+        }
+    }
+
+    mgr.shutdown(ShutdownMode::NormalQuit);
+}

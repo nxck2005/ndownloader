@@ -3,6 +3,8 @@
 use ndownloader_core::filename::resolve_filename;
 use ndownloader_core::store::home_dir;
 use ndownloader_core::{DownloadId, DownloadSnapshot, DownloadState};
+use ndownloader_torrent::manager::{TorrentSnapshot, TorrentState};
+use ndownloader_torrent::store::TorrentId;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{MAIN_SEPARATOR, Path};
 use std::time::{Duration, Instant};
@@ -83,6 +85,26 @@ pub fn human_duration_secs(total_secs: u64) -> String {
         format!("{m} min")
     } else {
         format!("{s} s")
+    }
+}
+
+/// Persistent share ratio formatted safely (`0.00` for NaN/negative/zero).
+pub fn human_ratio(ratio: f64) -> String {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        "0.00".to_string()
+    } else {
+        format!("{ratio:.2}")
+    }
+}
+
+/// Whole percentage in `0..=100` from a `[0.0, 1.0]` fraction, avoiding `f32`
+/// truncation (`0.64_f32` -> `64`, not `63`) while never rounding `< 1.0` up to `100`.
+pub fn format_percent(frac: f64) -> u32 {
+    let f = clamp_fraction(frac);
+    if f >= 1.0 {
+        100
+    } else {
+        ((f * 100.0).round() as u32).min(99)
     }
 }
 
@@ -290,6 +312,72 @@ impl RateTracker {
     }
 }
 
+/// Steady 5 s down/up speeds and 30 s ETA per torrent, reusing [`Rate`].
+#[derive(Default)]
+pub struct TorrentRateTracker {
+    down: HashMap<TorrentId, Rate>,
+    up: HashMap<TorrentId, Rate>,
+    fallback_down: HashMap<TorrentId, f64>,
+    fallback_up: HashMap<TorrentId, f64>,
+}
+
+impl TorrentRateTracker {
+    pub fn update(&mut self, rows: &[TorrentSnapshot], now: Instant) {
+        let mut live_down = HashSet::with_capacity(rows.len());
+        let mut live_up = HashSet::with_capacity(rows.len());
+        for row in rows {
+            if row.state == TorrentState::Downloading {
+                live_down.insert(row.id);
+                self.down
+                    .entry(row.id)
+                    .or_default()
+                    .sample(row.all_time_download, now);
+                self.fallback_down
+                    .insert(row.id, row.download_rate_bps as f64);
+            }
+            if matches!(row.state, TorrentState::Downloading | TorrentState::Seeding) {
+                live_up.insert(row.id);
+                self.up
+                    .entry(row.id)
+                    .or_default()
+                    .sample(row.all_time_upload, now);
+                self.fallback_up.insert(row.id, row.upload_rate_bps as f64);
+            }
+        }
+        self.down.retain(|id, _| live_down.contains(id));
+        self.fallback_down.retain(|id, _| live_down.contains(id));
+        self.up.retain(|id, _| live_up.contains(id));
+        self.fallback_up.retain(|id, _| live_up.contains(id));
+    }
+
+    pub fn down_speed_of(&self, id: TorrentId) -> f64 {
+        let smoothed = self.down.get(&id).map_or(0.0, |r| r.speed);
+        if smoothed > 0.0 {
+            smoothed
+        } else {
+            self.fallback_down.get(&id).copied().unwrap_or(0.0)
+        }
+    }
+
+    pub fn eta_speed_of(&self, id: TorrentId) -> f64 {
+        let smoothed = self.down.get(&id).map_or(0.0, |r| r.eta_speed);
+        if smoothed > 0.0 {
+            smoothed
+        } else {
+            self.fallback_down.get(&id).copied().unwrap_or(0.0)
+        }
+    }
+
+    pub fn up_speed_of(&self, id: TorrentId) -> f64 {
+        let smoothed = self.up.get(&id).map_or(0.0, |r| r.speed);
+        if smoothed > 0.0 {
+            smoothed
+        } else {
+            self.fallback_up.get(&id).copied().unwrap_or(0.0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +478,69 @@ mod tests {
 
         snap.request.suggested_filename = None;
         assert_eq!(display_name(&snap), "https://example.com/setup.zip");
+    }
+
+    #[test]
+    fn human_ratio_and_torrent_rate_tracker_guard_edge_cases() {
+        assert_eq!(human_ratio(f64::NAN), "0.00");
+        assert_eq!(human_ratio(f64::INFINITY), "0.00");
+        assert_eq!(human_ratio(-0.5), "0.00");
+        assert_eq!(human_ratio(0.0), "0.00");
+        assert_eq!(human_ratio(1.256), "1.26");
+        assert_eq!(format_percent(f64::NAN), 0);
+        assert_eq!(format_percent(0.64_f32 as f64), 64);
+        assert_eq!(format_percent(0.999), 99);
+        assert_eq!(format_percent(1.0), 100);
+
+        let mut tracker = TorrentRateTracker::default();
+        let t0 = Instant::now();
+        let mut row = TorrentSnapshot {
+            id: TorrentId(1),
+            name: "test".into(),
+            infohash_v1: None,
+            infohash_v2: None,
+            save_dir: std::path::PathBuf::from("/tmp"),
+            state: TorrentState::Downloading,
+            stop_reason: ndownloader_torrent::store::StopReason::None,
+            ignore_seeding_limits: false,
+            progress: 0.2,
+            total_done: 0,
+            total_wanted_done: 0,
+            total_wanted: 10_000_000,
+            all_time_upload: 0,
+            all_time_download: 0,
+            share_ratio: 0.0,
+            download_rate_bps: 500_000,
+            upload_rate_bps: 100_000,
+            active_duration_secs: 0,
+            finished_duration_secs: 0,
+            seeding_duration_secs: 0,
+            num_seeds: 1,
+            num_peers: 1,
+            list_seeds: 1,
+            list_peers: 1,
+            num_pieces: 0,
+            total_pieces: 10,
+            is_private: false,
+            pex_disabled: false,
+            dht_disabled: false,
+            lsd_disabled: false,
+            has_metadata: true,
+            ready_to_open: false,
+            max_ratio: None,
+            max_seed_minutes: None,
+            added_at_ms: 0,
+            error: None,
+        };
+        tracker.update(std::slice::from_ref(&row), t0);
+        assert_eq!(tracker.down_speed_of(TorrentId(1)), 500_000.0);
+        assert_eq!(tracker.up_speed_of(TorrentId(1)), 100_000.0);
+
+        row.state = TorrentState::Paused;
+        row.download_rate_bps = 0;
+        row.upload_rate_bps = 0;
+        tracker.update(&[row], t0 + Duration::from_secs(2));
+        assert_eq!(tracker.down_speed_of(TorrentId(1)), 0.0);
+        assert_eq!(tracker.up_speed_of(TorrentId(1)), 0.0);
     }
 }

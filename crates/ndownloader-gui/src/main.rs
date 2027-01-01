@@ -13,6 +13,10 @@ mod grabber_view;
 mod inspector;
 mod ipc_server;
 mod settings_view;
+mod torrent_backend;
+mod torrent_dialogs;
+mod torrent_inspector;
+mod torrents_view;
 mod tray;
 mod ui;
 mod updater;
@@ -23,27 +27,38 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Pixels, TaskExt as _, TitlebarOptions, WindowBounds,
     WindowDecorations, WindowOptions, point, px, size,
 };
-use ipc_server::start_ipc_server;
+use ipc_server::{IpcShutdownState, start_ipc_server};
 use ndownloader_core::client::{ClientOptions, build_client};
+use ndownloader_core::file::SpaceReservations;
 use ndownloader_core::grabber::LinkGrabber;
 use ndownloader_core::manager::{Manager, ManagerOptions};
 use ndownloader_core::store::{Store, default_data_dir};
 use ndownloader_core::{DownloadId, DownloadState};
 use ndownloader_ipc::IpcRequest;
 use ndownloader_ipc::transport::{IPC_PATH_ENV, local_endpoint, send_local_request};
+use ndownloader_torrent::manager::{
+    ProtectedPathsFn, ShutdownMode, TorrentManager, TorrentManagerOptions,
+};
+use ndownloader_torrent::store::TorrentStore;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio_util::sync::CancellationToken;
+use torrent_backend::TorrentBackend;
 use tray::{
     SingleInstanceLock, TrayHandle, WINDOWS_OS_SHUTDOWN_BUDGET, install_windows_shutdown_hook,
 };
 use updater::Updater;
 
-/// Coordinates pausing/flushing the download queue during Windows
-/// `WM_QUERYENDSESSION`, recovering cleanly if the user cancels shutdown
-/// (`WM_ENDSESSION` with `wParam == 0`), and running final app exit cleanup.
+/// Coordinates pausing/flushing both HTTP downloads and BitTorrent sessions
+/// during Windows `WM_QUERYENDSESSION`, recovering cleanly if the user cancels
+/// shutdown (`WM_ENDSESSION` with `wParam == 0`), and running final app exit
+/// cleanup while keeping IPC open in shutting-down mode.
 struct ShutdownController {
     manager: Manager,
+    torrent_manager: Option<TorrentManager>,
+    ipc_state: Arc<IpcShutdownState>,
     runtime: Arc<tokio::runtime::Runtime>,
     state: Mutex<ShutdownState>,
 }
@@ -58,11 +73,15 @@ struct ShutdownState {
 impl ShutdownController {
     fn new(
         manager: Manager,
+        torrent_manager: Option<TorrentManager>,
+        ipc_state: Arc<IpcShutdownState>,
         runtime: Arc<tokio::runtime::Runtime>,
         queue_cancel: CancellationToken,
     ) -> Self {
         Self {
             manager,
+            torrent_manager,
+            ipc_state,
             runtime,
             state: Mutex::new(ShutdownState {
                 queue_cancel,
@@ -89,10 +108,17 @@ impl ShutdownController {
             st.os_shutdown_active = true;
             st.queue_cancel.clone()
         };
+        // Share ONE fixed ~20 s deadline across HTTP pause/flush AND torrent resume saves.
+        let os_deadline = Instant::now() + WINDOWS_OS_SHUTDOWN_BUDGET;
+        self.ipc_state.begin_shutdown();
         cancel.cancel();
-        let _ = self.runtime.block_on(async {
-            tokio::time::timeout(WINDOWS_OS_SHUTDOWN_BUDGET, self.manager.wait()).await
-        });
+        let http_rem = os_deadline.saturating_duration_since(Instant::now());
+        let _ = self
+            .runtime
+            .block_on(async { tokio::time::timeout(http_rem, self.manager.wait()).await });
+        if let Some(tm) = &self.torrent_manager {
+            tm.prepare_os_shutdown(os_deadline);
+        }
     }
 
     fn recover_canceled_os_shutdown(&self) {
@@ -128,24 +154,38 @@ impl ShutdownController {
         }
         let _guard = self.runtime.enter();
         self.manager.start(fresh_cancel);
+        if let Some(tm) = &self.torrent_manager {
+            tm.recover_canceled_os_shutdown();
+        }
+        self.ipc_state.cancel_shutdown();
     }
 
     fn finish_normal_quit(&self, grabber: &LinkGrabber, app_cancel: &CancellationToken) {
+        // Enter IPC shutting-down mode BEFORE saving so any second launch during
+        // long torrent saves gets `Accepted` and schedules a clean reopen on exit.
+        self.ipc_state.begin_shutdown();
         grabber.cancel_probes();
-        app_cancel.cancel();
-        let cancel = {
+        let (was_os_shutdown, cancel) = {
             let mut st = self.state.lock().expect("shutdown mutex poisoned");
             if st.final_shutdown_done {
                 return;
             }
             st.final_shutdown_done = true;
-            if st.os_shutdown_active {
-                return;
-            }
-            st.queue_cancel.clone()
+            (st.os_shutdown_active, st.queue_cancel.clone())
         };
-        cancel.cancel();
-        let _ = self.runtime.block_on(self.manager.wait());
+        if !was_os_shutdown {
+            cancel.cancel();
+            let _ = self.runtime.block_on(self.manager.wait());
+        }
+        if let Some(tm) = &self.torrent_manager {
+            let mode = if was_os_shutdown {
+                ShutdownMode::OsShutdown
+            } else {
+                ShutdownMode::NormalQuit
+            };
+            tm.shutdown(mode);
+        }
+        app_cancel.cancel();
     }
 }
 
@@ -205,6 +245,8 @@ fn main() {
     })
     .expect("failed to build HTTP client");
 
+    let space = SpaceReservations::new();
+
     let mut manager_opts = ManagerOptions::with_store(store.clone());
     manager_opts.max_active = settings.max_active;
     manager_opts.default_threads = settings.threads_per_download;
@@ -214,17 +256,54 @@ fn main() {
     manager_opts.per_host = settings.threads_per_download;
     manager_opts.global_speed_limit_bps = settings.global_speed_limit_bps;
     manager_opts.client = Some(client);
+    manager_opts.space = Some(space.clone());
 
     let manager = Manager::new(manager_opts).expect("failed to initialize download manager");
     let grabber = LinkGrabber::new(manager.clone());
+
+    // Open `torrents.sqlite` lazily; if it fails to open, keep HTTP working and
+    // show a sticky warning banner in the UI.
+    let torrent_db_path = data_dir.join("torrents").join("torrents.sqlite");
+    let protected_http_paths: ProtectedPathsFn = {
+        let http_store = store.clone();
+        Arc::new(move || {
+            let mut paths = HashSet::new();
+            if let Ok(rows) = http_store.load_all() {
+                for r in rows {
+                    if let Some(p) = r.final_path {
+                        paths.insert(p);
+                    }
+                    if let Some(p) = r.part_path {
+                        paths.insert(p);
+                    }
+                }
+            }
+            paths
+        })
+    };
+    let (torrent_manager, torrent_init_error) =
+        match TorrentStore::open(&torrent_db_path).and_then(|tstore| {
+            let mut topts = TorrentManagerOptions::new(tstore, &data_dir, space.clone());
+            topts.protected_paths = Some(protected_http_paths);
+            TorrentManager::new(topts)
+        }) {
+            Ok(tm) => (Some(tm), None),
+            Err(err) => {
+                let msg = format!("Torrents could not start ({err}); HTTP downloads still work.");
+                eprintln!("ndownloader: {msg}");
+                (None, Some(msg))
+            }
+        };
+
     // `app_cancel` only fires on final process exit (never during a reversible
     // Windows `WM_QUERYENDSESSION`), so IPC and the updater survive cancelled shutdowns.
     let app_cancel = CancellationToken::new();
     let queue_cancel = CancellationToken::new();
+    let ipc_state = Arc::new(IpcShutdownState::new());
     let (ipc_inbox, _ipc_guard) = {
         let _guard = runtime.enter();
         manager.start(queue_cancel.clone());
-        match start_ipc_server(ipc_endpoint, app_cancel.clone()) {
+        match start_ipc_server(ipc_endpoint, app_cancel.clone(), Arc::clone(&ipc_state)) {
             Ok((inbox, guard)) => (Some(inbox), Some(guard)),
             Err(err) => {
                 eprintln!("ndownloader: failed to start local IPC server: {err}");
@@ -236,6 +315,8 @@ fn main() {
     let updater = Updater::for_installed_app(&data_dir, app_cancel.clone());
     let shutdown = Arc::new(ShutdownController::new(
         manager.clone(),
+        torrent_manager.clone(),
+        Arc::clone(&ipc_state),
         Arc::clone(&runtime),
         queue_cancel,
     ));
@@ -251,9 +332,16 @@ fn main() {
     let updater_gui = updater.clone();
     let manager_gui = manager.clone();
     let grabber_gui = grabber.clone();
+    let grabber_quit = grabber.clone();
+    let shutdown_quit = Arc::clone(&shutdown);
+    let app_cancel_quit = app_cancel.clone();
     let rt_handle_gui = runtime.handle().clone();
     let store_gui = store.clone();
     let settings_gui = settings.clone();
+    let torrent_backend_gui: Option<Arc<dyn TorrentBackend>> = torrent_manager
+        .clone()
+        .map(|tm| Arc::new(tm) as Arc<dyn TorrentBackend>);
+    let mut torrent_err_slot = torrent_init_error;
     let mut ipc_inbox_slot = ipc_inbox;
 
     gpui_kit::application()
@@ -262,6 +350,19 @@ fn main() {
             gpui_kit::init(cx);
             ui::load_fonts(cx);
             ui::apply_theme(settings_gui.theme, cx);
+
+            // Flush HTTP + Torrents before the live platform window closes on normal quit.
+            let s_quit = Arc::clone(&shutdown_quit);
+            let g_quit = grabber_quit.clone();
+            let c_quit = app_cancel_quit.clone();
+            cx.on_app_quit(move |cx| {
+                let s = Arc::clone(&s_quit);
+                let g = g_quit.clone();
+                let c = c_quit.clone();
+                cx.background_executor()
+                    .spawn(async move { s.finish_normal_quit(&g, &c) })
+            })
+            .detach();
 
             // Spawn the system tray inside the UI event loop so macOS AppKit
             // NSStatusItem initializes on the main thread after NSApplication starts.
@@ -274,6 +375,8 @@ fn main() {
             let settings_win = settings_gui.clone();
             let ipc_win = ipc_inbox_slot.take();
             let updater_win = updater_gui.clone();
+            let torrent_backend_win = torrent_backend_gui.clone();
+            let torrent_err_win = torrent_err_slot.take();
             let os_shutdown_win = Arc::clone(&shutdown_for_os);
             let os_recover_win = Arc::clone(&recover_for_os);
             gpui_kit::open_window(
@@ -304,6 +407,7 @@ fn main() {
                             cx,
                         );
                         shell.updater = updater_win;
+                        shell.attach_torrents(torrent_backend_win, torrent_err_win, cx);
                         shell
                     })
                 },
@@ -311,20 +415,28 @@ fn main() {
             .detach_and_log_err(cx);
         });
 
-    // Clean shutdown: drop IPC socket, stop grabber probes, cancel transfers, flush SQLite.
-    drop(_ipc_guard);
+    // Idempotent fallback if event loop exited without firing `on_app_quit`.
+    // Keep `_ipc_guard` alive until saving completes so `ShowWindow` sets `reopen_on_exit`.
     shutdown.finish_normal_quit(&grabber, &app_cancel);
+    drop(_ipc_guard);
     let should_install = updater.is_some() && store.load_settings().is_ok_and(|s| s.auto_update);
-    // Release SQLite, the Tokio runtime, and the single-instance lock before
-    // launching the installer so it can replace and restart the app cleanly.
+    let reopen_requested = ipc_state.take_reopen_on_exit();
+    // Release SQLite, libtorrent, the Tokio runtime, and the single-instance lock
+    // before launching the installer or re-spawning the app cleanly.
     drop(shutdown);
+    drop(torrent_manager);
     drop(grabber);
     drop(manager);
     drop(store);
     drop(runtime);
     drop(_instance_lock);
     if should_install && let Some(updater) = updater {
+        if reopen_requested {
+            updater.reopen_after_install();
+        }
         updater.install();
+    } else if reopen_requested && let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).spawn();
     }
 }
 
@@ -457,12 +569,19 @@ mod shutdown_tests {
         let queue_cancel = CancellationToken::new();
         let endpoint = local_endpoint(dir.path());
 
+        let ipc_state = Arc::new(IpcShutdownState::new());
         let (_inbox, _ipc_guard) = {
             let _guard = runtime.enter();
             manager.start(queue_cancel.clone());
-            start_ipc_server(endpoint.clone(), app_cancel.clone()).unwrap()
+            start_ipc_server(endpoint.clone(), app_cancel.clone(), Arc::clone(&ipc_state)).unwrap()
         };
-        let shutdown = ShutdownController::new(manager.clone(), Arc::clone(&runtime), queue_cancel);
+        let shutdown = ShutdownController::new(
+            manager.clone(),
+            None,
+            ipc_state,
+            Arc::clone(&runtime),
+            queue_cancel,
+        );
 
         let mut opts1 = AddOptions::new(
             RequestSpec::new(format!("http://127.0.0.1:{port}/one.bin")),
@@ -603,7 +722,13 @@ mod shutdown_tests {
             let _guard = runtime.enter();
             manager.start(queue_cancel.clone());
         }
-        let shutdown = ShutdownController::new(manager.clone(), Arc::clone(&runtime), queue_cancel);
+        let shutdown = ShutdownController::new(
+            manager.clone(),
+            None,
+            Arc::new(IpcShutdownState::new()),
+            Arc::clone(&runtime),
+            queue_cancel,
+        );
 
         // First finish one download so we can verify recovery never retries a Done row.
         let done_id = manager
@@ -704,5 +829,206 @@ mod shutdown_tests {
         shutdown.finish_normal_quit(&grabber, &app_cancel);
         nr_stop.store(true, Ordering::Relaxed);
         done_stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn shutdown_controller_shared_budget_recovers_http_and_real_libtorrent_together() {
+        use ndownloader_torrent::TorrentFormat;
+        use ndownloader_torrent::create_torrent_bytes;
+        use ndownloader_torrent::manager::{AddTorrentRequest, TorrentState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let http_data: Vec<u8> = (0..128 * 1024)
+            .map(|i| ((i * 19 + 3) & 0xff) as u8)
+            .collect();
+        let hold = Arc::new(AtomicBool::new(true));
+        let (http_port, srv_stop) =
+            start_test_http_server(http_data.clone(), Arc::clone(&hold), true);
+
+        // Prepare a real loopback torrent seeder + leecher.
+        let seed_dir = dir.path().join("seed");
+        let torrent_dl_dir = dir.path().join("torrent_dl");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        std::fs::create_dir_all(&torrent_dl_dir).unwrap();
+        let torrent_payload: Vec<u8> = (0..2 * 1024 * 1024)
+            .map(|i| ((i * 37 + 11) & 0xff) as u8)
+            .collect();
+        std::fs::write(seed_dir.join("combo.bin"), &torrent_payload).unwrap();
+        let torrent_bytes = create_torrent_bytes(
+            &seed_dir.join("combo.bin"),
+            32 * 1024,
+            TorrentFormat::V1Only,
+            false,
+        )
+        .unwrap();
+
+        let seeder_store = TorrentStore::open(&dir.path().join("seeder/torrents.sqlite")).unwrap();
+        let seeder = TorrentManager::new(TorrentManagerOptions::loopback(
+            seeder_store,
+            dir.path().join("seeder/previews"),
+            SpaceReservations::new(),
+        ))
+        .unwrap();
+        let mut sreq = AddTorrentRequest::new(torrent_bytes.clone(), &seed_dir);
+        sreq.max_ratio = Some(10.0);
+        let sid = seeder.add_torrent_bytes(sreq).unwrap();
+        let seed_wait = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < seed_wait {
+            seeder.refresh_now();
+            if seeder
+                .snapshot()
+                .iter()
+                .any(|r| r.id == sid && r.ready_to_open)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let space = SpaceReservations::new();
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let http_store = Store::open_in_memory().unwrap();
+        let mut http_opts = ManagerOptions::with_store(http_store);
+        http_opts.space = Some(space.clone());
+        let http_manager = Manager::new(http_opts).unwrap();
+        let grabber = LinkGrabber::new(http_manager.clone());
+
+        let leech_db = dir.path().join("leecher/torrents.sqlite");
+        let leech_store = TorrentStore::open(&leech_db).unwrap();
+        let torrent_manager = TorrentManager::new(TorrentManagerOptions::loopback(
+            leech_store.clone(),
+            dir.path().join("leecher/previews"),
+            space,
+        ))
+        .unwrap();
+
+        let app_cancel = CancellationToken::new();
+        let queue_cancel = CancellationToken::new();
+        let ipc_state = Arc::new(IpcShutdownState::new());
+        let endpoint = local_endpoint(dir.path());
+        let (_inbox, _ipc_guard) = {
+            let _g = runtime.enter();
+            http_manager.start(queue_cancel.clone());
+            start_ipc_server(endpoint.clone(), app_cancel.clone(), Arc::clone(&ipc_state)).unwrap()
+        };
+
+        let shutdown = ShutdownController::new(
+            http_manager.clone(),
+            Some(torrent_manager.clone()),
+            Arc::clone(&ipc_state),
+            Arc::clone(&runtime),
+            queue_cancel,
+        );
+
+        // Start BOTH an HTTP download and a throttled torrent download.
+        let mut h_opts = AddOptions::new(
+            RequestSpec::new(format!("http://127.0.0.1:{http_port}/combo_http.bin")),
+            dir.path().to_path_buf(),
+        );
+        h_opts.threads = Some(2);
+        h_opts.chunk_size_override = Some(64 * 1024);
+        let hid = http_manager.add(h_opts).unwrap();
+
+        let tid = torrent_manager
+            .add_torrent_bytes(AddTorrentRequest::new(torrent_bytes, &torrent_dl_dir))
+            .unwrap();
+        torrent_manager
+            .set_torrent_rate_limits(tid, 256 * 1024, 0)
+            .unwrap();
+        torrent_manager
+            .connect_peer(tid, "127.0.0.1", seeder.listen_port())
+            .unwrap();
+
+        let mid_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < mid_deadline {
+            torrent_manager.refresh_now();
+            let http_moving = http_manager
+                .snapshot()
+                .iter()
+                .any(|r| r.id == hid && r.state == DownloadState::Running && r.progress.done > 0);
+            let torrent_moving = torrent_manager.snapshot().iter().any(|r| {
+                r.id == tid
+                    && r.total_done >= 128 * 1024
+                    && r.total_done < torrent_payload.len() as u64
+            });
+            if http_moving && torrent_moving {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Simulate Windows WM_QUERYENDSESSION sharing one 20 s deadline across HTTP + Torrents.
+        let t0 = Instant::now();
+        shutdown.prepare_os_shutdown();
+        assert!(
+            t0.elapsed() < WINDOWS_OS_SHUTDOWN_BUDGET,
+            "combined HTTP+torrent prepare_os_shutdown must finish within shared 20 s budget"
+        );
+        assert_eq!(
+            http_manager
+                .snapshot()
+                .iter()
+                .find(|r| r.id == hid)
+                .unwrap()
+                .state,
+            DownloadState::Paused
+        );
+        assert!(torrent_manager.is_session_active());
+        assert!(leech_store.load_resume_data(tid).unwrap().is_some());
+        assert!(ipc_state.is_shutting_down());
+
+        // Simulate cancelled Windows shutdown (WM_ENDSESSION wParam = 0): both recover and finish!
+        hold.store(false, Ordering::Relaxed);
+        shutdown.recover_canceled_os_shutdown();
+        assert!(!ipc_state.is_shutting_down());
+        torrent_manager.set_torrent_rate_limits(tid, 0, 0).unwrap();
+        torrent_manager
+            .connect_peer(tid, "127.0.0.1", seeder.listen_port())
+            .unwrap();
+
+        let finish_deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < finish_deadline {
+            torrent_manager.refresh_now();
+            let http_done = http_manager
+                .snapshot()
+                .iter()
+                .any(|r| r.id == hid && r.state == DownloadState::Done);
+            let torrent_done = torrent_manager.snapshot().iter().any(|r| {
+                r.id == tid
+                    && r.ready_to_open
+                    && r.total_done == torrent_payload.len() as u64
+                    && matches!(r.state, TorrentState::Seeding | TorrentState::Completed)
+            });
+            if http_done && torrent_done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        let http_row = http_manager
+            .snapshot()
+            .into_iter()
+            .find(|r| r.id == hid)
+            .unwrap();
+        assert_eq!(http_row.state, DownloadState::Done);
+        assert_eq!(
+            std::fs::read(http_row.output_path.unwrap()).unwrap(),
+            http_data
+        );
+        assert_eq!(
+            std::fs::read(torrent_dl_dir.join("combo.bin")).unwrap(),
+            torrent_payload
+        );
+
+        shutdown.finish_normal_quit(&grabber, &app_cancel);
+        assert!(app_cancel.is_cancelled());
+        seeder.shutdown(ShutdownMode::NormalQuit);
+        srv_stop.store(true, Ordering::Relaxed);
     }
 }

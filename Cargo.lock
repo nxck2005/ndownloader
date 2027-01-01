@@ -4795,6 +4795,7 @@ dependencies = [
  "gpui-kit",
  "ndownloader-core",
  "ndownloader-ipc",
+ "ndownloader-torrent",
  "raw-window-handle",
  "rusqlite",
  "tempfile",

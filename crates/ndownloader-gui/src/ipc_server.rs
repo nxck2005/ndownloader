@@ -7,9 +7,44 @@ use ndownloader_ipc::{
 };
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
+
+/// Shared state allowing the local IPC listener to stay open while the app
+/// saves downloads and torrents during shutdown:
+/// - `ShowWindow` records `reopen_on_exit = true` and replies `Accepted` so a
+///   second instance exits cleanly right away instead of spinning on the lock.
+/// - Other non-`Ping` requests reply with a shutting-down error.
+#[derive(Default)]
+pub struct IpcShutdownState {
+    shutting_down: AtomicBool,
+    reopen_on_exit: AtomicBool,
+}
+
+impl IpcShutdownState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn cancel_shutdown(&self) {
+        self.shutting_down.store(false, Ordering::SeqCst);
+        self.reopen_on_exit.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub fn take_reopen_on_exit(&self) -> bool {
+        self.reopen_on_exit.swap(false, Ordering::SeqCst)
+    }
+}
 
 /// Non-blocking inbox drained by `AppShell` on its UI poll tick.
 pub struct IpcInbox {
@@ -43,6 +78,7 @@ impl Drop for IpcServerGuard {
 pub fn start_ipc_server(
     endpoint: PathBuf,
     cancel: CancellationToken,
+    shutdown_state: Arc<IpcShutdownState>,
 ) -> Result<(IpcInbox, IpcServerGuard), std::io::Error> {
     let (tx, rx) = mpsc::channel();
 
@@ -63,8 +99,9 @@ pub fn start_ipc_server(
                             continue;
                         };
                         let tx_conn = tx_bg.clone();
+                        let state_conn = Arc::clone(&shutdown_state);
                         tokio::spawn(async move {
-                            let _ = handle_connection(stream, &tx_conn).await;
+                            let _ = handle_connection(stream, &tx_conn, &state_conn).await;
                         });
                     }
                 }
@@ -97,8 +134,9 @@ pub fn start_ipc_server(
                         }
                         let connected = server;
                         let tx_conn = tx_bg.clone();
+                        let state_conn = Arc::clone(&shutdown_state);
                         tokio::spawn(async move {
-                            let _ = handle_connection(connected, &tx_conn).await;
+                            let _ = handle_connection(connected, &tx_conn, &state_conn).await;
                         });
                         match ServerOptions::new().create(&pipe_name) {
                             Ok(next) => server = next,
@@ -112,7 +150,11 @@ pub fn start_ipc_server(
     }
 }
 
-async fn handle_connection<S>(mut stream: S, tx: &mpsc::Sender<IpcRequest>) -> Result<(), IpcError>
+async fn handle_connection<S>(
+    mut stream: S,
+    tx: &mpsc::Sender<IpcRequest>,
+    shutdown_state: &IpcShutdownState,
+) -> Result<(), IpcError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -122,11 +164,27 @@ where
 
     let response = match req {
         IpcRequest::Ping { .. } => {
-            let _ = tx.send(req);
+            if !shutdown_state.is_shutting_down() {
+                let _ = tx.send(req);
+            }
             IpcResponse::Pong {
                 version: env!("CARGO_PKG_VERSION").to_string(),
             }
         }
+        IpcRequest::ShowWindow if shutdown_state.is_shutting_down() => {
+            shutdown_state.reopen_on_exit.store(true, Ordering::SeqCst);
+            IpcResponse::Accepted
+        }
+        _ if shutdown_state.is_shutting_down() => IpcResponse::Error {
+            message: "ndownloader is shutting down".to_string(),
+        },
+        IpcRequest::ShowWindow => match tx.send(IpcRequest::ShowWindow) {
+            Ok(()) => IpcResponse::Accepted,
+            Err(_) => {
+                shutdown_state.reopen_on_exit.store(true, Ordering::SeqCst);
+                IpcResponse::Accepted
+            }
+        },
         other => match tx.send(other) {
             Ok(()) => IpcResponse::Accepted,
             Err(_) => IpcResponse::Error {
@@ -189,9 +247,10 @@ mod tests {
         let sock = dir.path().join("gui-ipc.sock");
         let cancel = CancellationToken::new();
 
+        let shutdown_state = Arc::new(IpcShutdownState::new());
         let (inbox, guard) = {
             let _g = rt.enter();
-            start_ipc_server(sock.clone(), cancel.clone()).unwrap()
+            start_ipc_server(sock.clone(), cancel.clone(), Arc::clone(&shutdown_state)).unwrap()
         };
 
         let ping = IpcRequest::Ping {
@@ -219,5 +278,63 @@ mod tests {
         cancel.cancel();
         drop(guard);
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn ipc_server_in_shutting_down_mode_records_reopen_and_rejects_captures() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("gui-ipc-shut.sock");
+        let cancel = CancellationToken::new();
+        let shutdown_state = Arc::new(IpcShutdownState::new());
+
+        let (inbox, guard) = {
+            let _g = rt.enter();
+            start_ipc_server(sock.clone(), cancel.clone(), Arc::clone(&shutdown_state)).unwrap()
+        };
+
+        shutdown_state.begin_shutdown();
+
+        let show_resp = send_local_request(&sock, &IpcRequest::ShowWindow).unwrap();
+        assert_eq!(show_resp, IpcResponse::Accepted);
+        assert!(shutdown_state.take_reopen_on_exit());
+
+        let capture = BrowserCapture {
+            url: "https://example.com/setup.exe".into(),
+            suggested_filename: Some("setup.exe".into()),
+            referer: None,
+            user_agent: None,
+            cookies: None,
+            mime_type: None,
+            browser: Some("firefox".into()),
+        };
+        let cap_resp = send_local_request(&sock, &IpcRequest::CaptureDownload(capture)).unwrap();
+        assert_eq!(
+            cap_resp,
+            IpcResponse::Error {
+                message: "ndownloader is shutting down".to_string()
+            }
+        );
+
+        let grab_resp = send_local_request(
+            &sock,
+            &IpcRequest::GrabLinks {
+                urls: vec!["https://example.com/a.zip".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            grab_resp,
+            IpcResponse::Error {
+                message: "ndownloader is shutting down".to_string()
+            }
+        );
+        assert!(inbox.drain().is_empty());
+
+        cancel.cancel();
+        drop(guard);
     }
 }

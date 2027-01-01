@@ -397,6 +397,11 @@ enum Command {
         max_seed_minutes: Option<u32>,
         reply: mpsc::Sender<Result<(), TorrentError>>,
     },
+    SetIgnoreSeedingLimits {
+        id: TorrentId,
+        ignore: bool,
+        reply: mpsc::Sender<Result<(), TorrentError>>,
+    },
     SetTorrentRateLimits {
         id: TorrentId,
         download_bps: u64,
@@ -701,6 +706,14 @@ impl TorrentManager {
             max_seed_minutes,
             reply,
         })
+    }
+
+    pub fn set_ignore_seeding_limits(
+        &self,
+        id: TorrentId,
+        ignore: bool,
+    ) -> Result<(), TorrentError> {
+        self.call(|reply| Command::SetIgnoreSeedingLimits { id, ignore, reply })
     }
 
     pub fn set_torrent_rate_limits(
@@ -1464,6 +1477,12 @@ impl WorkerEngine {
                 reply,
             } => {
                 let res = self.cmd_set_seeding_limits(id, max_ratio, max_seed_minutes);
+                self.mark_mutated(Some(id));
+                self.publish_snapshots(self.selected_id == Some(id));
+                let _ = reply.send(res);
+            }
+            Command::SetIgnoreSeedingLimits { id, ignore, reply } => {
+                let res = self.cmd_set_ignore_seeding_limits(id, ignore);
                 self.mark_mutated(Some(id));
                 self.publish_snapshots(self.selected_id == Some(id));
                 let _ = reply.send(res);
@@ -2695,6 +2714,42 @@ impl WorkerEngine {
                         st.is_finished && seeding_limit_reached(entry, st, &self.settings)
                     })
             })
+        };
+        if let Some(hid) = should_stop {
+            self.stop_for_seeding_limit(id, hid);
+        }
+        Ok(())
+    }
+
+    fn cmd_set_ignore_seeding_limits(
+        &mut self,
+        id: TorrentId,
+        ignore: bool,
+    ) -> Result<(), TorrentError> {
+        let should_stop = {
+            let entry = self
+                .torrents
+                .get_mut(&id)
+                .ok_or(TorrentError::NotFound(id))?;
+            entry.record.ignore_seeding_limits = ignore;
+            self.opts.store.update_seeding_limits(
+                id,
+                entry.record.max_ratio,
+                entry.record.max_seed_minutes,
+                ignore,
+            )?;
+            (!ignore)
+                .then(|| {
+                    entry.handle_id.filter(|_| {
+                        entry.ready_to_open
+                            && entry.record.stop_reason == StopReason::None
+                            && !entry.missing_files
+                            && entry.last_status.as_ref().is_some_and(|st| {
+                                st.is_finished && seeding_limit_reached(entry, st, &self.settings)
+                            })
+                    })
+                })
+                .flatten()
         };
         if let Some(hid) = should_stop {
             self.stop_for_seeding_limit(id, hid);

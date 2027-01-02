@@ -133,12 +133,15 @@ pub fn start_ipc_server(
                             break;
                         }
                         let connected = server;
+                        // Create the next listening pipe instance before spawning the
+                        // handler so concurrent callers never hit a no-listener gap.
+                        let next_server = ServerOptions::new().create(&pipe_name);
                         let tx_conn = tx_bg.clone();
                         let state_conn = Arc::clone(&shutdown_state);
                         tokio::spawn(async move {
                             let _ = handle_connection(connected, &tx_conn, &state_conn).await;
                         });
-                        match ServerOptions::new().create(&pipe_name) {
+                        match next_server {
                             Ok(next) => server = next,
                             Err(_) => break,
                         }
@@ -231,11 +234,29 @@ async fn write_async_response<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use ndownloader_ipc::BrowserCapture;
     use ndownloader_ipc::transport::send_local_request;
+
+    fn test_endpoint(dir: &std::path::Path, name: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            dir.join(format!("{name}.sock"))
+        }
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+            let _ = dir;
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            PathBuf::from(format!(
+                r"\\.\pipe\ndownloader-ipc-test-{}-{id}-{name}",
+                std::process::id()
+            ))
+        }
+    }
 
     #[test]
     fn ipc_server_handles_ping_and_queues_capture_requests() {
@@ -244,7 +265,7 @@ mod tests {
             .build()
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("gui-ipc.sock");
+        let sock = test_endpoint(dir.path(), "gui-ipc");
         let cancel = CancellationToken::new();
 
         let shutdown_state = Arc::new(IpcShutdownState::new());
@@ -277,6 +298,7 @@ mod tests {
 
         cancel.cancel();
         drop(guard);
+        #[cfg(unix)]
         assert!(!sock.exists());
     }
 
@@ -287,7 +309,7 @@ mod tests {
             .build()
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("gui-ipc-shut.sock");
+        let sock = test_endpoint(dir.path(), "gui-ipc-shut");
         let cancel = CancellationToken::new();
         let shutdown_state = Arc::new(IpcShutdownState::new());
 

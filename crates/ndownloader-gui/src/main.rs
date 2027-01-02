@@ -43,7 +43,7 @@ use ndownloader_torrent::store::TorrentStore;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use torrent_backend::TorrentBackend;
 use tray::{
@@ -60,6 +60,12 @@ struct ShutdownController {
     torrent_manager: Option<TorrentManager>,
     ipc_state: Arc<IpcShutdownState>,
     runtime: Arc<tokio::runtime::Runtime>,
+    /// Serializes OS-shutdown prep, cancel recovery, and final quit so overlapping
+    /// calls wait for actual completion instead of racing or returning early.
+    op_lock: Mutex<()>,
+    /// Join handle for the background quit thread launched from `cx.on_app_quit`
+    /// (since GPUI only waits 200 ms for quit futures before returning from `run()`).
+    quit_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     state: Mutex<ShutdownState>,
 }
 
@@ -83,6 +89,8 @@ impl ShutdownController {
             torrent_manager,
             ipc_state,
             runtime,
+            op_lock: Mutex::new(()),
+            quit_thread: Mutex::new(None),
             state: Mutex::new(ShutdownState {
                 queue_cancel,
                 paused_by_os_shutdown: Vec::new(),
@@ -92,7 +100,15 @@ impl ShutdownController {
         }
     }
 
+    fn was_os_shutdown(&self) -> bool {
+        self.state
+            .lock()
+            .expect("shutdown mutex poisoned")
+            .os_shutdown_active
+    }
+
     fn prepare_os_shutdown(&self) {
+        let _op = self.op_lock.lock().expect("shutdown op mutex poisoned");
         let cancel = {
             let mut st = self.state.lock().expect("shutdown mutex poisoned");
             if st.final_shutdown_done || st.os_shutdown_active {
@@ -122,6 +138,7 @@ impl ShutdownController {
     }
 
     fn recover_canceled_os_shutdown(&self) {
+        let _op = self.op_lock.lock().expect("shutdown op mutex poisoned");
         let (to_resume, fresh_cancel) = {
             let mut st = self.state.lock().expect("shutdown mutex poisoned");
             if st.final_shutdown_done || !st.os_shutdown_active {
@@ -160,17 +177,61 @@ impl ShutdownController {
         self.ipc_state.cancel_shutdown();
     }
 
+    /// Starts final shutdown on a joinable OS thread (invoked from `cx.on_app_quit`).
+    /// Marks IPC shutting-down synchronously before returning so any relaunch during
+    /// teardown immediately records `reopen_on_exit` instead of racing the inbox.
+    fn spawn_normal_quit(
+        self: &Arc<Self>,
+        grabber: LinkGrabber,
+        app_cancel: CancellationToken,
+    ) -> std::sync::mpsc::Receiver<()> {
+        self.ipc_state.begin_shutdown();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut slot = self
+            .quit_thread
+            .lock()
+            .expect("shutdown quit-thread mutex poisoned");
+        if slot.is_none() {
+            let ctrl = Arc::clone(self);
+            let handle = std::thread::Builder::new()
+                .name("ndownloader-quit".into())
+                .spawn(move || {
+                    ctrl.run_normal_quit_sync(&grabber, &app_cancel);
+                    let _ = done_tx.send(());
+                })
+                .expect("failed to spawn shutdown thread");
+            *slot = Some(handle);
+        } else {
+            let _ = done_tx.send(());
+        }
+        done_rx
+    }
+
+    /// Runs final shutdown synchronously, or joins the in-flight `on_app_quit` thread
+    /// so `main()` never releases locks/runtime/IPC before all saves actually finish.
     fn finish_normal_quit(&self, grabber: &LinkGrabber, app_cancel: &CancellationToken) {
+        let existing = self
+            .quit_thread
+            .lock()
+            .expect("shutdown quit-thread mutex poisoned")
+            .take();
+        if let Some(handle) = existing {
+            let _ = handle.join();
+        }
+        self.run_normal_quit_sync(grabber, app_cancel);
+    }
+
+    fn run_normal_quit_sync(&self, grabber: &LinkGrabber, app_cancel: &CancellationToken) {
         // Enter IPC shutting-down mode BEFORE saving so any second launch during
         // long torrent saves gets `Accepted` and schedules a clean reopen on exit.
         self.ipc_state.begin_shutdown();
         grabber.cancel_probes();
+        let _op = self.op_lock.lock().expect("shutdown op mutex poisoned");
         let (was_os_shutdown, cancel) = {
-            let mut st = self.state.lock().expect("shutdown mutex poisoned");
+            let st = self.state.lock().expect("shutdown mutex poisoned");
             if st.final_shutdown_done {
                 return;
             }
-            st.final_shutdown_done = true;
             (st.os_shutdown_active, st.queue_cancel.clone())
         };
         if !was_os_shutdown {
@@ -186,7 +247,38 @@ impl ShutdownController {
             tm.shutdown(mode);
         }
         app_cancel.cancel();
+        self.state
+            .lock()
+            .expect("shutdown mutex poisoned")
+            .final_shutdown_done = true;
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitAction {
+    Exit,
+    InstallUpdate { reopen: bool },
+    ReopenApp,
+}
+
+fn decide_exit_action(
+    was_os_shutdown: bool,
+    auto_update: bool,
+    has_ready_update: bool,
+    reopen_requested: bool,
+) -> ExitAction {
+    if was_os_shutdown {
+        return ExitAction::Exit;
+    }
+    if auto_update && has_ready_update {
+        return ExitAction::InstallUpdate {
+            reopen: reopen_requested,
+        };
+    }
+    if reopen_requested {
+        return ExitAction::ReopenApp;
+    }
+    ExitAction::Exit
 }
 
 fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
@@ -295,15 +387,16 @@ fn main() {
             }
         };
 
-    // `app_cancel` only fires on final process exit (never during a reversible
-    // Windows `WM_QUERYENDSESSION`), so IPC and the updater survive cancelled shutdowns.
+    // `app_cancel` cancels the updater on final exit; `ipc_cancel` stays live until
+    // saves finish and GPUI exits so a relaunch during teardown always sets `reopen_on_exit`.
     let app_cancel = CancellationToken::new();
+    let ipc_cancel = CancellationToken::new();
     let queue_cancel = CancellationToken::new();
     let ipc_state = Arc::new(IpcShutdownState::new());
     let (ipc_inbox, _ipc_guard) = {
         let _guard = runtime.enter();
         manager.start(queue_cancel.clone());
-        match start_ipc_server(ipc_endpoint, app_cancel.clone(), Arc::clone(&ipc_state)) {
+        match start_ipc_server(ipc_endpoint, ipc_cancel.clone(), Arc::clone(&ipc_state)) {
             Ok((inbox, guard)) => (Some(inbox), Some(guard)),
             Err(err) => {
                 eprintln!("ndownloader: failed to start local IPC server: {err}");
@@ -351,16 +444,17 @@ fn main() {
             ui::load_fonts(cx);
             ui::apply_theme(settings_gui.theme, cx);
 
-            // Flush HTTP + Torrents before the live platform window closes on normal quit.
+            // Flush HTTP + Torrents on a joinable OS thread before the platform window closes.
+            // Mark IPC shutting-down synchronously here; `main()` joins the thread after `run()`
+            // returns so GPUI's 200 ms `SHUTDOWN_TIMEOUT` never cuts saving short.
             let s_quit = Arc::clone(&shutdown_quit);
             let g_quit = grabber_quit.clone();
             let c_quit = app_cancel_quit.clone();
             cx.on_app_quit(move |cx| {
-                let s = Arc::clone(&s_quit);
-                let g = g_quit.clone();
-                let c = c_quit.clone();
-                cx.background_executor()
-                    .spawn(async move { s.finish_normal_quit(&g, &c) })
+                let done_rx = s_quit.spawn_normal_quit(g_quit.clone(), c_quit.clone());
+                cx.background_executor().spawn(async move {
+                    let _ = done_rx.recv();
+                })
             })
             .detach();
 
@@ -415,28 +509,58 @@ fn main() {
             .detach_and_log_err(cx);
         });
 
-    // Idempotent fallback if event loop exited without firing `on_app_quit`.
-    // Keep `_ipc_guard` alive until saving completes so `ShowWindow` sets `reopen_on_exit`.
+    // Wait for any in-flight `on_app_quit` shutdown thread to finish saving (or run
+    // saving now if the event loop exited without firing `on_app_quit`).
+    // Keep IPC open until saves complete so `ShowWindow` reliably sets `reopen_on_exit`.
     shutdown.finish_normal_quit(&grabber, &app_cancel);
-    drop(_ipc_guard);
-    let should_install = updater.is_some() && store.load_settings().is_ok_and(|s| s.auto_update);
-    let reopen_requested = ipc_state.take_reopen_on_exit();
-    // Release SQLite, libtorrent, the Tokio runtime, and the single-instance lock
-    // before launching the installer or re-spawning the app cleanly.
+    let was_os_shutdown = shutdown.was_os_shutdown();
+    let auto_update = store.load_settings().is_ok_and(|s| s.auto_update);
+    // Release SQLite and libtorrent before stopping IPC and releasing the instance lock.
     drop(shutdown);
     drop(torrent_manager);
     drop(grabber);
     drop(manager);
     drop(store);
-    drop(runtime);
+    // Stop the IPC listener and drain the Tokio runtime BEFORE taking `reopen_on_exit`,
+    // so no in-flight `ShowWindow` connection can reply `Accepted` after the flag is read.
+    ipc_cancel.cancel();
+    if let Ok(rt) = Arc::try_unwrap(runtime) {
+        rt.shutdown_timeout(Duration::from_secs(2));
+    }
+    drop(_ipc_guard);
+    let reopen_requested = ipc_state.take_reopen_on_exit();
     drop(_instance_lock);
-    if should_install && let Some(updater) = updater {
-        if reopen_requested {
-            updater.reopen_after_install();
+    let has_ready_update = updater
+        .as_ref()
+        .is_some_and(|u| u.ready_version().is_some());
+    match decide_exit_action(
+        was_os_shutdown,
+        auto_update,
+        has_ready_update,
+        reopen_requested,
+    ) {
+        ExitAction::Exit => {}
+        ExitAction::InstallUpdate { reopen } => {
+            let launched = if let Some(updater) = updater {
+                if reopen {
+                    updater.reopen_after_install();
+                }
+                updater.install()
+            } else {
+                false
+            };
+            if !launched
+                && reopen
+                && let Ok(exe) = std::env::current_exe()
+            {
+                let _ = std::process::Command::new(exe).spawn();
+            }
         }
-        updater.install();
-    } else if reopen_requested && let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).spawn();
+        ExitAction::ReopenApp => {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+        }
     }
 }
 
@@ -450,6 +574,24 @@ mod shutdown_tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
+
+    fn unique_test_ipc_endpoint(dir: &std::path::Path, tag: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            dir.join(format!("{tag}.sock"))
+        }
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::AtomicU64;
+            let _ = dir;
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            PathBuf::from(format!(
+                r"\\.\pipe\ndownloader-shutdown-test-{}-{n}-{tag}",
+                std::process::id()
+            ))
+        }
+    }
 
     fn start_test_http_server(
         body: Vec<u8>,
@@ -567,7 +709,7 @@ mod shutdown_tests {
         let grabber = LinkGrabber::new(manager.clone());
         let app_cancel = CancellationToken::new();
         let queue_cancel = CancellationToken::new();
-        let endpoint = local_endpoint(dir.path());
+        let endpoint = unique_test_ipc_endpoint(dir.path(), "http-recover");
 
         let ipc_state = Arc::new(IpcShutdownState::new());
         let (_inbox, _ipc_guard) = {
@@ -911,7 +1053,7 @@ mod shutdown_tests {
         let app_cancel = CancellationToken::new();
         let queue_cancel = CancellationToken::new();
         let ipc_state = Arc::new(IpcShutdownState::new());
-        let endpoint = local_endpoint(dir.path());
+        let endpoint = unique_test_ipc_endpoint(dir.path(), "http-recover");
         let (_inbox, _ipc_guard) = {
             let _g = runtime.enter();
             http_manager.start(queue_cancel.clone());

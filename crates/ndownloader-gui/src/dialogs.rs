@@ -117,12 +117,12 @@ pub fn build_requests_from_dialog(
         .collect()
 }
 
-type ErrorSlot = Rc<RefCell<Option<String>>>;
+pub(crate) type ErrorSlot = Rc<RefCell<Option<String>>>;
 /// Adds the downloads, paused or not, and says whether the dialog can close.
 type Submit = Rc<dyn Fn(bool, &mut Window, &mut App) -> bool>;
 
 /// Size and spacing shared by every dialog.
-fn framed(dialog: Dialog, width: f32, p: &Palette) -> Dialog {
+pub(crate) fn framed(dialog: Dialog, width: f32, p: &Palette) -> Dialog {
     dialog
         .w(px(width))
         .p(px(24.))
@@ -131,7 +131,7 @@ fn framed(dialog: Dialog, width: f32, p: &Palette) -> Dialog {
         .line_height(px(20.))
 }
 
-fn heading(name: IconName, title: String, note: String, p: &Palette) -> Div {
+pub(crate) fn heading(name: IconName, title: String, note: String, p: &Palette) -> Div {
     h_flex()
         .gap(px(14.))
         .pr(px(24.))
@@ -158,7 +158,7 @@ fn heading(name: IconName, title: String, note: String, p: &Palette) -> Div {
         )
 }
 
-fn field(label: &'static str, control: impl IntoElement, p: &Palette) -> Div {
+pub(crate) fn field(label: &'static str, control: impl IntoElement, p: &Palette) -> Div {
     v_flex()
         .gap(px(6.))
         .child(div().text_size(px(13.)).text_color(p.fg2).child(label))
@@ -166,7 +166,7 @@ fn field(label: &'static str, control: impl IntoElement, p: &Palette) -> Div {
 }
 
 /// Folder path that can be typed or picked with Browse.
-fn folder_field(
+pub(crate) fn folder_field(
     id: &'static str,
     label: &'static str,
     input: &Entity<InputState>,
@@ -220,7 +220,7 @@ fn browse_folder(input: Entity<InputState>, error: ErrorSlot, window: &mut Windo
         .detach();
 }
 
-fn error_line(error: &ErrorSlot, p: &Palette) -> Option<Div> {
+pub(crate) fn error_line(error: &ErrorSlot, p: &Palette) -> Option<Div> {
     let text = error.borrow().clone()?;
     Some(
         div()
@@ -234,11 +234,11 @@ fn error_line(error: &ErrorSlot, p: &Palette) -> Option<Div> {
 }
 
 /// Cancel and one main button, which runs the dialog's `on_ok`.
-fn footer(cancel_id: &'static str, confirm: Button) -> DialogFooter {
+pub(crate) fn footer(cancel_id: &'static str, confirm: Button) -> DialogFooter {
     footer_with_dismiss(Button::new(cancel_id).label("Cancel"), confirm)
 }
 
-fn footer_with_dismiss(dismiss: Button, confirm: Button) -> DialogFooter {
+pub(crate) fn footer_with_dismiss(dismiss: Button, confirm: Button) -> DialogFooter {
     DialogFooter::new()
         .child(
             // The kit stretches both to equal halves unless something holds them.
@@ -463,7 +463,7 @@ fn browser_name(cap: &BrowserCapture) -> String {
     }
 }
 
-const SPEED_PRESETS: [(&str, &str, u64); 5] = [
+pub(crate) const SPEED_PRESETS: [(&str, &str, u64); 5] = [
     ("speed-unlimited", "None", 0),
     ("speed-512k", "512 KiB/s", 512 * 1024),
     ("speed-1m", "1 MiB/s", 1024 * 1024),
@@ -491,7 +491,7 @@ pub fn open_speed_limit_dialog(
     let error = ErrorSlot::default();
     let note = match target.and_then(|id| shell.read(cx).row(id)) {
         Some(row) => display_name(row),
-        None => "Shared by all downloads".to_string(),
+        None => "Shared by all HTTP downloads".to_string(),
     };
 
     window.open_dialog(cx, move |dialog, _, cx| {

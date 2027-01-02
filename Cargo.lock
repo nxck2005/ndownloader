@@ -4795,6 +4795,7 @@ dependencies = [
  "gpui-kit",
  "ndownloader-core",
  "ndownloader-ipc",
+ "ndownloader-torrent",
  "raw-window-handle",
  "rusqlite",
  "tempfile",
@@ -4827,8 +4828,12 @@ dependencies = [
  "cxx",
  "cxx-build",
  "ndownloader-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.24",
+ "url",
  "windows-sys 0.61.2",
 ]
 

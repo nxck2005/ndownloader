@@ -4,6 +4,10 @@ use crate::app::{AppShell, on_click_open};
 use crate::browsers::Browser;
 use crate::dialogs::{connected_mark, open_folder_dialog, open_speed_limit_dialog};
 use crate::format::{human_rate, short_dir};
+use crate::torrent_dialogs::{
+    open_seeding_limits_dialog, open_torrent_folder_dialog, open_torrent_port_dialog,
+    open_torrent_speed_limit_dialog,
+};
 use crate::ui::{Palette, icon, segment, segments};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -19,6 +23,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use ndownloader_core::store::{AppSettings, ListLayout, ThemeChoice};
+use ndownloader_torrent::store::{EncryptionMode, TorrentSettings};
 
 pub fn render_settings(
     shell: &AppShell,
@@ -63,13 +68,20 @@ pub fn render_settings(
                 .child(
                     column()
                         .child(downloads(shell, p, cx))
-                        .child(connections(shell, p, cx)),
+                        .child(connections(shell, p, cx))
+                        .child(torrents_card(shell, p, cx)),
                 )
                 .child(
                     column()
                         .child(window_card(shell, p, cx))
                         .child(browsers(shell, p, cx))
-                        .children(shell.updater.is_some().then(|| updates(shell, p, cx))),
+                        .children(shell.updater.is_some().then(|| updates(shell, p, cx)))
+                        .children(
+                            shell
+                                .torrent_init_error()
+                                .is_none()
+                                .then(|| torrent_network_card(shell, p, cx)),
+                        ),
                 ),
         )
 }
@@ -212,8 +224,8 @@ fn downloads(shell: &AppShell, p: &Palette, cx: &mut Context<AppShell>) -> Div {
             p,
         ),
         row(
-            "Speed limit",
-            "Shared by all downloads",
+            "HTTP speed limit",
+            "Shared by all HTTP downloads",
             Button::new("settings-speed")
                 .outline()
                 .label(limit_label)
@@ -405,4 +417,265 @@ fn browsers(shell: &AppShell, p: &Palette, cx: &mut Context<AppShell>) -> Div {
         ),
     ];
     card("Browsers", rows, p)
+}
+
+fn torrent_toggle(
+    id: &'static str,
+    on: bool,
+    p: &Palette,
+    cx: &mut Context<AppShell>,
+    set: fn(&mut TorrentSettings, bool),
+) -> Switch {
+    Switch::new(id)
+        .checked(on)
+        .color(p.accent)
+        .on_click(cx.listener(move |this, on: &bool, _, cx| {
+            let on = *on;
+            this.update_torrent_settings(move |ts| set(ts, on), cx);
+        }))
+}
+
+fn torrent_stepper(
+    id: &str,
+    value: usize,
+    p: &Palette,
+    cx: &mut Context<AppShell>,
+    field: fn(&mut TorrentSettings) -> &mut usize,
+) -> Div {
+    let step = |suffix: &str,
+                name,
+                tip: &'static str,
+                disabled: bool,
+                next: usize,
+                cx: &mut Context<AppShell>| {
+        Button::new(SharedString::from(format!("{id}-{suffix}")))
+            .ghost()
+            .icon(icon(name, p.fg2).size(px(14.)))
+            .tooltip(tip)
+            .disabled(disabled)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.update_torrent_settings(move |ts| *field(ts) = next, cx);
+            }))
+    };
+    h_flex()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(p.line)
+        .bg(p.bg)
+        .child(step(
+            "less",
+            IconName::Minus,
+            "Fewer",
+            value <= 1,
+            value.saturating_sub(1).clamp(1, 32),
+            cx,
+        ))
+        .child(
+            div()
+                .w(px(24.))
+                .text_center()
+                .font_weight(FontWeight::MEDIUM)
+                .child(value.to_string()),
+        )
+        .child(step(
+            "more",
+            IconName::Plus,
+            "More",
+            value >= 32,
+            value.saturating_add(1).clamp(1, 32),
+            cx,
+        ))
+}
+
+fn seeding_policy_summary(ts: &TorrentSettings) -> String {
+    match (ts.default_max_ratio, ts.default_max_seed_minutes) {
+        (None, None) => "Seed forever".into(),
+        (Some(r), None) if r <= 0.0 => "Stop at 100%".into(),
+        (Some(r), None) => format!("Ratio {r:.2}"),
+        (None, Some(m)) => format!("{m} min"),
+        (Some(r), Some(m)) => format!("Ratio {r:.2} or {m} min"),
+    }
+}
+
+fn torrents_card(shell: &AppShell, p: &Palette, cx: &mut Context<AppShell>) -> Div {
+    if let Some(err) = shell.torrent_init_error() {
+        let rows = vec![
+            h_flex()
+                .px(px(16.))
+                .py(px(14.))
+                .gap(px(10.))
+                .text_size(px(13.))
+                .text_color(p.bad)
+                .child(icon(IconName::TriangleAlert, p.bad))
+                .child(div().flex_1().min_w_0().child(err.to_string()))
+                .into_any_element(),
+        ];
+        return card("Torrents", rows, p);
+    }
+
+    let ts = shell.torrent_settings();
+    let speed_label = match (ts.download_limit_bps > 0, ts.upload_limit_bps > 0) {
+        (false, false) => "None".into(),
+        (true, false) => format!("↓ {}", human_rate(ts.download_limit_bps as f64)),
+        (false, true) => format!("↑ {}", human_rate(ts.upload_limit_bps as f64)),
+        (true, true) => format!(
+            "↓ {} / ↑ {}",
+            human_rate(ts.download_limit_bps as f64),
+            human_rate(ts.upload_limit_bps as f64)
+        ),
+    };
+    let rows = vec![
+        row(
+            "Torrent folder",
+            short_dir(&ts.default_dir),
+            Button::new("settings-torrent-folder")
+                .outline()
+                .label("Change")
+                .on_click(on_click_open(cx, open_torrent_folder_dialog)),
+            p,
+        ),
+        row(
+            "Torrent speed limits",
+            "Shared by all torrents (separate from HTTP)",
+            Button::new("settings-torrent-speed")
+                .outline()
+                .label(speed_label)
+                .on_click(on_click_open(cx, |shell, window, cx| {
+                    open_torrent_speed_limit_dialog(shell, None, window, cx);
+                })),
+            p,
+        ),
+        row(
+            "Max active downloads",
+            "Other torrents wait in queue",
+            torrent_stepper(
+                "settings-torrent-max-downloads",
+                ts.max_active_downloads,
+                p,
+                cx,
+                |s| &mut s.max_active_downloads,
+            ),
+            p,
+        ),
+        row(
+            "Max active seeds",
+            "Simultaneous seeding torrents",
+            torrent_stepper(
+                "settings-torrent-max-seeds",
+                ts.max_active_seeds,
+                p,
+                cx,
+                |s| &mut s.max_active_seeds,
+            ),
+            p,
+        ),
+        row(
+            "Default seeding limit",
+            seeding_policy_summary(&ts),
+            Button::new("settings-torrent-seeding")
+                .outline()
+                .label("Change")
+                .on_click(on_click_open(cx, |shell, window, cx| {
+                    open_seeding_limits_dialog(shell, None, window, cx);
+                })),
+            p,
+        ),
+    ];
+    card("Torrents", rows, p)
+}
+
+fn torrent_network_card(shell: &AppShell, p: &Palette, cx: &mut Context<AppShell>) -> Div {
+    let ts = shell.torrent_settings();
+    let enc = |id: &'static str,
+               label: &'static str,
+               mode: EncryptionMode,
+               cx: &mut Context<AppShell>| {
+        let on = ts.encryption_mode == mode;
+        segment(id, on, p)
+            .px(px(8.))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.update_torrent_settings(move |s| s.encryption_mode = mode, cx);
+            }))
+            .child(label)
+    };
+    let rows = vec![
+        row(
+            "Listening port",
+            format!("Port {}", ts.listen_port),
+            Button::new("settings-torrent-port")
+                .outline()
+                .label("Change")
+                .on_click(on_click_open(cx, open_torrent_port_dialog)),
+            p,
+        ),
+        row(
+            "Encryption",
+            "Peer transport encryption policy",
+            segments(p)
+                .child(enc(
+                    "settings-torrent-enc-prefer",
+                    "Prefer",
+                    EncryptionMode::Prefer,
+                    cx,
+                ))
+                .child(enc(
+                    "settings-torrent-enc-require",
+                    "Require",
+                    EncryptionMode::Require,
+                    cx,
+                ))
+                .child(enc(
+                    "settings-torrent-enc-disable",
+                    "Disable",
+                    EncryptionMode::Disable,
+                    cx,
+                )),
+            p,
+        ),
+        row(
+            "UPnP port forwarding",
+            "Ask your router to forward the listening port",
+            torrent_toggle("settings-torrent-upnp", ts.enable_upnp, p, cx, |s, on| {
+                s.enable_upnp = on
+            }),
+            p,
+        ),
+        row(
+            "NAT-PMP port forwarding",
+            "Router port mapping for Apple and BSD gateways",
+            torrent_toggle(
+                "settings-torrent-natpmp",
+                ts.enable_natpmp,
+                p,
+                cx,
+                |s, on| s.enable_natpmp = on,
+            ),
+            p,
+        ),
+        row(
+            "DHT",
+            "Find peers without a tracker (off for private torrents)",
+            torrent_toggle("settings-torrent-dht", ts.enable_dht, p, cx, |s, on| {
+                s.enable_dht = on
+            }),
+            p,
+        ),
+        row(
+            "Peer Exchange (PEX)",
+            "Share peer lists with peers (always off for private torrents)",
+            torrent_toggle("settings-torrent-pex", ts.enable_pex, p, cx, |s, on| {
+                s.enable_pex = on
+            }),
+            p,
+        ),
+        row(
+            "Local Peer Discovery (LSD)",
+            "Find peers on your local network (off for private torrents)",
+            torrent_toggle("settings-torrent-lsd", ts.enable_lsd, p, cx, |s, on| {
+                s.enable_lsd = on
+            }),
+            p,
+        ),
+    ];
+    card("Torrent network", rows, p)
 }

@@ -204,12 +204,22 @@ pub fn sanitize(name: &str) -> String {
     };
 
     safe = clamp_filename_bytes(&safe, MAX_FILENAME_BYTES);
-    let safe = safe.trim_end_matches(['.', ' ']);
-    if safe.is_empty() || safe == "." || safe == ".." {
+    let trimmed_after_clamp = safe.trim_end_matches(['.', ' ']);
+    if trimmed_after_clamp.is_empty() || trimmed_after_clamp == "." || trimmed_after_clamp == ".." {
+        return String::new();
+    }
+    let final_safe = if is_windows_reserved_name(trimmed_after_clamp) {
+        let prefixed = format!("_{trimmed_after_clamp}");
+        let reclamped = clamp_filename_bytes(&prefixed, MAX_FILENAME_BYTES);
+        reclamped.trim_end_matches(['.', ' ']).to_string()
+    } else {
+        trimmed_after_clamp.to_string()
+    };
+    if final_safe.is_empty() || final_safe == "." || final_safe == ".." {
         return String::new();
     }
 
-    Path::new(safe)
+    Path::new(&final_safe)
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::to_string)
@@ -217,7 +227,7 @@ pub fn sanitize(name: &str) -> String {
 }
 
 fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -411,9 +421,13 @@ mod tests {
             "my_file_name_____.pdf"
         );
         assert_eq!(sanitize("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize("CON .txt"), "_CON .txt");
+        assert_eq!(sanitize("NUL   .bin"), "_NUL   .bin");
         assert_eq!(sanitize("nul"), "_nul");
         assert_eq!(sanitize("com1.tar.gz"), "_com1.tar.gz");
         assert_eq!(sanitize("report.pdf. ."), "report.pdf");
+        let padded_con = format!("CON{}x", " ".repeat(235));
+        assert_eq!(sanitize(&padded_con), "_CON");
 
         // Long multi-byte UTF-8 filename is clamped on a char boundary keeping its extension,
         // so numbered copy + `.ndpart` fits within 255 bytes.

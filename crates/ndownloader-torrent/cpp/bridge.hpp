@@ -14,19 +14,29 @@
 namespace ndownloader_lt {
 
 enum class DiskIoMode : std::uint8_t;
+enum class EncryptionModeFfi : std::uint8_t;
 enum class TorrentFormat : std::uint8_t;
 enum class AlertKind : std::uint8_t;
 struct SessionConfigFfi;
 struct RenamedFileFfi;
+struct FilePriorityFfi;
 struct AddTorrentParamsFfi;
 struct TorrentStatusFfi;
 struct AlertRecordFfi;
+struct PoppedAlertsFfi;
+struct ParsedFileFfi;
+struct ParsedTorrentFfi;
+struct ParsedMagnetFfi;
+struct TrackerInfoFfi;
+struct PeerInfoFfi;
+struct RateLimitsFfi;
 
 class SessionBridge {
 public:
     explicit SessionBridge(std::unique_ptr<lt::session> session);
     ~SessionBridge();
 
+    void apply_settings(SessionConfigFfi const& cfg, bool disable_pex);
     std::uint16_t listen_port() const;
     std::int64_t add_torrent(AddTorrentParamsFfi const& params);
     void connect_peer(std::int64_t id, rust::Str ip, std::uint16_t port) const;
@@ -39,7 +49,22 @@ public:
     void move_storage(std::int64_t id, rust::Str new_dir) const;
     void save_resume_data(std::int64_t id, std::uint32_t flags) const;
     void remove_torrent(std::int64_t id, bool delete_partfile);
-    rust::Vec<AlertRecordFfi> pop_alerts();
+    void set_file_priorities(std::int64_t id, rust::Slice<FilePriorityFfi const> priorities) const;
+    rust::Vec<std::int64_t> file_progress(std::int64_t id) const;
+    rust::Vec<std::uint8_t> file_priorities(std::int64_t id) const;
+    rust::Vec<std::uint8_t> piece_states(std::int64_t id) const;
+    rust::Vec<TrackerInfoFfi> trackers(std::int64_t id) const;
+    void add_tracker(std::int64_t id, rust::Str url, std::int32_t tier) const;
+    void remove_tracker(std::int64_t id, rust::Str url) const;
+    rust::Vec<PeerInfoFfi> peers(std::int64_t id) const;
+    rust::String make_magnet_uri(std::int64_t id) const;
+    void set_torrent_rate_limits(
+        std::int64_t id,
+        std::int32_t download_bps,
+        std::int32_t upload_bps) const;
+    RateLimitsFfi torrent_rate_limits(std::int64_t id) const;
+    void post_torrent_updates() const;
+    PoppedAlertsFfi pop_alerts_batch();
 
 private:
     lt::torrent_handle require_handle(std::int64_t id) const;
@@ -54,6 +79,9 @@ private:
 };
 
 std::unique_ptr<SessionBridge> create_session(SessionConfigFfi const& cfg);
+
+ParsedTorrentFfi parse_torrent_bytes(rust::Slice<std::uint8_t const> bytes);
+ParsedMagnetFfi parse_magnet_uri(rust::Str uri);
 
 rust::Vec<std::uint8_t> create_torrent_bytes(
     rust::Str root_path,

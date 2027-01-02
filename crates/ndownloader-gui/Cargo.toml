@@ -9,6 +9,7 @@ repository.workspace = true
 gpui-kit.workspace = true
 ndownloader-core.workspace = true
 ndownloader-ipc.workspace = true
+ndownloader-torrent.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tray-icon.workspace = true

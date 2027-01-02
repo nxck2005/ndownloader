@@ -6,20 +6,28 @@ use crate::dialogs::{
     open_speed_limit_dialog,
 };
 use crate::downloads_view::render_downloads;
-use crate::format::{RateTracker, count_of, display_name, human_rate, name_from_url};
+use crate::format::{
+    RateTracker, TorrentRateTracker, count_of, display_name, human_rate, name_from_url,
+};
 use crate::grabber_view::{matches_grab_filter, render_grabber};
 use crate::inspector::render_details;
 use crate::ipc_server::IpcInbox;
 use crate::settings_view::render_settings;
+use crate::torrent_backend::TorrentBackend;
+use crate::torrent_dialogs::{
+    extract_magnet_uri, open_add_torrent_dialog, open_torrent_speed_limit_dialog,
+};
+use crate::torrent_inspector::{TorrentInspectorTab, render_torrent_inspector};
+use crate::torrents_view::{TorrentFilter, render_torrents};
 use crate::tray::{TrayAction, TrayHandle, hide_to_tray, show_from_tray};
-use crate::ui::{Palette, apply_theme, arrow_mark, category_icon, icon, keycap};
+use crate::ui::{Palette, apply_theme, arrow_mark, category_icon, icon, keycap, segment, segments};
 use crate::updater::Updater;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    TitleBar, WindowExt as _,
+    Disableable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Paste as InputPaste},
     switch::Switch,
     v_flex,
 };
@@ -39,10 +47,105 @@ use ndownloader_core::{
     Category, CoreError, DownloadId, DownloadSnapshot, DownloadState, PackageId, RequestSpec,
 };
 use ndownloader_ipc::{BrowserCapture, IpcRequest};
+use ndownloader_torrent::TorrentError;
+use ndownloader_torrent::manager::{TorrentDetails, TorrentSnapshot, TorrentState};
+use ndownloader_torrent::store::{StopReason, TorrentId, TorrentSettings};
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+type TorrentOpJob = Box<dyn FnOnce(Arc<dyn TorrentBackend>) + Send>;
+
+#[derive(Default)]
+struct TorrentOpQueueState {
+    tasks: VecDeque<TorrentOpJob>,
+    running: bool,
+}
+
+/// Serializes off-UI `TorrentBackend` mutations in exact FIFO click order
+/// without spawning an extra dedicated thread.
+#[derive(Default)]
+struct TorrentOpQueue {
+    state: Mutex<TorrentOpQueueState>,
+}
+
+impl TorrentOpQueue {
+    fn enqueue(
+        self: &Arc<Self>,
+        job: TorrentOpJob,
+        backend: Arc<dyn TorrentBackend>,
+        cx: &Context<AppShell>,
+    ) {
+        let should_spawn = {
+            let mut st = self.state.lock().expect("torrent op queue mutex poisoned");
+            st.tasks.push_back(job);
+            if st.running {
+                false
+            } else {
+                st.running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let queue = Arc::clone(self);
+        cx.background_executor()
+            .spawn(async move {
+                loop {
+                    let next = {
+                        let mut st = queue.state.lock().expect("torrent op queue mutex poisoned");
+                        match st.tasks.pop_front() {
+                            Some(job) => Some(job),
+                            None => {
+                                st.running = false;
+                                None
+                            }
+                        }
+                    };
+                    let Some(job) = next else {
+                        break;
+                    };
+                    job(Arc::clone(&backend));
+                }
+            })
+            .detach();
+    }
+}
+
+/// Validates a user-entered tracker URL (scheme + non-empty host + no whitespace/control chars).
+fn is_valid_tracker_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .or_else(|| lower.strip_prefix("udp://"))
+        .or_else(|| lower.strip_prefix("wss://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        after_open
+            .split_once(']')
+            .is_some_and(|(inner, _)| !inner.is_empty())
+    } else {
+        let host = match host_port.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => host_port,
+        };
+        !host.is_empty()
+    }
+}
 
 actions!(ndownloader, [AddDownload, FindInList, PasteLinks]);
 
@@ -51,7 +154,14 @@ const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(700);
 const STATUS_LIFE: Duration = Duration::from_secs(4);
 const SIDEBAR_WIDTH: f32 = 232.;
 const DETAILS_WIDTH: f32 = 336.;
+const TORRENT_DETAILS_WIDTH: f32 = 376.;
 pub const BAR_HEIGHT: f32 = 56.;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActiveTab {
+    Downloads,
+    Torrents,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NavSection {
@@ -123,7 +233,23 @@ pub struct AppShell {
     minimize_to_tray: Arc<AtomicBool>,
     force_quit: Arc<AtomicBool>,
     window_handle: AnyWindowHandle,
+    active_tab: ActiveTab,
     section: NavSection,
+    torrents: Option<Arc<dyn TorrentBackend>>,
+    torrent_init_error: Option<String>,
+    torrent_filter: TorrentFilter,
+    torrent_rows: Vec<TorrentSnapshot>,
+    visible_torrent_indices: Vec<usize>,
+    selected_torrent_id: Option<TorrentId>,
+    torrent_inspector_open: bool,
+    torrent_inspector_tab: TorrentInspectorTab,
+    torrent_details: Option<Arc<TorrentDetails>>,
+    torrent_settings: TorrentSettings,
+    torrent_settings_inflight: usize,
+    pending_torrent_settings: Arc<Mutex<Option<TorrentSettings>>>,
+    torrent_op_queue: Arc<TorrentOpQueue>,
+    torrent_rates: TorrentRateTracker,
+    tracker_input: Entity<InputState>,
     search_input: Entity<InputState>,
     search_query: String,
     rows: Vec<DownloadSnapshot>,
@@ -173,10 +299,13 @@ impl AppShell {
         });
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let tracker_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("https://tracker.example/announce"));
         let search_sub = cx.subscribe(&search_input, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search_query = input.read(cx).value().to_string().to_ascii_lowercase();
                 this.rebuild_visible();
+                this.rebuild_visible_torrents();
                 cx.notify();
             }
         });
@@ -197,7 +326,23 @@ impl AppShell {
             minimize_to_tray,
             force_quit,
             window_handle: window.window_handle(),
+            active_tab: ActiveTab::Downloads,
             section: NavSection::AllDownloads,
+            torrents: None,
+            torrent_init_error: None,
+            torrent_filter: TorrentFilter::All,
+            torrent_rows: Vec::new(),
+            visible_torrent_indices: Vec::new(),
+            selected_torrent_id: None,
+            torrent_inspector_open: false,
+            torrent_inspector_tab: TorrentInspectorTab::General,
+            torrent_details: None,
+            torrent_settings: TorrentSettings::default(),
+            torrent_settings_inflight: 0,
+            pending_torrent_settings: Arc::new(Mutex::new(None)),
+            torrent_op_queue: Arc::new(TorrentOpQueue::default()),
+            torrent_rates: TorrentRateTracker::default(),
+            tracker_input,
             search_input,
             search_query: String::new(),
             rows: Vec::new(),
@@ -221,21 +366,31 @@ impl AppShell {
     }
 
     fn bind_shortcuts(window: &Window, cx: &mut Context<Self>) {
+        // Re-bind `Input`'s `Paste` AFTER `PasteLinks` so any focused `Input` or
+        // `Textarea` (main window or modal) wins at the same keymap depth, while
+        // unfocused windows (empty context stack) still dispatch `PasteLinks`.
         cx.bind_keys(if cfg!(target_os = "macos") {
             [
                 KeyBinding::new("cmd-n", AddDownload, None),
                 KeyBinding::new("cmd-f", FindInList, None),
                 KeyBinding::new("cmd-v", PasteLinks, None),
+                KeyBinding::new("cmd-v", InputPaste, Some("Input")),
             ]
         } else {
             [
                 KeyBinding::new("ctrl-n", AddDownload, None),
                 KeyBinding::new("ctrl-f", FindInList, None),
                 KeyBinding::new("ctrl-v", PasteLinks, None),
+                KeyBinding::new("ctrl-v", InputPaste, Some("Input")),
             ]
         });
         Self::on_shortcut::<AddDownload>(window, cx, |shell, window, cx| {
-            open_add_dialog(shell, String::new(), window, cx);
+            let s = shell.read(cx);
+            if s.active_tab == ActiveTab::Torrents && s.section != NavSection::Settings {
+                open_add_torrent_dialog(shell, String::new(), window, cx);
+            } else {
+                open_add_dialog(shell, String::new(), window, cx);
+            }
         });
         Self::on_shortcut::<FindInList>(window, cx, |shell, window, cx| {
             let s = shell.read(cx);
@@ -273,14 +428,33 @@ impl AppShell {
         });
     }
 
-    /// Takes links from the clipboard to where the user is: LinkGrabber
-    /// collects them, every other page opens the Add dialog with them.
+    /// Takes links from the clipboard to where the user is: a `magnet:?` URI
+    /// opens the Add Torrent dialog from either tab; HTTP links go to
+    /// LinkGrabber or the Add Download dialog.
     pub fn paste_links(shell: Entity<Self>, window: &mut Window, cx: &mut App) {
         let text = cx
             .read_from_clipboard()
             .and_then(|item| item.text())
             .unwrap_or_default();
+        if let Some(magnet) = extract_magnet_uri(&text) {
+            if shell.read(cx).torrents.is_some() {
+                shell.update(cx, |s, cx| s.switch_tab(ActiveTab::Torrents, cx));
+                open_add_torrent_dialog(shell, magnet, window, cx);
+            } else {
+                shell.update(cx, |s, cx| {
+                    s.set_status("Torrents are unavailable right now.", true, cx);
+                });
+            }
+            return;
+        }
         let urls = extract_urls(&text);
+        if urls.is_empty()
+            && shell.read(cx).active_tab == ActiveTab::Torrents
+            && shell.read(cx).section != NavSection::Settings
+        {
+            open_add_torrent_dialog(shell, String::new(), window, cx);
+            return;
+        }
         if shell.read(cx).section != NavSection::LinkGrabber {
             open_add_dialog(shell, urls.join("\n"), window, cx);
         } else if urls.is_empty() {
@@ -399,8 +573,14 @@ impl AppShell {
                         show_from_tray(window);
                     });
                 }
-                TrayAction::PauseAll => self.pause_all(cx),
-                TrayAction::ResumeAll => self.resume_all(cx),
+                TrayAction::PauseAll => {
+                    self.pause_all_inner(true, cx);
+                    self.torrent_pause_all(cx);
+                }
+                TrayAction::ResumeAll => {
+                    self.resume_all_inner(true, cx);
+                    self.torrent_resume_all(cx);
+                }
                 TrayAction::Quit => self.quit_app(cx),
             }
         }
@@ -432,6 +612,18 @@ impl AppShell {
         cx.quit();
     }
 
+    fn append_sticky_warning(&mut self, msg: String) {
+        match &self.sticky_warning {
+            Some(existing) if existing.contains(&msg) => {}
+            Some(existing) => {
+                self.sticky_warning = Some(format!("{existing} • {msg}").into());
+            }
+            None => {
+                self.sticky_warning = Some(msg.into());
+            }
+        }
+    }
+
     pub fn refresh_snapshot(&mut self, now: Instant) {
         if let Some((_, _, at)) = &self.status_banner
             && now.saturating_duration_since(*at) >= STATUS_LIFE
@@ -439,7 +631,7 @@ impl AppShell {
             self.status_banner = None;
         }
         if let Some(msg) = self.store.take_settings_warning() {
-            self.sticky_warning = Some(msg.into());
+            self.append_sticky_warning(msg);
         }
         if let Some(err) = self.manager.take_cleanup_errors().into_iter().last() {
             self.status_banner = Some((err.into(), true, now));
@@ -448,6 +640,549 @@ impl AppShell {
         self.grab_packages = self.grabber.snapshot();
         self.rates.update(&self.rows, now);
         self.rebuild_visible();
+        self.refresh_torrent_snapshot(now);
+    }
+
+    pub fn attach_torrents(
+        &mut self,
+        backend: Option<Arc<dyn TorrentBackend>>,
+        init_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.torrents = backend;
+        if let Some(err) = init_error {
+            self.append_sticky_warning(err.clone());
+            self.torrent_init_error = Some(err);
+        }
+        self.refresh_torrent_snapshot(Instant::now());
+        cx.notify();
+    }
+
+    pub fn refresh_torrent_snapshot(&mut self, now: Instant) {
+        let Some(backend) = self.torrents.clone() else {
+            return;
+        };
+        let mut toast_msgs = Vec::new();
+        let mut toast_is_err = false;
+        let mut sticky_msgs = Vec::new();
+        for notice in backend.take_notices() {
+            if notice.message.contains("reset to defaults") {
+                sticky_msgs.push(notice.message);
+            } else {
+                toast_is_err |= notice.is_error;
+                toast_msgs.push(notice.message);
+            }
+        }
+        for msg in sticky_msgs {
+            self.append_sticky_warning(msg);
+        }
+        if !toast_msgs.is_empty() {
+            self.status_banner = Some((toast_msgs.join(" • ").into(), toast_is_err, now));
+        }
+        if self.torrent_settings_inflight == 0 {
+            self.torrent_settings = backend.settings();
+        }
+        self.torrent_rows = backend.snapshot();
+        self.torrent_rates.update(&self.torrent_rows, now);
+        self.rebuild_visible_torrents();
+        self.torrent_details = if self.torrent_details_row().is_some() {
+            self.torrents.as_ref().and_then(|b| b.selected_details())
+        } else {
+            None
+        };
+    }
+
+    fn sync_backend_torrent_selection(&mut self) {
+        let visible_sel = (self.active_tab == ActiveTab::Torrents
+            && self.section != NavSection::Settings
+            && self.torrent_inspector_open)
+            .then_some(self.selected_torrent_id)
+            .flatten();
+        if let Some(backend) = &self.torrents {
+            backend.select_torrent(visible_sel);
+            self.torrent_details = visible_sel.and_then(|_| backend.selected_details());
+        } else {
+            self.torrent_details = None;
+        }
+    }
+
+    fn rebuild_visible_torrents(&mut self) {
+        self.visible_torrent_indices.clear();
+        for (idx, row) in self.torrent_rows.iter().enumerate() {
+            if !self.torrent_filter.matches(row) {
+                continue;
+            }
+            if !self.search_query.is_empty() {
+                let name = row.name.to_ascii_lowercase();
+                let v1 = row
+                    .infohash_v1
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let v2 = row
+                    .infohash_v2
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !name.contains(&self.search_query)
+                    && !v1.contains(&self.search_query)
+                    && !v2.contains(&self.search_query)
+                {
+                    continue;
+                }
+            }
+            self.visible_torrent_indices.push(idx);
+        }
+        if let Some(sel) = self.selected_torrent_id
+            && !self
+                .visible_torrent_indices
+                .iter()
+                .any(|&i| self.torrent_rows[i].id == sel)
+        {
+            self.selected_torrent_id = self
+                .visible_torrent_indices
+                .first()
+                .map(|&i| self.torrent_rows[i].id);
+            self.sync_backend_torrent_selection();
+        }
+    }
+
+    /// Dispatches a blocking `TorrentBackend` call off the GPUI UI thread in strict
+    /// FIFO click order so rapid user actions never reorder on the thread pool.
+    fn run_torrent_op<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(Arc<dyn TorrentBackend>) -> Result<T, TorrentError> + Send + 'static,
+        on_done: impl FnOnce(&mut AppShell, Result<T, TorrentError>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.torrents.clone() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.torrent_op_queue.enqueue(
+            Box::new(move |b| {
+                let _ = tx.send(op(b));
+            }),
+            backend,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                on_done(shell, result, cx);
+                shell.refresh_torrent_snapshot(Instant::now());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn torrent_backend(&self) -> Option<Arc<dyn TorrentBackend>> {
+        self.torrents.clone()
+    }
+
+    pub fn torrent_init_error(&self) -> Option<&str> {
+        self.torrent_init_error.as_deref()
+    }
+
+    pub fn torrent_settings(&self) -> TorrentSettings {
+        self.torrent_settings.clone()
+    }
+
+    pub fn torrent_filter(&self) -> TorrentFilter {
+        self.torrent_filter
+    }
+
+    pub fn has_torrents(&self) -> bool {
+        !self.torrent_rows.is_empty()
+    }
+
+    pub fn visible_torrent_indices(&self) -> &[usize] {
+        &self.visible_torrent_indices
+    }
+
+    pub fn torrent_row_at(&self, idx: usize) -> Option<&TorrentSnapshot> {
+        self.torrent_rows.get(idx)
+    }
+
+    pub fn torrent_row(&self, id: TorrentId) -> Option<&TorrentSnapshot> {
+        self.torrent_rows.iter().find(|r| r.id == id)
+    }
+
+    pub fn torrent_details_for(&self, id: TorrentId) -> Option<&TorrentDetails> {
+        self.torrent_details.as_deref().filter(|d| d.id == id)
+    }
+
+    pub fn is_torrent_selected(&self, id: TorrentId) -> bool {
+        self.torrent_inspector_open && self.selected_torrent_id == Some(id)
+    }
+
+    pub fn torrent_down_speed(&self, id: TorrentId) -> f64 {
+        self.torrent_rates.down_speed_of(id)
+    }
+
+    pub fn torrent_up_speed(&self, id: TorrentId) -> f64 {
+        self.torrent_rates.up_speed_of(id)
+    }
+
+    pub fn torrent_eta_speed(&self, id: TorrentId) -> f64 {
+        self.torrent_rates.eta_speed_of(id)
+    }
+
+    pub fn torrent_rate_limit_of(&self, id: TorrentId) -> (u64, u64) {
+        self.torrent_row(id)
+            .map_or((0, 0), |r| (r.download_limit_bps, r.upload_limit_bps))
+    }
+
+    pub fn torrent_inspector_tab(&self) -> TorrentInspectorTab {
+        self.torrent_inspector_tab
+    }
+
+    pub fn set_torrent_inspector_tab(&mut self, tab: TorrentInspectorTab, cx: &mut Context<Self>) {
+        self.torrent_inspector_tab = tab;
+        cx.notify();
+    }
+
+    pub fn tracker_input(&self) -> &Entity<InputState> {
+        &self.tracker_input
+    }
+
+    pub fn switch_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        if self.section == NavSection::Settings {
+            self.section = NavSection::AllDownloads;
+        }
+        self.rebuild_visible();
+        self.rebuild_visible_torrents();
+        self.sync_backend_torrent_selection();
+        cx.notify();
+    }
+
+    pub fn select_torrent_filter(&mut self, filter: TorrentFilter, cx: &mut Context<Self>) {
+        self.active_tab = ActiveTab::Torrents;
+        if self.section == NavSection::Settings {
+            self.section = NavSection::AllDownloads;
+        }
+        self.torrent_filter = filter;
+        self.rebuild_visible_torrents();
+        self.sync_backend_torrent_selection();
+        cx.notify();
+    }
+
+    pub fn select_torrent_row(&mut self, id: TorrentId, cx: &mut Context<Self>) {
+        self.selected_torrent_id = Some(id);
+        self.torrent_inspector_open = true;
+        self.sync_backend_torrent_selection();
+        cx.notify();
+    }
+
+    pub fn close_torrent_details(&mut self, cx: &mut Context<Self>) {
+        self.torrent_inspector_open = false;
+        self.sync_backend_torrent_selection();
+        cx.notify();
+    }
+
+    pub fn on_torrent_added(&mut self, id: TorrentId, cx: &mut Context<Self>) {
+        self.active_tab = ActiveTab::Torrents;
+        if self.section == NavSection::Settings {
+            self.section = NavSection::AllDownloads;
+        }
+        self.torrent_filter = TorrentFilter::All;
+        self.selected_torrent_id = Some(id);
+        self.sync_backend_torrent_selection();
+        self.refresh_torrent_snapshot(Instant::now());
+        cx.notify();
+    }
+
+    pub fn torrent_pause(&mut self, id: TorrentId, cx: &mut Context<Self>) {
+        self.run_torrent_op(
+            move |b| b.pause(id),
+            |shell, res, cx| {
+                if let Err(err) = res {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn torrent_resume(&mut self, id: TorrentId, cx: &mut Context<Self>) {
+        self.run_torrent_op(
+            move |b| b.resume(id),
+            |shell, res, cx| {
+                if let Err(err) = res {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn torrent_pause_all(&mut self, cx: &mut Context<Self>) {
+        self.run_torrent_op(
+            |b| b.pause_all(),
+            |shell, res, cx| {
+                if let Err(err) = res {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn torrent_resume_all(&mut self, cx: &mut Context<Self>) {
+        self.run_torrent_op(
+            |b| b.resume_all(),
+            |shell, res, cx| {
+                if let Err(err) = res {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn torrent_force_recheck(&mut self, id: TorrentId, cx: &mut Context<Self>) {
+        self.run_torrent_op(
+            move |b| b.force_recheck(id),
+            |shell, res, cx| {
+                if let Err(err) = res {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn torrent_remove(&mut self, id: TorrentId, delete_files: bool, cx: &mut Context<Self>) {
+        self.run_torrent_op(
+            move |b| b.remove(id, delete_files),
+            |shell, res, cx| {
+                if let Err(err) = res {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn torrent_retry_delete(&mut self, id: TorrentId, cx: &mut Context<Self>) {
+        self.run_torrent_op(
+            move |b| b.retry_delete(id),
+            |shell, res, cx| {
+                if let Err(err) = res {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn torrent_set_file_priorities(
+        &mut self,
+        id: TorrentId,
+        priorities: Vec<(i32, u8)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_torrent_op(
+            move |b| b.set_file_priorities(id, priorities),
+            |shell, res, cx| {
+                if let Err(err) = res {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn torrent_set_seeding_limits(
+        &mut self,
+        id: TorrentId,
+        max_ratio: Option<f64>,
+        max_seed_minutes: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_torrent_op(
+            move |b| b.set_seeding_limits(id, max_ratio, max_seed_minutes),
+            |shell, res, cx| {
+                if let Err(err) = res {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn torrent_set_ignore_seeding(
+        &mut self,
+        id: TorrentId,
+        ignore: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_torrent_op(
+            move |b| b.set_ignore_seeding_limits(id, ignore),
+            |shell, res, cx| {
+                if let Err(err) = res {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn set_torrent_speed_limits(
+        &mut self,
+        target: Option<TorrentId>,
+        down_bps: u64,
+        up_bps: u64,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            Some(id) => {
+                self.run_torrent_op(
+                    move |b| b.set_torrent_rate_limits(id, down_bps, up_bps),
+                    |shell, res, cx| {
+                        if let Err(err) = res {
+                            shell.set_status(err.to_string(), true, cx);
+                        }
+                    },
+                    cx,
+                );
+            }
+            None => {
+                self.update_torrent_settings(
+                    move |ts| {
+                        ts.download_limit_bps = down_bps;
+                        ts.upload_limit_bps = up_bps;
+                    },
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub fn submit_add_tracker(
+        &mut self,
+        id: TorrentId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = self.tracker_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        if !is_valid_tracker_url(&url) {
+            self.set_status(
+                "Enter a valid http://, https://, udp://, or wss:// tracker URL",
+                true,
+                cx,
+            );
+            return;
+        }
+        let submitted = url.clone();
+        self.run_torrent_op(
+            move |b| b.add_tracker(id, url, 0),
+            move |shell, res, cx| match res {
+                Ok(()) => {
+                    let handle = shell.window_handle;
+                    let input = shell.tracker_input.clone();
+                    let _ = cx.update_window(handle, |_, window, cx| {
+                        if input.read(cx).value().trim() == submitted {
+                            input.update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+                        }
+                    });
+                }
+                Err(err) => {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn torrent_remove_tracker(&mut self, id: TorrentId, url: String, cx: &mut Context<Self>) {
+        self.run_torrent_op(
+            move |b| b.remove_tracker(id, url),
+            |shell, res, cx| {
+                if let Err(err) = res {
+                    shell.set_status(err.to_string(), true, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn update_torrent_settings(
+        &mut self,
+        edit: impl FnOnce(&mut TorrentSettings),
+        cx: &mut Context<Self>,
+    ) {
+        if self.torrents.is_none() {
+            self.set_status("Torrents are unavailable right now.", true, cx);
+            return;
+        }
+        edit(&mut self.torrent_settings);
+        let next = self.torrent_settings.clone();
+        *self
+            .pending_torrent_settings
+            .lock()
+            .expect("pending settings mutex poisoned") = Some(next);
+        self.torrent_settings_inflight += 1;
+        let pending = Arc::clone(&self.pending_torrent_settings);
+        self.run_torrent_op(
+            move |b| {
+                let latest = pending
+                    .lock()
+                    .expect("pending settings mutex poisoned")
+                    .take();
+                if let Some(cfg) = latest {
+                    b.update_settings(cfg)
+                } else {
+                    Ok(())
+                }
+            },
+            |shell, res, cx| {
+                shell.torrent_settings_inflight = shell.torrent_settings_inflight.saturating_sub(1);
+                if let Err(err) = res {
+                    shell.set_status(format!("Torrent settings were not saved: {err}"), true, cx);
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn open_torrent_folder(&mut self, id: TorrentId, cx: &mut Context<Self>) {
+        let Some(row) = self.torrent_row(id) else {
+            self.set_status("The save folder no longer exists", true, cx);
+            return;
+        };
+        if !row.ready_to_open {
+            self.set_status(
+                "Wait until the download finishes flushing to disk",
+                false,
+                cx,
+            );
+            return;
+        }
+        let dir = row.save_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let check_dir = dir.clone();
+            let exists = cx
+                .background_executor()
+                .spawn(async move { check_dir.exists() })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if exists {
+                    cx.reveal_path(&dir);
+                } else {
+                    shell.set_status("The save folder no longer exists", true, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn rebuild_visible(&mut self) {
@@ -520,9 +1255,19 @@ impl AppShell {
 
     /// The download shown in the details panel, if the panel is open.
     fn details_row(&self) -> Option<&DownloadSnapshot> {
-        let on_list = !matches!(self.section, NavSection::LinkGrabber | NavSection::Settings);
+        let on_list = self.active_tab == ActiveTab::Downloads
+            && !matches!(self.section, NavSection::LinkGrabber | NavSection::Settings);
         (on_list && self.inspector_open)
             .then(|| self.row(self.selected_id?))
+            .flatten()
+    }
+
+    /// The torrent shown in the right-hand inspector, if open.
+    fn torrent_details_row(&self) -> Option<&TorrentSnapshot> {
+        let on_torrents =
+            self.active_tab == ActiveTab::Torrents && self.section != NavSection::Settings;
+        (on_torrents && self.torrent_inspector_open)
+            .then(|| self.torrent_row(self.selected_torrent_id?))
             .flatten()
     }
 
@@ -530,6 +1275,8 @@ impl AppShell {
     pub fn page_width(&self, window: &Window) -> f32 {
         let details = if self.details_row().is_some() {
             DETAILS_WIDTH
+        } else if self.torrent_details_row().is_some() {
+            TORRENT_DETAILS_WIDTH
         } else {
             0.
         };
@@ -547,8 +1294,12 @@ impl AppShell {
     }
 
     pub fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
+        if section != NavSection::Settings {
+            self.active_tab = ActiveTab::Downloads;
+        }
         self.section = section;
         self.rebuild_visible();
+        self.sync_backend_torrent_selection();
         cx.notify();
     }
 
@@ -705,10 +1456,14 @@ impl AppShell {
         };
         self.grab_packages = self.grabber.snapshot();
         if switch_tab {
+            self.active_tab = ActiveTab::Downloads;
             self.section = NavSection::LinkGrabber;
+            self.sync_backend_torrent_selection();
         }
         // On the LinkGrabber page the new links are already in view.
-        if added > 0 && self.section != NavSection::LinkGrabber {
+        let viewing_grabber =
+            self.active_tab == ActiveTab::Downloads && self.section == NavSection::LinkGrabber;
+        if added > 0 && !viewing_grabber {
             self.set_status(
                 format!("{} added to LinkGrabber", count_of(added, "link")),
                 false,
@@ -805,7 +1560,9 @@ impl AppShell {
         }) {
             Ok(0) => self.set_status("No links are ticked", false, cx),
             Ok(n) => {
+                self.active_tab = ActiveTab::Downloads;
                 self.section = NavSection::AllDownloads;
+                self.sync_backend_torrent_selection();
                 self.refresh_snapshot(Instant::now());
                 let verb = if start_paused {
                     "added, paused"
@@ -903,7 +1660,9 @@ impl AppShell {
 
         if let Some(id) = first_id {
             self.selected_id = Some(id);
+            self.active_tab = ActiveTab::Downloads;
             self.section = NavSection::AllDownloads;
+            self.sync_backend_torrent_selection();
         }
         self.refresh_snapshot(Instant::now());
 
@@ -923,6 +1682,10 @@ impl AppShell {
     }
 
     pub fn pause_all(&mut self, cx: &mut Context<Self>) {
+        self.pause_all_inner(false, cx);
+    }
+
+    fn pause_all_inner(&mut self, quiet_if_empty: bool, cx: &mut Context<Self>) {
         let mut count = 0usize;
         for row in self.rows.clone() {
             if matches!(
@@ -936,12 +1699,16 @@ impl AppShell {
         self.refresh_snapshot(Instant::now());
         if count > 0 {
             self.set_status(format!("{} paused", count_of(count, "download")), false, cx);
-        } else {
+        } else if !quiet_if_empty {
             self.set_status("Nothing running to pause", false, cx);
         }
     }
 
     pub fn resume_all(&mut self, cx: &mut Context<Self>) {
+        self.resume_all_inner(false, cx);
+    }
+
+    fn resume_all_inner(&mut self, quiet_if_empty: bool, cx: &mut Context<Self>) {
         let mut count = 0usize;
         for row in self.rows.clone() {
             if row.state == DownloadState::Paused && self.manager.resume(row.id).is_ok() {
@@ -955,7 +1722,7 @@ impl AppShell {
                 false,
                 cx,
             );
-        } else {
+        } else if !quiet_if_empty {
             self.set_status("Nothing paused to resume", false, cx);
         }
     }
@@ -1023,24 +1790,127 @@ impl AppShell {
             })
     }
 
+    fn count_torrent_filter(&self, filter: TorrentFilter) -> usize {
+        self.torrent_rows
+            .iter()
+            .filter(|r| filter.matches(r))
+            .count()
+    }
+
+    fn render_torrent_filter_item(
+        &self,
+        filter: TorrentFilter,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let selected = self.active_tab == ActiveTab::Torrents
+            && self.section != NavSection::Settings
+            && self.torrent_filter == filter;
+        let count = self.count_torrent_filter(filter);
+        let raise = p.raise;
+
+        h_flex()
+            .id(filter.id())
+            .test_support()
+            .h(px(34.))
+            .px(px(10.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .text_color(p.fg2)
+            .hover(move |s| s.bg(raise))
+            .when(selected, |s| {
+                s.bg(p.raise)
+                    .text_color(p.fg)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.select_torrent_filter(filter, cx)))
+            .child(icon(filter.icon(), if selected { p.fg } else { p.fg3 }))
+            .child(div().flex_1().child(filter.title()))
+            .when(count > 0, |s| {
+                s.child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(gpui_kit::FontWeight::NORMAL)
+                        .text_color(p.fg3)
+                        .child(count.to_string()),
+                )
+            })
+    }
+
     fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let total_speed: f64 = self
+        let on_torrents = self.active_tab == ActiveTab::Torrents;
+        let http_speed: f64 = self
             .rows
             .iter()
             .filter(|r| r.state == DownloadState::Running)
             .map(|r| self.rates.speed_of(r.id))
             .sum();
-        let rate = human_rate(total_speed);
+        let torrent_down: f64 = self
+            .torrent_rows
+            .iter()
+            .map(|r| self.torrent_rates.down_speed_of(r.id))
+            .sum();
+        let torrent_up: f64 = self
+            .torrent_rows
+            .iter()
+            .map(|r| self.torrent_rates.up_speed_of(r.id))
+            .sum();
+
+        let rate = human_rate(http_speed);
         let (figure, unit) = rate.split_once(' ').unwrap_or((&rate, ""));
         let limit = self.settings.global_speed_limit_bps;
         let limit_label = if limit > 0 {
-            format!("Limit {}", human_rate(limit as f64))
+            format!("HTTP limit {}", human_rate(limit as f64))
         } else {
-            "No speed limit".to_string()
+            "No HTTP speed limit".to_string()
+        };
+
+        let ts = &self.torrent_settings;
+        let torrent_limit_label = match (ts.download_limit_bps > 0, ts.upload_limit_bps > 0) {
+            (false, false) => "No torrent limits".to_string(),
+            (true, false) => format!("↓ {}", human_rate(ts.download_limit_bps as f64)),
+            (false, true) => format!("↑ {}", human_rate(ts.upload_limit_bps as f64)),
+            (true, true) => format!(
+                "↓ {} / ↑ {}",
+                human_rate(ts.download_limit_bps as f64),
+                human_rate(ts.upload_limit_bps as f64)
+            ),
         };
         let raise = p.raise;
         // macOS draws its window buttons over this corner.
         let brand_left = if cfg!(target_os = "macos") { 84. } else { 22. };
+
+        let tab_switcher = div().px(px(12.)).pb(px(6.)).child(
+            segments(p)
+                .w_full()
+                .child(
+                    segment(
+                        "tab-downloads",
+                        !on_torrents && self.section != NavSection::Settings,
+                        p,
+                    )
+                    .flex_1()
+                    .px(px(6.))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.switch_tab(ActiveTab::Downloads, cx)),
+                    )
+                    .child("Downloads"),
+                )
+                .child(
+                    segment(
+                        "tab-torrents",
+                        on_torrents && self.section != NavSection::Settings,
+                        p,
+                    )
+                    .flex_1()
+                    .px(px(6.))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.switch_tab(ActiveTab::Torrents, cx)),
+                    )
+                    .child("Torrents"),
+                ),
+        );
 
         v_flex()
             .id("sidebar")
@@ -1066,6 +1936,7 @@ impl AppShell {
                             .child("ndownloader"),
                     ),
             )
+            .child(tab_switcher)
             .child(
                 v_flex()
                     .id("nav")
@@ -1073,30 +1944,38 @@ impl AppShell {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(12.))
-                    .pt(px(8.))
+                    .pt(px(6.))
                     .gap(px(2.))
-                    .children(
-                        [
-                            NavSection::AllDownloads,
-                            NavSection::Active,
-                            NavSection::Completed,
-                            NavSection::LinkGrabber,
-                        ]
-                        .map(|section| self.render_nav_item(section, p, cx)),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .pt(px(22.))
-                            .pb(px(6.))
-                            .text_size(px(12.))
-                            .text_color(p.fg3)
-                            .child("File types"),
-                    )
-                    .children(
-                        Category::ALL
-                            .map(|cat| self.render_nav_item(NavSection::Category(cat), p, cx)),
-                    ),
+                    .when(!on_torrents, |s| {
+                        s.children(
+                            [
+                                NavSection::AllDownloads,
+                                NavSection::Active,
+                                NavSection::Completed,
+                                NavSection::LinkGrabber,
+                            ]
+                            .map(|section| self.render_nav_item(section, p, cx)),
+                        )
+                        .child(
+                            div()
+                                .px(px(10.))
+                                .pt(px(22.))
+                                .pb(px(6.))
+                                .text_size(px(12.))
+                                .text_color(p.fg3)
+                                .child("File types"),
+                        )
+                        .children(
+                            Category::ALL
+                                .map(|cat| self.render_nav_item(NavSection::Category(cat), p, cx)),
+                        )
+                    })
+                    .when(on_torrents, |s| {
+                        s.children(
+                            TorrentFilter::ALL
+                                .map(|filter| self.render_torrent_filter_item(filter, p, cx)),
+                        )
+                    }),
             )
             .child(
                 v_flex()
@@ -1116,54 +1995,108 @@ impl AppShell {
                             ))
                             .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx)))
                     }))
-                    .child(
-                        v_flex()
-                            .px(px(10.))
-                            .pb(px(12.))
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(p.fg3)
-                                    .child("Total speed"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_size(px(22.))
-                                            .line_height(px(28.))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .child(figure.to_string()),
+                    .when(!on_torrents, |s| {
+                        s.child(
+                            v_flex()
+                                .px(px(10.))
+                                .pb(px(12.))
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(p.fg3)
+                                        .child("HTTP speed"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_baseline()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(22.))
+                                                .line_height(px(28.))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .child(figure.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .text_color(p.fg2)
+                                                .child(unit.to_string()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id("speed-cap-btn")
+                                .test_support()
+                                .h(px(34.))
+                                .px(px(10.))
+                                .gap(px(10.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .text_color(p.fg2)
+                                .hover(move |s| s.bg(raise))
+                                .on_click(on_click_open(cx, |shell, window, cx| {
+                                    open_speed_limit_dialog(shell, None, window, cx);
+                                }))
+                                .child(icon(IconName::Gauge, p.fg3))
+                                .child(div().min_w_0().truncate().child(limit_label)),
+                        )
+                    })
+                    .when(on_torrents, |s| {
+                        let available = self.torrents.is_some();
+                        s.child(
+                            v_flex()
+                                .px(px(10.))
+                                .pb(px(10.))
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(p.fg3)
+                                        .child("Torrent speed"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .child(format!("↓ {}", human_rate(torrent_down))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(p.fg2)
+                                        .child(format!("↑ {}", human_rate(torrent_up))),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id("torrent-speed-cap-btn")
+                                .test_support()
+                                .h(px(34.))
+                                .px(px(10.))
+                                .gap(px(10.))
+                                .rounded(px(8.))
+                                .text_color(if available { p.fg2 } else { p.fg3 })
+                                .when(available, |b| {
+                                    b.cursor_pointer().hover(move |s| s.bg(raise)).on_click(
+                                        on_click_open(cx, |shell, window, cx| {
+                                            open_torrent_speed_limit_dialog(
+                                                shell, None, window, cx,
+                                            );
+                                        }),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(p.fg2)
-                                            .child(unit.to_string()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .id("speed-cap-btn")
-                            .test_support()
-                            .h(px(34.))
-                            .px(px(10.))
-                            .gap(px(10.))
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .text_color(p.fg2)
-                            .hover(move |s| s.bg(raise))
-                            .on_click(on_click_open(cx, |shell, window, cx| {
-                                open_speed_limit_dialog(shell, None, window, cx);
-                            }))
-                            .child(icon(IconName::Gauge, p.fg3))
-                            .child(limit_label),
-                    )
+                                })
+                                .child(icon(IconName::Gauge, p.fg3))
+                                .child(div().min_w_0().truncate().child(if available {
+                                    torrent_limit_label
+                                } else {
+                                    "Torrents unavailable".into()
+                                })),
+                        )
+                    })
                     .child(
                         h_flex()
                             .gap(px(4.))
@@ -1207,10 +2140,14 @@ impl AppShell {
                 )
                 .into_any_element()
         };
-        let actions = match self.section {
-            NavSection::Settings => None,
-            NavSection::LinkGrabber => Some(self.render_grabber_actions(p, cx).into_any_element()),
-            _ => Some(self.render_download_actions(p, cx).into_any_element()),
+        let actions = if self.section == NavSection::Settings {
+            None
+        } else if self.active_tab == ActiveTab::Torrents {
+            Some(self.render_torrent_actions(p, cx).into_any_element())
+        } else if self.section == NavSection::LinkGrabber {
+            Some(self.render_grabber_actions(p, cx).into_any_element())
+        } else {
+            Some(self.render_download_actions(p, cx).into_any_element())
         };
 
         // Without window buttons at this end, line up with the page below.
@@ -1245,6 +2182,62 @@ impl AppShell {
         self.tray.is_some()
             && self.minimize_to_tray.load(Ordering::Relaxed)
             && !self.force_quit.load(Ordering::Relaxed)
+    }
+
+    fn render_torrent_actions(
+        &self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let can_pause = self
+            .torrent_rows
+            .iter()
+            .any(|r| r.stop_reason == StopReason::None && r.state != TorrentState::Deleting);
+        let can_resume = self.torrent_rows.iter().any(|r| {
+            r.stop_reason == StopReason::User
+                && !matches!(r.state, TorrentState::MissingFiles | TorrentState::Deleting)
+        });
+        let available = self.torrents.is_some();
+        let add = Button::new("add-torrent")
+            .h(px(34.))
+            .disabled(!available)
+            .icon(icon(
+                IconName::Plus,
+                if self.has_torrents() { p.bg } else { p.fg2 },
+            ))
+            .label("Add torrent")
+            .child(keycap("N"))
+            .on_click(on_click_open(cx, |shell, window, cx| {
+                open_add_torrent_dialog(shell, String::new(), window, cx);
+            }));
+
+        h_flex()
+            .gap(px(8.))
+            .when(can_pause, |s| {
+                s.child(
+                    Button::new("action-torrent-pause-all")
+                        .ghost()
+                        .h(px(34.))
+                        .icon(icon(IconName::Pause, p.fg2))
+                        .label("Pause all")
+                        .on_click(cx.listener(|this, _, _, cx| this.torrent_pause_all(cx))),
+                )
+            })
+            .when(can_resume, |s| {
+                s.child(
+                    Button::new("action-torrent-resume-all")
+                        .ghost()
+                        .h(px(34.))
+                        .icon(icon(IconName::Play, p.fg2))
+                        .label("Resume all")
+                        .on_click(cx.listener(|this, _, _, cx| this.torrent_resume_all(cx))),
+                )
+            })
+            .child(if self.has_torrents() {
+                add.primary()
+            } else {
+                add.outline()
+            })
     }
 
     fn render_download_actions(
@@ -1392,11 +2385,15 @@ impl AppShell {
                 .absolute()
                 .left_0()
                 .right_0()
-                .bottom(px(if self.section == NavSection::LinkGrabber {
-                    80.
-                } else {
-                    24.
-                }))
+                .bottom(px(
+                    if self.active_tab == ActiveTab::Downloads
+                        && self.section == NavSection::LinkGrabber
+                    {
+                        80.
+                    } else {
+                        24.
+                    },
+                ))
                 .flex()
                 .justify_center()
                 .px(px(24.))
@@ -1433,15 +2430,30 @@ pub fn page_title(text: &'static str) -> gpui_kit::Div {
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let page = match self.section {
-            NavSection::LinkGrabber => render_grabber(self, &p, cx).into_any_element(),
-            NavSection::Settings => render_settings(self, &p, cx).into_any_element(),
-            _ => render_downloads(self, &p, window, cx).into_any_element(),
+        let page = if self.section == NavSection::Settings {
+            render_settings(self, &p, cx).into_any_element()
+        } else if self.active_tab == ActiveTab::Torrents {
+            render_torrents(self, &p, window, cx).into_any_element()
+        } else if self.section == NavSection::LinkGrabber {
+            render_grabber(self, &p, cx).into_any_element()
+        } else {
+            render_downloads(self, &p, window, cx).into_any_element()
         };
-        let details = self
-            .details_row()
-            .cloned()
-            .map(|row| render_details(self, &row, &p, cx).w(px(DETAILS_WIDTH)));
+        let details = if let Some(row) = self.details_row().cloned() {
+            Some(render_details(self, &row, &p, cx).w(px(DETAILS_WIDTH)))
+        } else if let Some(row) = self.torrent_details_row().cloned() {
+            let det = self
+                .torrent_details
+                .as_ref()
+                .filter(|d| d.id == row.id)
+                .cloned();
+            Some(
+                render_torrent_inspector(self, &row, det.as_deref(), &p, cx)
+                    .w(px(TORRENT_DETAILS_WIDTH)),
+            )
+        } else {
+            None
+        };
 
         div()
             .flex()
@@ -2320,6 +3332,796 @@ mod tests {
 
             shell.update(cx, |s, cx| s.update_settings(|s| s.max_active = 5, cx));
             assert_eq!(store_check.load_settings().unwrap().max_active, 5);
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn torrents_tab_filters_layout_resume_all_and_magnet_paste_cancel(cx: &mut TestAppContext) {
+        use crate::app::ActiveTab;
+        use crate::torrent_backend::fake::FakeTorrentBackend;
+        use crate::torrents_view::TorrentFilter;
+        use ndownloader_torrent::manager::TorrentState;
+        use ndownloader_torrent::store::StopReason;
+
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let fake = std::sync::Arc::new(FakeTorrentBackend::new());
+        let id_dl = fake.push_row(
+            FakeTorrentBackend::sample_snapshot(1, "Ubuntu.iso", TorrentState::Downloading),
+            FakeTorrentBackend::sample_details(1),
+        );
+        let id_seed = fake.push_row(
+            FakeTorrentBackend::sample_snapshot(2, "Arch.iso", TorrentState::Seeding),
+            FakeTorrentBackend::sample_details(2),
+        );
+        let id_done = fake.push_row(
+            FakeTorrentBackend::sample_snapshot(3, "Fedora.iso", TorrentState::Completed),
+            FakeTorrentBackend::sample_details(3),
+        );
+        let id_paused = fake.push_row(
+            FakeTorrentBackend::sample_snapshot(4, "Debian.iso", TorrentState::Paused),
+            FakeTorrentBackend::sample_details(4),
+        );
+        let _id_missing = fake.push_row(
+            FakeTorrentBackend::sample_snapshot(5, "Missing.iso", TorrentState::MissingFiles),
+            FakeTorrentBackend::sample_details(5),
+        );
+        let _id_err = fake.push_row(
+            FakeTorrentBackend::sample_snapshot(6, "Broken.iso", TorrentState::Errored),
+            FakeTorrentBackend::sample_details(6),
+        );
+
+        let fake_dyn: std::sync::Arc<dyn crate::torrent_backend::TorrentBackend> = fake.clone();
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1200.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut s = AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                s.attach_torrents(Some(fake_dyn), None, cx);
+                s
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(shell.read(cx).active_tab, ActiveTab::Downloads);
+
+            window.click("tab-torrents", cx);
+            assert_eq!(shell.read(cx).active_tab, ActiveTab::Torrents);
+            assert_eq!(shell.read(cx).visible_torrent_indices.len(), 6);
+
+            // Check sidebar filter counts & filtering.
+            window.click("nav-torrent-downloading", cx);
+            assert_eq!(shell.read(cx).torrent_filter, TorrentFilter::Downloading);
+            assert_eq!(shell.read(cx).visible_torrent_indices.len(), 1);
+            window.click("nav-torrent-seeding", cx);
+            assert_eq!(shell.read(cx).visible_torrent_indices.len(), 1);
+            window.click("nav-torrent-missing", cx);
+            assert_eq!(shell.read(cx).visible_torrent_indices.len(), 1);
+            window.click("nav-torrent-errored", cx);
+            assert_eq!(shell.read(cx).visible_torrent_indices.len(), 1);
+            window.click("nav-torrent-all", cx);
+            assert_eq!(shell.read(cx).visible_torrent_indices.len(), 6);
+
+            // Roomy <-> Compact toggle works on Torrents tab too.
+            window.click("torrent-layout-compact", cx);
+            assert_eq!(shell.read(cx).list_layout(), ListLayout::Compact);
+            window.click("torrent-layout-roomy", cx);
+            assert_eq!(shell.read(cx).list_layout(), ListLayout::Roomy);
+
+            // Resume all resumes User-paused rows but NEVER restarts SeedingLimit rows.
+            window.click("action-torrent-resume-all", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        {
+            let st = fake.state.lock().unwrap();
+            assert_eq!(
+                st.rows.iter().find(|r| r.id == id_paused).unwrap().state,
+                TorrentState::Downloading
+            );
+            assert_eq!(
+                st.rows
+                    .iter()
+                    .find(|r| r.id == id_done)
+                    .unwrap()
+                    .stop_reason,
+                StopReason::SeedingLimit
+            );
+            assert_eq!(
+                st.rows.iter().find(|r| r.id == id_dl).unwrap().state,
+                TorrentState::Downloading
+            );
+            assert_eq!(
+                st.rows.iter().find(|r| r.id == id_seed).unwrap().state,
+                TorrentState::Seeding
+            );
+        }
+
+        // Paste a magnet:? link from Downloads tab -> switches to Torrents and opens Add Torrent modal.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("tab-downloads", cx);
+            assert_eq!(shell.read(cx).active_tab, ActiveTab::Downloads);
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Test".into(),
+            ));
+            let paste = if cfg!(target_os = "macos") {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            };
+            window.press(paste, cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+
+        // Cancel the dialog -> PreviewGuard cancels the in-flight magnet preview cleanly.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(shell.read(cx).active_tab, ActiveTab::Torrents);
+            window.click("add-torrent-cancel", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        assert_eq!(
+            fake.state.lock().unwrap().canceled_previews.len(),
+            1,
+            "dismissing Add Torrent dialog must cancel active magnet preview off-UI"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn add_torrent_preview_existing_warning_add_now_and_remove_default(cx: &mut TestAppContext) {
+        use crate::torrent_backend::fake::FakeTorrentBackend;
+        use crate::torrent_dialogs::{open_add_torrent_dialog, open_add_torrent_dialog_with_bytes};
+        use ndownloader_torrent::file_priority;
+        use ndownloader_torrent::manager::{TorrentPreview, TorrentState};
+        use ndownloader_torrent::paths::SanitizedTorrentFile;
+
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let fake = std::sync::Arc::new(FakeTorrentBackend::new());
+        fake.state.lock().unwrap().inspect_result = Some(Ok(TorrentPreview {
+            name: "SeedPack".into(),
+            infohash_v1: Some("b".repeat(40)),
+            infohash_v2: None,
+            total_size: 12_000_000,
+            is_private: false,
+            comment: String::new(),
+            created_by: String::new(),
+            trackers: vec![],
+            files: vec![
+                SanitizedTorrentFile {
+                    index: 0,
+                    relative_path: "already_here.iso".into(),
+                    size: 8_000_000,
+                },
+                SanitizedTorrentFile {
+                    index: 1,
+                    relative_path: "extras.txt".into(),
+                    size: 4_000_000,
+                },
+            ],
+            existing_files: vec![true, false],
+            is_duplicate: false,
+            torrent_bytes: b"fake-torrent-bytes".to_vec(),
+        }));
+
+        let fake_dyn: std::sync::Arc<dyn crate::torrent_backend::TorrentBackend> = fake.clone();
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1200.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut s = AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                s.attach_torrents(Some(fake_dyn), None, cx);
+                s
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        // 1. `.torrent` preview with pre-existing file warning (non-blocking), file checkbox skip, start paused.
+        cx.update_window(window.into(), |_, window, cx| {
+            open_add_torrent_dialog_with_bytes(
+                shell.clone(),
+                b"fake-torrent-bytes".to_vec(),
+                window,
+                cx,
+            );
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let warn = window.find("add-torrent-existing-warning");
+            assert!(
+                warn.label().is_some_and(|t| t.contains("already exist")),
+                "expected non-blocking existing-file warning"
+            );
+            window.click("add-torrent-file-1", cx);
+            window.click("add-torrent-start-paused", cx);
+            window.click("add-torrent-confirm", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+
+        let added_id = {
+            let st = fake.state.lock().unwrap();
+            assert_eq!(st.rows.len(), 1);
+            assert_eq!(st.rows[0].state, TorrentState::Paused);
+            let id = st.rows[0].id;
+            let det = st.details.get(&id).unwrap();
+            assert_eq!(det.files[0].priority, file_priority::NORMAL);
+            assert_eq!(det.files[1].priority, file_priority::SKIP);
+            id
+        };
+
+        // 2. "Add now" magnet before metadata arrives cancels preview and creates FetchingMetadata row.
+        cx.update_window(window.into(), |_, window, cx| {
+            open_add_torrent_dialog(
+                shell.clone(),
+                "magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=Fast".into(),
+                window,
+                cx,
+            );
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("add-torrent-add-now", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        {
+            let st = fake.state.lock().unwrap();
+            assert_eq!(st.rows.len(), 2);
+            assert_eq!(st.rows[1].state, TorrentState::FetchingMetadata);
+            assert!(!st.canceled_previews.is_empty());
+        }
+
+        // 3. Remove Torrent modal defaults to "Also delete downloaded files" = OFF.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let row_id = format!("torrent-row-{}", added_id.0);
+            window.click(gpui_kit::ElementId::Name(row_id.into()), cx);
+            window.click("torrent-action-remove", cx);
+            window.click("torrent-remove-confirm", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        assert_eq!(fake.state.lock().unwrap().removed, vec![(added_id, false)]);
+
+        // 4. Checking "Also delete downloaded files" passes delete_files = true.
+        let second_id = fake.state.lock().unwrap().rows[0].id;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let row_id = format!("torrent-row-{}", second_id.0);
+            window.click(gpui_kit::ElementId::Name(row_id.into()), cx);
+            window.click("torrent-action-remove", cx);
+            window.click("torrent-remove-delete-files", cx);
+            window.click("torrent-remove-confirm", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        assert_eq!(
+            fake.state.lock().unwrap().removed,
+            vec![(added_id, false), (second_id, true)]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn torrent_inspector_four_tabs_files_trackers_peers_speed_and_seeding_modals(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::torrent_backend::fake::FakeTorrentBackend;
+        use ndownloader_torrent::file_priority;
+        use ndownloader_torrent::manager::TorrentState;
+
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let mgr_check = manager.clone();
+        let fake = std::sync::Arc::new(FakeTorrentBackend::new());
+        let id = fake.push_row(
+            FakeTorrentBackend::sample_snapshot(1, "GamePack", TorrentState::Downloading),
+            FakeTorrentBackend::sample_details(1),
+        );
+
+        let fake_dyn: std::sync::Arc<dyn crate::torrent_backend::TorrentBackend> = fake.clone();
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1240.), px(760.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut s = AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                s.attach_torrents(Some(fake_dyn), None, cx);
+                s
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("tab-torrents", cx);
+            let row_el = format!("torrent-row-{}", id.0);
+            window.click(gpui_kit::ElementId::Name(row_el.into()), cx);
+            assert!(shell.read(cx).torrent_inspector_open);
+
+            // Files tab: toggle skip checkbox on file 1 and set file 0 to High priority.
+            window.click("torrent-tab-files", cx);
+            window.click("torrent-file-check-1", cx);
+            window.click("torrent-file-prio-0-high", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        {
+            let st = fake.state.lock().unwrap();
+            let det = st.details.get(&id).unwrap();
+            assert_eq!(det.files[0].priority, file_priority::HIGH);
+            assert_eq!(det.files[1].priority, file_priority::SKIP);
+        }
+
+        // Trackers tab: add a new tracker and remove the original tracker.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("torrent-tab-trackers", cx);
+            window.click("torrent-tracker-input", cx);
+            window.input("https://added.tracker.example/announce", cx);
+            window.click("torrent-tracker-add", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        assert_eq!(
+            fake.state
+                .lock()
+                .unwrap()
+                .details
+                .get(&id)
+                .unwrap()
+                .trackers
+                .len(),
+            2
+        );
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("torrent-tracker-remove-0", cx);
+            // Peers tab renders cleanly.
+            window.click("torrent-tab-peers", cx);
+            window.render_frame(cx);
+            // Back to General -> edit seeding limits to Forever.
+            window.click("torrent-tab-general", cx);
+            window.click("torrent-details-seeding", cx);
+            window.click("seed-mode-forever", cx);
+            window.click("seed-apply", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        {
+            let st = fake.state.lock().unwrap();
+            assert_eq!(st.details.get(&id).unwrap().trackers.len(), 1);
+            assert_eq!(
+                st.details.get(&id).unwrap().trackers[0].url,
+                "https://added.tracker.example/announce"
+            );
+            assert!(st.rows[0].ignore_seeding_limits);
+        }
+
+        // Torrent global speed limits stay separate from HTTP global speed limit.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("torrent-speed-cap-btn", cx);
+            window.click("torrent-down-1m", cx);
+            window.click("torrent-up-512k", cx);
+            window.click("torrent-speed-apply", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        {
+            let ts = fake.state.lock().unwrap().settings.clone();
+            assert_eq!(ts.download_limit_bps, 1024 * 1024);
+            assert_eq!(ts.upload_limit_bps, 512 * 1024);
+            assert_eq!(
+                mgr_check.global_speed_limit_bps(),
+                0,
+                "changing torrent caps must not change HTTP speed limit"
+            );
+        }
+
+        // Close inspector.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("close-torrent-inspector", cx);
+            assert!(!shell.read(cx).torrent_inspector_open);
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn torrent_settings_persistence_v061_upgrade_and_corrupt_db_fallback(cx: &mut TestAppContext) {
+        use crate::torrent_backend::fake::FakeTorrentBackend;
+        use ndownloader_torrent::store::{EncryptionMode, TorrentStore};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+
+        // Part A: Seed a v0.6.1 `AppSettings` JSON row in `ndownloader.sqlite` + fresh `torrents.sqlite`.
+        let http_db = dir.path().join("ndownloader.sqlite");
+        let store = Store::open(&http_db).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&http_db).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', ?1)",
+                [r#"{"max_active":6,"threads_per_download":4,"global_speed_limit_bps":2097152,"force_http1":true,"minimize_to_tray":false,"clipboard_monitor":true,"theme":"Dark"}"#],
+            )
+            .unwrap();
+        }
+        let upgraded_http = store.load_settings().unwrap();
+        assert_eq!(upgraded_http.max_active, 6);
+        assert_eq!(upgraded_http.global_speed_limit_bps, 2_097_152);
+        assert!(upgraded_http.clipboard_monitor);
+
+        let torrent_db = dir.path().join("torrents").join("torrents.sqlite");
+        let tstore = TorrentStore::open(&torrent_db).unwrap();
+        let fake = std::sync::Arc::new(FakeTorrentBackend::with_store(tstore.clone()));
+        let fake_dyn: std::sync::Arc<dyn crate::torrent_backend::TorrentBackend> = fake.clone();
+
+        let manager = Manager::new(ManagerOptions::with_store(store.clone())).unwrap();
+        let grabber = LinkGrabber::new(manager.clone());
+        let store_check = store.clone();
+        let window = cx.open_window(size(px(1200.), px(1400.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut s = AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    upgraded_http.clone(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                s.attach_torrents(Some(fake_dyn), None, cx);
+                s
+            });
+            Root::new(view, window, cx)
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+            window.click("settings-torrent-upnp", cx);
+            window.click("settings-torrent-lsd", cx);
+            window.click("settings-torrent-enc-require", cx);
+            window.click("settings-torrent-max-downloads-more", cx);
+            window.click("settings-torrent-port", cx);
+            window.click("settings-torrent-port-input", cx);
+            let select_all = if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            };
+            window.press(select_all, cx);
+            window.input("51413", cx);
+            window.click("torrent-port-save", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+
+        let persisted_ts = tstore.load_settings().unwrap();
+        assert!(persisted_ts.enable_upnp);
+        assert!(persisted_ts.enable_lsd);
+        assert_eq!(persisted_ts.encryption_mode, EncryptionMode::Require);
+        assert_eq!(persisted_ts.max_active_downloads, 4);
+        assert_eq!(persisted_ts.listen_port, 51413);
+        // Existing v0.6.1 HTTP settings stay intact.
+        let persisted_http = store_check.load_settings().unwrap();
+        assert_eq!(persisted_http.max_active, 6);
+        assert_eq!(persisted_http.global_speed_limit_bps, 2_097_152);
+
+        // Part B: Corrupt `torrents.sqlite` fallback keeps HTTP working and shows sticky warning banner.
+        let (manager2, grabber2, store2) = test_manager();
+        let mgr2_check = manager2.clone();
+        let window2 = cx.open_window(size(px(1100.), px(680.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut s = AppShell::new(
+                    manager2,
+                    grabber2,
+                    None,
+                    store2,
+                    AppSettings::default(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                s.attach_torrents(
+                    None,
+                    Some(
+                        "Torrents could not start (database corrupted); HTTP downloads still work."
+                            .into(),
+                    ),
+                    cx,
+                );
+                s
+            });
+            Root::new(view, window, cx)
+        });
+
+        cx.update_window(window2.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .find("status-banner")
+                    .label()
+                    .is_some_and(|t| t.contains("Torrents could not start"))
+            );
+            // Visiting Torrents tab and Settings renders cleanly without crashing.
+            window.click("tab-torrents", cx);
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+            // HTTP Downloads still work normally.
+            window.click("tab-downloads", cx);
+            window.click("add-url", cx);
+            window.input("https://example.com/still-works.bin", cx);
+            window.click("add-paused", cx);
+            assert_eq!(mgr2_check.snapshot().len(), 1);
+        })
+        .expect("window update succeeded");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_v_pastes_into_focused_inputs_and_torrent_ui_edge_states_work(cx: &mut TestAppContext) {
+        use super::is_valid_tracker_url;
+        use crate::torrent_backend::fake::FakeTorrentBackend;
+        use crate::torrent_dialogs::open_add_torrent_dialog;
+        use gpui_kit::component::WindowExt as _;
+        use ndownloader_torrent::manager::TorrentState;
+        use ndownloader_torrent::store::StopReason;
+
+        // 1. Tracker URL validation rejects empty hosts / whitespace / control chars.
+        assert!(!is_valid_tracker_url("http://"));
+        assert!(!is_valid_tracker_url("https:///announce"));
+        assert!(!is_valid_tracker_url("https://tracker.example/a b"));
+        assert!(!is_valid_tracker_url("udp://tracker.example\n/announce"));
+        assert!(is_valid_tracker_url(
+            "https://tracker.example:8443/announce"
+        ));
+        assert!(is_valid_tracker_url("udp://[::1]:6969"));
+
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let fake = std::sync::Arc::new(FakeTorrentBackend::new());
+
+        let mut missing_row =
+            FakeTorrentBackend::sample_snapshot(1, "Unplugged", TorrentState::MissingFiles);
+        missing_row.stop_reason = StopReason::None;
+        let missing_id = fake.push_row(missing_row, FakeTorrentBackend::sample_details(1));
+
+        let mut err_nometa =
+            FakeTorrentBackend::sample_snapshot(2, "BadMagnet", TorrentState::Errored);
+        err_nometa.has_metadata = false;
+        let err_id = fake.push_row(err_nometa, FakeTorrentBackend::sample_details(2));
+
+        let mut deleting_busy =
+            FakeTorrentBackend::sample_snapshot(3, "BusyDel", TorrentState::Deleting);
+        deleting_busy.deleting_in_flight = true;
+        let busy_id = fake.push_row(deleting_busy, FakeTorrentBackend::sample_details(3));
+
+        let fake_dyn: std::sync::Arc<dyn crate::torrent_backend::TorrentBackend> = fake.clone();
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1240.), px(760.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut s = AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                s.attach_torrents(Some(fake_dyn), None, cx);
+                s
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        let paste = if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        };
+        let find = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        };
+
+        // 2. Ctrl+V / Cmd+V inside the focused Search input pastes text into the search box
+        //    and does NOT trigger global PasteLinks (no dialog opens).
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press(find, cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            use gpui_kit::Focusable as _;
+            window.render_frame(cx);
+            assert!(
+                shell
+                    .read(cx)
+                    .search_input
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "FindInList must focus search_input"
+            );
+            cx.write_to_clipboard(ClipboardItem::new_string("Unplugged".into()));
+            window.press(paste, cx);
+            assert_eq!(
+                shell.read(cx).search_input.read(cx).value().as_ref(),
+                "Unplugged",
+                "Ctrl+V inside focused Search input must paste text into the input"
+            );
+            assert!(
+                !window.has_active_dialog(cx),
+                "Ctrl+V inside focused Search input must paste into input, not open PasteLinks"
+            );
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            assert_eq!(shell.read(cx).search_query(), "unplugged");
+            assert!(
+                !window.has_active_dialog(cx),
+                "PasteLinks deferred action must not fire after Input::Paste handled Ctrl+V"
+            );
+            // Clear search with real keyboard input so `InputEvent::Change` fires.
+            let select_all = if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            };
+            window.press(select_all, cx);
+            window.press("backspace", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, _, cx| {
+            assert_eq!(shell.read(cx).search_query(), "");
+        })
+        .expect("window update succeeded");
+
+        // 3. Ctrl+V / Cmd+V inside the Add Torrent dialog's magnet input pastes directly into it
+        //    (enabling the "Add now" button instead of firing global PasteLinks).
+        cx.update_window(window.into(), |_, window, cx| {
+            open_add_torrent_dialog(shell.clone(), String::new(), window, cx);
+            window.render_frame(cx);
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            ));
+            window.press(paste, cx);
+            window.render_frame(cx);
+            let _ = window.find("add-torrent-add-now");
+            window.click("add-torrent-cancel", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+
+        // 4. MissingFiles row offers Resume in inspector; Errored row without metadata resumes on row button;
+        //    closing inspector / switching to Downloads clears backend selected_id.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("tab-torrents", cx);
+            let miss_el = format!("torrent-row-{}", missing_id.0);
+            window.click(gpui_kit::ElementId::Name(miss_el.into()), cx);
+            assert_eq!(fake.state.lock().unwrap().selected_id, Some(missing_id));
+            window.click("torrent-action-pause-resume", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        assert_eq!(
+            fake.state
+                .lock()
+                .unwrap()
+                .rows
+                .iter()
+                .find(|r| r.id == missing_id)
+                .unwrap()
+                .state,
+            TorrentState::Downloading,
+            "MissingFiles primary inspector button must call resume()"
+        );
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Errored metadata-less row action button calls resume() (not force_recheck).
+            let err_btn = format!("torrent-row-action-{}", err_id.0);
+            window.click(gpui_kit::ElementId::Name(err_btn.into()), cx);
+            // Deleting-in-flight row selects cleanly and disables Remove button.
+            let busy_el = format!("torrent-row-{}", busy_id.0);
+            window.click(gpui_kit::ElementId::Name(busy_el.into()), cx);
+            window.click("torrent-action-remove", cx);
+            assert!(
+                !window.has_active_dialog(cx),
+                "Remove must stay disabled while deleting_in_flight is true"
+            );
+            // Switching to Downloads tab clears backend selection so details stop polling.
+            window.click("tab-downloads", cx);
+            assert_eq!(fake.state.lock().unwrap().selected_id, None);
+            assert!(shell.read(cx).torrent_details.is_none());
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        assert!(
+            fake.state.lock().unwrap().rechecked.is_empty(),
+            "Errored row without metadata must resume instead of calling force_recheck"
+        );
+        assert_eq!(
+            fake.state
+                .lock()
+                .unwrap()
+                .rows
+                .iter()
+                .find(|r| r.id == err_id)
+                .unwrap()
+                .state,
+            TorrentState::Downloading
+        );
+
+        // 5. When `torrents` is `None`, updating torrent settings does not leak `torrent_settings_inflight`.
+        cx.update_window(window.into(), |_, window, cx| {
+            shell.update(cx, |s, cx| {
+                s.torrents = None;
+                s.update_torrent_settings(|ts| ts.enable_dht = false, cx);
+                assert_eq!(s.torrent_settings_inflight, 0);
+            });
+            window.render_frame(cx);
+            window.click("tab-torrents", cx);
+            window.click("torrent-speed-cap-btn", cx);
+            assert!(
+                !window.has_active_dialog(cx),
+                "speed cap button must be inactive when torrents backend is unavailable"
+            );
         })
         .expect("window update succeeded");
     }

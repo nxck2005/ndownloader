@@ -240,7 +240,7 @@ fn nearest_existing_dir(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-fn same_volume(a: &Path, b: &Path) -> bool {
+pub fn same_volume(a: &Path, b: &Path) -> bool {
     let (Some(pa), Some(pb)) = (nearest_existing_dir(a), nearest_existing_dir(b)) else {
         return true;
     };
@@ -278,33 +278,66 @@ fn same_volume(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Identifies which subsystem owns a [`SpaceReservations`] entry so HTTP
+/// `DownloadId(1)` and BitTorrent `TorrentId(1)` never collide in the shared
+/// disk-space ledger.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ReservationKey {
+    Http(DownloadId),
+    Torrent(i64),
+}
+
 #[derive(Clone, Debug)]
 struct SpaceEntry {
     dir: PathBuf,
-    part: PathBuf,
+    /// `(path, expected_size)` pairs so each file's allocated credit is clamped
+    /// to its own expected size (preventing one oversized or block-rounded file
+    /// from cancelling out space needed by other files).
+    files: Vec<(PathBuf, u64)>,
     total_size: u64,
+    generation: u64,
 }
 
-/// Shared best-effort disk-space ledger across concurrent downloads so multiple
-/// large downloads cannot together over-commit the free space on one volume.
+#[derive(Default, Debug)]
+struct SpaceLedger {
+    entries: HashMap<ReservationKey, SpaceEntry>,
+    next_gen: u64,
+}
+
+/// Shared best-effort disk-space ledger across concurrent HTTP downloads and
+/// BitTorrent transfers so multiple large items cannot together over-commit the
+/// free space on one volume.
 #[derive(Clone, Default, Debug)]
 pub struct SpaceReservations {
-    inner: Arc<Mutex<HashMap<DownloadId, SpaceEntry>>>,
+    inner: Arc<Mutex<SpaceLedger>>,
     available_cap: Option<u64>,
 }
 
-/// RAII release handle for one download's disk-space reservation.
+/// RAII release handle for one HTTP download or torrent disk-space reservation.
 pub struct SpaceGuard {
-    id: DownloadId,
-    inner: Arc<Mutex<HashMap<DownloadId, SpaceEntry>>>,
+    key: ReservationKey,
+    generation: u64,
+    inner: Arc<Mutex<SpaceLedger>>,
 }
 
 impl Drop for SpaceGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.inner.lock() {
-            map.remove(&self.id);
+        if let Ok(mut ledger) = self.inner.lock()
+            && ledger
+                .entries
+                .get(&self.key)
+                .is_some_and(|entry| entry.generation == self.generation)
+        {
+            ledger.entries.remove(&self.key);
         }
     }
+}
+
+fn total_allocated(files: &[(PathBuf, u64)]) -> u64 {
+    files
+        .iter()
+        .map(|(p, expected)| allocated_size(p).min(*expected))
+        .fold(0u64, u64::saturating_add)
 }
 
 impl SpaceReservations {
@@ -321,13 +354,9 @@ impl SpaceReservations {
         }
     }
 
-    /// Checks that `dir` has enough free space for `total_size` minus bytes
-    /// already allocated in `part` and minus what other active downloads on the
-    /// same volume still need, then records this download until the returned
-    /// guard drops.
-    ///
-    /// If the OS cannot report free space, this succeeds and still tracks the
-    /// reservation so subsequent checks stay conservative.
+    /// Checks that `dir` has enough free space for an HTTP download's
+    /// `total_size` minus bytes already allocated in `part` and minus what
+    /// other active downloads/torrents on the same volume still need.
     pub fn check_and_reserve(
         &self,
         id: DownloadId,
@@ -335,11 +364,73 @@ impl SpaceReservations {
         part: &Path,
         total_size: u64,
     ) -> Result<SpaceGuard, CoreError> {
-        let mut map = self
+        self.check_and_reserve_many(
+            ReservationKey::Http(id),
+            dir,
+            &[(part.to_path_buf(), total_size)],
+            total_size,
+        )
+    }
+
+    /// Checks that `dir` has at least `needed` bytes available after subtracting
+    /// reservations held by other entries on the same volume, without creating
+    /// or altering a ledger entry (used before cross-volume moves).
+    pub fn check_available_for(
+        &self,
+        key: ReservationKey,
+        dir: &Path,
+        needed: u64,
+    ) -> Result<(), CoreError> {
+        let ledger = self
             .inner
             .lock()
             .expect("space reservations mutex poisoned");
-        let already = allocated_size(part);
+        let free = available_space(dir).map(|real| match self.available_cap {
+            Some(cap) => real.min(cap),
+            None => real,
+        });
+        if let Some(free) = free {
+            let other_reserved: u64 = ledger
+                .entries
+                .iter()
+                .filter(|&(&other_key, entry)| other_key != key && same_volume(dir, &entry.dir))
+                .map(|(_, entry)| {
+                    entry
+                        .total_size
+                        .saturating_sub(total_allocated(&entry.files))
+                })
+                .fold(0u64, u64::saturating_add);
+            let remaining_free = free.saturating_sub(other_reserved);
+            if needed > remaining_free {
+                return Err(CoreError::NotEnoughSpace {
+                    needed,
+                    available: remaining_free,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that `dir` has enough free space for `total_size` minus bytes
+    /// already allocated across `files` (each clamped to its expected size)
+    /// and minus what every other active HTTP download or torrent on the same
+    /// volume still needs, then records this reservation until the returned
+    /// guard drops.
+    ///
+    /// If the OS cannot report free space, this succeeds and still tracks the
+    /// reservation so subsequent checks stay conservative.
+    pub fn check_and_reserve_many(
+        &self,
+        key: ReservationKey,
+        dir: &Path,
+        files: &[(PathBuf, u64)],
+        total_size: u64,
+    ) -> Result<SpaceGuard, CoreError> {
+        let mut ledger = self
+            .inner
+            .lock()
+            .expect("space reservations mutex poisoned");
+        let already = total_allocated(files);
         let needed = total_size.saturating_sub(already);
 
         let free = available_space(dir).map(|real| match self.available_cap {
@@ -348,10 +439,15 @@ impl SpaceReservations {
         });
 
         if let Some(free) = free {
-            let other_reserved: u64 = map
+            let other_reserved: u64 = ledger
+                .entries
                 .iter()
-                .filter(|&(&other_id, entry)| other_id != id && same_volume(dir, &entry.dir))
-                .map(|(_, entry)| entry.total_size.saturating_sub(allocated_size(&entry.part)))
+                .filter(|&(&other_key, entry)| other_key != key && same_volume(dir, &entry.dir))
+                .map(|(_, entry)| {
+                    entry
+                        .total_size
+                        .saturating_sub(total_allocated(&entry.files))
+                })
                 .fold(0u64, u64::saturating_add);
             let remaining_free = free.saturating_sub(other_reserved);
             if needed > remaining_free {
@@ -362,16 +458,20 @@ impl SpaceReservations {
             }
         }
 
-        map.insert(
-            id,
+        ledger.next_gen = ledger.next_gen.wrapping_add(1);
+        let generation = ledger.next_gen;
+        ledger.entries.insert(
+            key,
             SpaceEntry {
                 dir: dir.to_path_buf(),
-                part: part.to_path_buf(),
+                files: files.to_vec(),
                 total_size,
+                generation,
             },
         );
         Ok(SpaceGuard {
-            id,
+            key,
+            generation,
             inner: Arc::clone(&self.inner),
         })
     }
@@ -536,6 +636,141 @@ mod tests {
         let _guard_b = budget
             .check_and_reserve(DownloadId(2), dir.path(), &part_b, 30 * 1024 * 1024)
             .unwrap();
+    }
+
+    #[test]
+    fn space_reservations_share_budget_between_http_and_multi_file_torrents_without_id_clash() {
+        let dir = tempfile::tempdir().unwrap();
+        let http_part = dir.path().join("http.bin.ndpart");
+        let t_file1 = dir.path().join("t1.bin");
+        let t_file2 = dir.path().join("t2.bin");
+        // Pre-write 1 MiB on disk for t_file1 so already-allocated bytes are credited.
+        fs::write(&t_file1, vec![0xAB; 1024 * 1024]).unwrap();
+        let already = allocated_size(&t_file1);
+        assert!(already >= 1024 * 1024);
+
+        let budget = SpaceReservations::with_available_cap(20 * 1024 * 1024);
+
+        // HTTP DownloadId(1) reserves 12 MiB.
+        let http_guard = budget
+            .check_and_reserve(DownloadId(1), dir.path(), &http_part, 12 * 1024 * 1024)
+            .unwrap();
+
+        // Torrent(1) shares ID 1 with HTTP DownloadId(1) — must NOT overwrite HTTP(1)!
+        // Needs 10 MiB total across two files, minus 1 MiB already on disk = ~9 MiB > 8 MiB left -> refused.
+        let err = budget
+            .check_and_reserve_many(
+                ReservationKey::Torrent(1),
+                dir.path(),
+                &[
+                    (t_file1.clone(), 5 * 1024 * 1024),
+                    (t_file2.clone(), 5 * 1024 * 1024),
+                ],
+                10 * 1024 * 1024,
+            )
+            .err()
+            .expect("HTTP(1) + Torrent(1) should share the 20 MiB volume budget");
+        assert!(matches!(err, CoreError::NotEnoughSpace { .. }));
+
+        // A 7 MiB wanted total (minus >=1 MiB already allocated = <=6 MiB needed) fits alongside HTTP(1).
+        let t_guard_old = budget
+            .check_and_reserve_many(
+                ReservationKey::Torrent(1),
+                dir.path(),
+                &[
+                    (t_file1.clone(), 3 * 1024 * 1024),
+                    (t_file2.clone(), 4 * 1024 * 1024),
+                ],
+                7 * 1024 * 1024,
+            )
+            .unwrap();
+
+        // Replacing Torrent(1)'s reservation before dropping the old guard keeps the new reservation live.
+        let t_guard_new = budget
+            .check_and_reserve_many(
+                ReservationKey::Torrent(1),
+                dir.path(),
+                &[
+                    (t_file1.clone(), 4 * 1024 * 1024),
+                    (t_file2.clone(), 4 * 1024 * 1024),
+                ],
+                8 * 1024 * 1024,
+            )
+            .unwrap();
+        drop(t_guard_old);
+
+        // HTTP(2) asking for 5 MiB must still see HTTP(1) (12 MiB) + Torrent(1) (~7 MiB) = ~19 MiB reserved.
+        assert!(
+            budget
+                .check_and_reserve(
+                    DownloadId(2),
+                    dir.path(),
+                    &dir.path().join("other.ndpart"),
+                    5 * 1024 * 1024,
+                )
+                .is_err()
+        );
+
+        drop(http_guard);
+        drop(t_guard_new);
+    }
+
+    #[test]
+    fn space_reservations_clamp_per_file_allocation_and_check_available_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = SpaceReservations::with_available_cap(10 * 1024 * 1024);
+
+        // File A is 6 MiB on disk even though torrent only expects 1 MiB for it;
+        // File B needs 8 MiB (0 on disk). Clamping per file ensures A's excess
+        // never masks B's 8 MiB requirement (total remaining needed = 8 MiB).
+        let file_a = dir.path().join("oversized_a.bin");
+        let file_b = dir.path().join("missing_b.bin");
+        fs::write(&file_a, vec![0xAA; 6 * 1024 * 1024]).unwrap();
+
+        let other = budget
+            .check_and_reserve(
+                DownloadId(1),
+                dir.path(),
+                &dir.path().join("other.ndpart"),
+                4 * 1024 * 1024,
+            )
+            .unwrap();
+        // Remaining free is 6 MiB; File B needs 8 MiB -> must fail despite File A being 6 MiB.
+        assert!(
+            budget
+                .check_and_reserve_many(
+                    ReservationKey::Torrent(1),
+                    dir.path(),
+                    &[
+                        (file_a.clone(), 1024 * 1024),
+                        (file_b.clone(), 8 * 1024 * 1024)
+                    ],
+                    9 * 1024 * 1024,
+                )
+                .is_err()
+        );
+
+        // `check_available_for` excludes its own key while respecting other reservations.
+        assert!(
+            budget
+                .check_available_for(ReservationKey::Torrent(1), dir.path(), 7 * 1024 * 1024)
+                .is_err()
+        );
+        assert!(
+            budget
+                .check_available_for(ReservationKey::Torrent(1), dir.path(), 5 * 1024 * 1024)
+                .is_ok()
+        );
+        assert!(
+            budget
+                .check_available_for(
+                    ReservationKey::Http(DownloadId(1)),
+                    dir.path(),
+                    9 * 1024 * 1024
+                )
+                .is_ok()
+        );
+        drop(other);
     }
 
     #[cfg(windows)]

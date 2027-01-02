@@ -17,6 +17,7 @@ repository = "https://github.com/nxck2005/ndownloader"
 [workspace.dependencies]
 ndownloader-core = { path = "crates/ndownloader-core" }
 ndownloader-ipc = { path = "crates/ndownloader-ipc" }
+ndownloader-torrent = { path = "crates/ndownloader-torrent" }
 bytes = "1"
 cxx = "1"
 cxx-build = "1"

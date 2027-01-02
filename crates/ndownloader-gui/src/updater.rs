@@ -69,27 +69,32 @@ impl Updater {
 
     /// Re-verifies the checksum and starts the installer. Call this last, after
     /// releasing SQLite, the Tokio runtime, and the single-instance lock.
-    pub fn install(&self) {
+    /// Returns `true` only if an installer process was actually launched.
+    pub fn install(&self) -> bool {
         let Some(update) = self.ready.lock().expect("update mutex poisoned").take() else {
-            return;
+            return false;
         };
         match sha256_file(&update.installer) {
             Ok(found) if found == update.sha256 => {}
             Ok(_) => {
                 eprintln!("ndownloader: refusing to start update because its checksum changed");
                 let _ = std::fs::remove_file(&update.installer);
-                return;
+                return false;
             }
             Err(err) => {
                 eprintln!("ndownloader: could not verify update before starting: {err}");
-                return;
+                return false;
             }
         }
-        if let Err(err) = Command::new(&update.installer)
+        match Command::new(&update.installer)
             .args(installer_args(self.reopen.load(Ordering::Relaxed)))
             .spawn()
         {
-            eprintln!("ndownloader: the update did not start: {err}");
+            Ok(_) => true,
+            Err(err) => {
+                eprintln!("ndownloader: the update did not start: {err}");
+                false
+            }
         }
     }
 }
@@ -132,7 +137,7 @@ mod tests {
             cancel: CancellationToken::new(),
         };
 
-        updater.install();
+        assert!(!updater.install());
         assert!(!path.exists(), "tampered installer should be removed");
         assert!(updater.ready_version().is_none());
     }

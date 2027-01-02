@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// Single guard for every rendered fraction. Collapses `NaN`, negative values,
 /// and zero safely to `0.0`.
 pub fn clamp_fraction(f: f64) -> f64 {
-    if f.is_nan() || f <= 0.0 {
+    if !f.is_finite() || f <= 0.0 {
         0.0
     } else if f > 1.0 {
         1.0
@@ -59,7 +59,7 @@ fn scaled_bytes(n: u64) -> String {
 }
 
 pub fn human_rate(bps: f64) -> String {
-    if bps.is_nan() || bps <= 0.0 {
+    if !bps.is_finite() || bps <= 0.0 {
         return "0 B/s".to_string();
     }
     // Rates keep the `.0` so the text does not jump as they change.
@@ -67,7 +67,7 @@ pub fn human_rate(bps: f64) -> String {
 }
 
 pub fn human_eta(remaining: u64, bps: f64) -> Option<String> {
-    if remaining == 0 || bps.is_nan() || bps <= 0.0 {
+    if remaining == 0 || !bps.is_finite() || bps <= 0.0 {
         return None;
     }
     let secs = (remaining as f64 / bps).ceil() as u64;
@@ -335,7 +335,10 @@ impl TorrentRateTracker {
                 self.fallback_down
                     .insert(row.id, row.download_rate_bps as f64);
             }
-            if matches!(row.state, TorrentState::Downloading | TorrentState::Seeding) {
+            if matches!(
+                row.state,
+                TorrentState::Downloading | TorrentState::Stalled | TorrentState::Seeding
+            ) {
                 live_up.insert(row.id);
                 self.up
                     .entry(row.id)

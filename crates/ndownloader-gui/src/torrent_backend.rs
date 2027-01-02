@@ -692,9 +692,13 @@ pub mod fake {
             upload_bps: u64,
         ) -> Result<(), TorrentError> {
             let mut s = self.state.lock().unwrap();
-            if !s.rows.iter().any(|r| r.id == id) {
-                return Err(TorrentError::NotFound(id));
-            }
+            let row = s
+                .rows
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or(TorrentError::NotFound(id))?;
+            row.download_limit_bps = download_bps;
+            row.upload_limit_bps = upload_bps;
             s.rate_limits.insert(id, (download_bps, upload_bps));
             Ok(())
         }

@@ -12,6 +12,7 @@ use crate::torrent_dialogs::{
 use crate::ui::{Palette, empty_art, icon, icon_tile, keycap, piece_strip, segment, segments};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
+    Disableable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
@@ -108,7 +109,10 @@ impl TorrentFilter {
             Self::Paused => row.state == TorrentState::Paused,
             Self::Checking => row.state == TorrentState::Checking,
             Self::MissingFiles => row.state == TorrentState::MissingFiles,
-            Self::Errored => matches!(row.state, TorrentState::Errored | TorrentState::Deleting),
+            Self::Errored => {
+                row.state == TorrentState::Errored
+                    || (row.state == TorrentState::Deleting && row.error.is_some())
+            }
         }
     }
 }
@@ -697,18 +701,22 @@ fn row_button(
 ) -> impl IntoElement + use<> {
     let id = row.id;
     let row_clone = row.clone();
+    let has_metadata = row.has_metadata;
     let (name, tip) = match row.state {
         TorrentState::Deleting => (IconName::RotateCw, "Retry delete"),
         TorrentState::MissingFiles => (IconName::FolderOpen, "Locate files"),
-        TorrentState::Errored => (IconName::RotateCw, "Force Recheck"),
+        TorrentState::Errored if has_metadata => (IconName::RotateCw, "Force Recheck"),
+        TorrentState::Errored => (IconName::Play, "Resume"),
         TorrentState::Paused => (IconName::Play, "Resume"),
         TorrentState::Completed => (IconName::Play, "Keep seeding"),
         _ => (IconName::Pause, "Pause"),
     };
     let state = row.state;
+    let disabled = state == TorrentState::Deleting && row.deleting_in_flight;
 
     Button::new(SharedString::from(format!("torrent-row-action-{}", id.0)))
         .ghost()
+        .disabled(disabled)
         .icon(icon(name, p.fg2))
         .tooltip(tip)
         .on_click(on_click_open(cx, move |shell, window, cx| match state {
@@ -718,10 +726,10 @@ fn row_button(
             TorrentState::MissingFiles => {
                 open_change_torrent_folder_dialog(shell, row_clone.clone(), window, cx);
             }
-            TorrentState::Errored => {
+            TorrentState::Errored if has_metadata => {
                 shell.update(cx, |s, cx| s.torrent_force_recheck(id, cx));
             }
-            TorrentState::Paused | TorrentState::Completed => {
+            TorrentState::Errored | TorrentState::Paused | TorrentState::Completed => {
                 shell.update(cx, |s, cx| s.torrent_resume(id, cx));
             }
             _ => {
@@ -739,8 +747,13 @@ fn torrent_row_menu(
     let Some(row) = entity.read(cx).torrent_row(id).cloned() else {
         return menu;
     };
-    let is_stopped = row.stop_reason.is_stopped();
+    let show_resume = row.stop_reason.is_stopped()
+        || matches!(
+            row.state,
+            TorrentState::MissingFiles | TorrentState::Errored
+        );
     let is_deleting = row.state == TorrentState::Deleting;
+    let deleting_in_flight = row.deleting_in_flight;
     let magnet = entity
         .read(cx)
         .torrent_details_for(id)
@@ -750,7 +763,7 @@ fn torrent_row_menu(
 
     let pause_label = if row.stop_reason == StopReason::SeedingLimit {
         "Keep seeding"
-    } else if is_stopped {
+    } else if show_resume {
         "Resume"
     } else {
         "Pause"
@@ -774,7 +787,7 @@ fn torrent_row_menu(
     menu.when(!is_deleting, |m| {
         m.item(PopupMenuItem::new(pause_label).on_click(move |_, _, cx| {
             e1.update(cx, |s, cx| {
-                if is_stopped {
+                if show_resume {
                     s.torrent_resume(id, cx);
                 } else {
                     s.torrent_pause(id, cx);
@@ -835,15 +848,19 @@ fn torrent_row_menu(
     .when(is_deleting, |m| {
         let e_retry = entity.clone();
         m.item(
-            PopupMenuItem::new("Retry delete").on_click(move |_, _, cx| {
-                e_retry.update(cx, |s, cx| s.torrent_retry_delete(id, cx));
-            }),
+            PopupMenuItem::new("Retry delete")
+                .disabled(deleting_in_flight)
+                .on_click(move |_, _, cx| {
+                    e_retry.update(cx, |s, cx| s.torrent_retry_delete(id, cx));
+                }),
         )
     })
     .separator()
     .item(
-        PopupMenuItem::new("Remove...").on_click(move |_, window, cx| {
-            open_remove_torrent_dialog(e8.clone(), r_rem.clone(), window, cx);
-        }),
+        PopupMenuItem::new("Remove...")
+            .disabled(deleting_in_flight)
+            .on_click(move |_, window, cx| {
+                open_remove_torrent_dialog(e8.clone(), r_rem.clone(), window, cx);
+            }),
     )
 }

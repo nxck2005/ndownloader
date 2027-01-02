@@ -31,20 +31,25 @@ use ndownloader_torrent::manager::{
     AddMagnetNowRequest, AddTorrentRequest, MagnetPreviewState, PreviewId, TorrentPreview,
     TorrentSnapshot, TorrentState,
 };
+use ndownloader_torrent::paths::existing_files_at;
 use ndownloader_torrent::store::TorrentId;
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 const MAGNET_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const DIR_RECHECK_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// Finds the first `magnet:?...` token inside pasted text.
 pub fn extract_magnet_uri(raw: &str) -> Option<String> {
     raw.split_whitespace()
         .map(str::trim)
-        .find(|t| t.len() > 8 && t[..8].eq_ignore_ascii_case("magnet:?"))
+        .find(|t| {
+            t.len() > 8
+                && t.get(..8)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:?"))
+        })
         .map(str::to_string)
 }
 
@@ -80,6 +85,10 @@ impl PreviewGuard {
         }
     }
 
+    fn take_id(&mut self) -> Option<PreviewId> {
+        self.id.take()
+    }
+
     fn cancel_now(&mut self) {
         if let Some(pid) = self.id.take() {
             let backend = Arc::clone(&self.backend);
@@ -109,6 +118,14 @@ type LoadMagnetFn = Rc<dyn Fn(&mut Window, &mut App)>;
 struct AddTorrentDialogState {
     preview: Option<TorrentPreview>,
     selected_files: Vec<bool>,
+    /// Magnet URI that actually produced `preview`, independent of later edits in `magnet_input`.
+    source_magnet_uri: Option<String>,
+    /// Magnet URI currently being fetched, so typing a different link re-enables Load.
+    active_magnet_uri: Option<String>,
+    /// Raw folder input value last checked with `existing_files_at`.
+    last_checked_dir: String,
+    /// Sequence counter for debounced folder re-checks.
+    dir_check_epoch: u64,
     loading_magnet: bool,
     loading_file: bool,
     submitting: bool,
@@ -152,7 +169,8 @@ fn open_add_torrent_inner(
         return;
     };
 
-    let default_dir = short_dir(&shell.read(cx).torrent_settings().default_dir);
+    let default_dir_path = shell.read(cx).torrent_settings().default_dir;
+    let default_dir = short_dir(&default_dir_path);
     let magnet_input = cx.new(|cx| {
         InputState::new(window, cx)
             .default_value(initial_magnet.clone())
@@ -164,42 +182,52 @@ fn open_add_torrent_inner(
     let state = Rc::new(RefCell::new(AddTorrentDialogState::default()));
     let initial_focus = Cell::new(true);
 
-    // Helper: inspect `.torrent` bytes off the UI thread.
+    // Helper: inspect `.torrent` bytes off the UI thread. Holds only a `Weak` ref to
+    // `state` so closing the dialog drops `AddTorrentDialogState` and `PreviewGuard` at once.
     let start_inspect_bytes: InspectBytesFn = {
-        let (backend, dir_input, error, state) = (
+        let (backend, dir_input, error, state_weak, fallback_dir) = (
             Arc::clone(&backend),
             dir_input.clone(),
             error.clone(),
-            state.clone(),
+            Rc::downgrade(&state),
+            default_dir_path.clone(),
         );
         Rc::new(move |bytes: Vec<u8>, window: &mut Window, cx: &mut App| {
-            let save_dir = resolve_folder_input(&dir_input.read(cx).value())
-                .unwrap_or_else(|_| PathBuf::from("."));
-            let epoch = {
+            let Some(state) = state_weak.upgrade() else {
+                return;
+            };
+            let raw_dir = dir_input.read(cx).value().to_string();
+            let resolved_dir = resolve_folder_input(&raw_dir).ok();
+            let dir_valid = resolved_dir.is_some();
+            let save_dir = resolved_dir.unwrap_or_else(|| fallback_dir.clone());
+            let (epoch, old_preview_id) = {
                 let mut st = state.borrow_mut();
-                if let Some(mut g) = st.active_preview.take() {
-                    g.cancel_now();
-                }
+                let old_pid = st.active_preview.take().and_then(|mut g| g.take_id());
                 st.epoch += 1;
                 st.loading_file = true;
                 st.loading_magnet = false;
+                st.source_magnet_uri = None;
+                st.active_magnet_uri = None;
                 st.preview = None;
                 st.selected_files.clear();
-                st.epoch
+                (st.epoch, old_pid)
             };
             *error.borrow_mut() = None;
             window.refresh();
 
             let backend_bg = Arc::clone(&backend);
-            // Hold a `Weak` ref so closing the dialog drops `AddTorrentDialogState`
-            // (and any `PreviewGuard`) immediately instead of keeping it alive.
-            let state_done = Rc::downgrade(&state);
+            let state_done = state_weak.clone();
             let error_done = error.clone();
             window
                 .spawn(cx, async move |cx| {
                     let res = cx
                         .background_executor()
-                        .spawn(async move { backend_bg.inspect_torrent_bytes(bytes, save_dir) })
+                        .spawn(async move {
+                            if let Some(old_pid) = old_preview_id {
+                                backend_bg.cancel_magnet_preview(old_pid);
+                            }
+                            backend_bg.inspect_torrent_bytes(bytes, save_dir)
+                        })
                         .await;
                     let _ = cx.update(|window, _| {
                         let Some(state_done) = state_done.upgrade() else {
@@ -211,7 +239,11 @@ fn open_add_torrent_inner(
                         }
                         st.loading_file = false;
                         match res {
-                            Ok(preview) => {
+                            Ok(mut preview) => {
+                                if !dir_valid {
+                                    preview.existing_files.fill(false);
+                                }
+                                st.last_checked_dir = raw_dir;
                                 st.selected_files = vec![true; preview.files.len()];
                                 if preview.is_duplicate {
                                     *error_done.borrow_mut() =
@@ -232,32 +264,40 @@ fn open_add_torrent_inner(
 
     // Helper: start magnet metadata preview off-UI and poll until ready.
     let start_magnet_load: LoadMagnetFn = {
-        let (backend, magnet_input, dir_input, error, state) = (
+        let (backend, magnet_input, dir_input, error, state_weak, fallback_dir) = (
             Arc::clone(&backend),
             magnet_input.clone(),
             dir_input.clone(),
             error.clone(),
-            state.clone(),
+            Rc::downgrade(&state),
+            default_dir_path.clone(),
         );
         Rc::new(move |window: &mut Window, cx: &mut App| {
+            let Some(state) = state_weak.upgrade() else {
+                return;
+            };
             let uri = magnet_input.read(cx).value().trim().to_string();
-            if uri.is_empty() || !uri.to_ascii_lowercase().starts_with("magnet:?") {
+            if uri.is_empty()
+                || !uri
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("magnet:?"))
+            {
                 *error.borrow_mut() =
                     Some("Enter a magnet:? link or choose a .torrent file.".into());
                 window.refresh();
                 return;
             }
-            let epoch = {
+            let (epoch, old_preview_id) = {
                 let mut st = state.borrow_mut();
-                if let Some(mut g) = st.active_preview.take() {
-                    g.cancel_now();
-                }
+                let old_pid = st.active_preview.take().and_then(|mut g| g.take_id());
                 st.epoch += 1;
                 st.loading_magnet = true;
                 st.loading_file = false;
+                st.source_magnet_uri = Some(uri.clone());
+                st.active_magnet_uri = Some(uri.clone());
                 st.preview = None;
                 st.selected_files.clear();
-                st.epoch
+                (st.epoch, old_pid)
             };
             *error.borrow_mut() = None;
             window.refresh();
@@ -265,9 +305,8 @@ fn open_add_torrent_inner(
             let backend_start = Arc::clone(&backend);
             let backend_poll = Arc::clone(&backend);
             let dir_poll = dir_input.clone();
-            // Hold a `Weak` ref so dismissing the dialog drops `PreviewGuard`
-            // right away and stops the polling loop cleanly.
-            let state_poll = Rc::downgrade(&state);
+            let fallback_poll = fallback_dir.clone();
+            let state_poll = state_weak.clone();
             let error_poll = error.clone();
             let executor = cx.background_executor().clone();
 
@@ -275,7 +314,14 @@ fn open_add_torrent_inner(
                 .spawn(cx, async move |cx| {
                     let started = cx
                         .background_executor()
-                        .spawn(async move { backend_start.start_magnet_preview(uri) })
+                        .spawn(async move {
+                            // Sequence cancel before start so re-loading the same hash
+                            // never races with `duplicate_is_error`.
+                            if let Some(old_pid) = old_preview_id {
+                                backend_start.cancel_magnet_preview(old_pid);
+                            }
+                            backend_start.start_magnet_preview(uri)
+                        })
                         .await;
                     let pid = match started {
                         Ok(pid) => {
@@ -312,6 +358,7 @@ fn open_add_torrent_inner(
                                     let mut st = state_poll.borrow_mut();
                                     if st.epoch == epoch {
                                         st.loading_magnet = false;
+                                        st.active_magnet_uri = None;
                                         *error_poll.borrow_mut() = Some(err.to_string());
                                         window.refresh();
                                     }
@@ -322,21 +369,25 @@ fn open_add_torrent_inner(
                     };
 
                     loop {
-                        let save_dir = cx
+                        let poll_dir = cx
                             .update(|_, cx| {
                                 let state_poll = state_poll.upgrade()?;
                                 let st = state_poll.borrow();
                                 if st.epoch != epoch || !st.loading_magnet {
                                     return None;
                                 }
-                                Some(
-                                    resolve_folder_input(&dir_poll.read(cx).value())
-                                        .unwrap_or_else(|_| PathBuf::from(".")),
-                                )
+                                let raw = dir_poll.read(cx).value().to_string();
+                                let resolved = resolve_folder_input(&raw).ok();
+                                let dir_valid = resolved.is_some();
+                                Some((
+                                    raw,
+                                    resolved.unwrap_or_else(|| fallback_poll.clone()),
+                                    dir_valid,
+                                ))
                             })
                             .ok()
                             .flatten();
-                        let Some(save_dir) = save_dir else {
+                        let Some((raw_dir, save_dir, dir_valid)) = poll_dir else {
                             return;
                         };
 
@@ -357,12 +408,17 @@ fn open_add_torrent_inner(
                                 }
                                 match poll_res {
                                     Ok(MagnetPreviewState::Pending) => false,
-                                    Ok(MagnetPreviewState::Ready(preview)) => {
+                                    Ok(MagnetPreviewState::Ready(mut preview)) => {
                                         if let Some(mut g) = st.active_preview.take() {
                                             // Engine already cleaned up preview on Ready.
                                             g.disarm();
                                         }
+                                        if !dir_valid {
+                                            preview.existing_files.fill(false);
+                                        }
                                         st.loading_magnet = false;
+                                        st.active_magnet_uri = None;
+                                        st.last_checked_dir = raw_dir;
                                         st.selected_files = vec![true; preview.files.len()];
                                         if preview.is_duplicate {
                                             *error_poll.borrow_mut() = Some(
@@ -378,6 +434,7 @@ fn open_add_torrent_inner(
                                             g.disarm();
                                         }
                                         st.loading_magnet = false;
+                                        st.active_magnet_uri = None;
                                         *error_poll.borrow_mut() =
                                             Some("This torrent is already in your list.".into());
                                         window.refresh();
@@ -388,12 +445,14 @@ fn open_add_torrent_inner(
                                             g.disarm();
                                         }
                                         st.loading_magnet = false;
+                                        st.active_magnet_uri = None;
                                         *error_poll.borrow_mut() = Some(msg);
                                         window.refresh();
                                         true
                                     }
                                     Err(err) => {
                                         st.loading_magnet = false;
+                                        st.active_magnet_uri = None;
                                         *error_poll.borrow_mut() = Some(err.to_string());
                                         window.refresh();
                                         true
@@ -425,18 +484,96 @@ fn open_add_torrent_inner(
             magnet_input.focus_handle(cx).focus(window, cx);
         }
 
+        // Re-check `existing_files_at` off-UI with a short debounce whenever the
+        // user edits or browses a different "Save in" folder while a preview is shown.
+        let current_dir_raw = dir_input.read(cx).value().to_string();
+        let recheck_job = {
+            let mut st_mut = state.borrow_mut();
+            if st_mut.preview.is_some() && current_dir_raw != st_mut.last_checked_dir {
+                st_mut.last_checked_dir = current_dir_raw.clone();
+                st_mut.dir_check_epoch += 1;
+                let check_epoch = st_mut.dir_check_epoch;
+                if let Ok(save_dir) = resolve_folder_input(&current_dir_raw) {
+                    let files = st_mut
+                        .preview
+                        .as_ref()
+                        .map(|pr| pr.files.clone())
+                        .unwrap_or_default();
+                    Some((check_epoch, save_dir, files))
+                } else {
+                    if let Some(pr) = st_mut.preview.as_mut() {
+                        pr.existing_files.fill(false);
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((check_epoch, save_dir, files)) = recheck_job {
+            let st_weak = Rc::downgrade(&state);
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor().timer(DIR_RECHECK_DEBOUNCE).await;
+                    let still_current = cx
+                        .update(|_, _| {
+                            st_weak
+                                .upgrade()
+                                .is_some_and(|s| s.borrow().dir_check_epoch == check_epoch)
+                        })
+                        .unwrap_or(false);
+                    if !still_current {
+                        return;
+                    }
+                    let existing = cx
+                        .background_executor()
+                        .spawn(async move { existing_files_at(&save_dir, &files) })
+                        .await;
+                    let _ = cx.update(|window, _| {
+                        let Some(st_arc) = st_weak.upgrade() else {
+                            return;
+                        };
+                        let mut st = st_arc.borrow_mut();
+                        if st.dir_check_epoch != check_epoch {
+                            return;
+                        }
+                        if let Some(pr) = st.preview.as_mut()
+                            && pr.files.len() == existing.len()
+                        {
+                            pr.existing_files = existing;
+                            window.refresh();
+                        }
+                    });
+                })
+                .detach();
+        }
+
         let p = Palette::of(cx);
-        let st_ref = state.borrow();
-        let is_loading = st_ref.loading_magnet || st_ref.loading_file;
-        let is_submitting = st_ref.submitting;
-        let preview_clone = st_ref.preview.clone();
-        let selected_files = st_ref.selected_files.clone();
-        drop(st_ref);
+        let (is_loading, is_submitting, preview_clone, selected_files, active_magnet) = {
+            let st_ref = state.borrow();
+            (
+                st_ref.loading_magnet || st_ref.loading_file,
+                st_ref.submitting,
+                st_ref.preview.clone(),
+                st_ref.selected_files.clone(),
+                st_ref.active_magnet_uri.clone(),
+            )
+        };
 
         let typed_magnet = magnet_input.read(cx).value().trim().to_string();
-        let has_valid_magnet = typed_magnet.to_ascii_lowercase().starts_with("magnet:?");
+        let has_valid_magnet = typed_magnet.len() > 8
+            && typed_magnet
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("magnet:?"));
+        let can_load_magnet = has_valid_magnet
+            && !is_submitting
+            && (!is_loading || active_magnet.as_deref() != Some(typed_magnet.as_str()));
         let can_add_now = has_valid_magnet && preview_clone.is_none() && !is_submitting;
+        let has_selected_files = preview_clone
+            .as_ref()
+            .is_some_and(|pr| pr.files.is_empty() || selected_files.iter().any(|&on| on));
         let can_confirm = preview_clone.as_ref().is_some_and(|pr| !pr.is_duplicate)
+            && has_selected_files
             && !is_submitting
             && !is_loading;
 
@@ -444,12 +581,17 @@ fn open_add_torrent_inner(
         let pick_torrent_btn = {
             let inspect_fn = start_inspect_bytes.clone();
             let err_slot = error.clone();
+            let st_pick = Rc::downgrade(&state);
             Button::new("add-torrent-pick-file")
                 .outline()
                 .h(px(34.))
+                .disabled(is_submitting)
                 .icon(icon(IconName::File, p.fg2))
                 .label("Choose .torrent file")
                 .on_click(move |_, window, cx| {
+                    if st_pick.upgrade().is_none_or(|s| s.borrow().submitting) {
+                        return;
+                    }
                     let picked = cx.prompt_for_paths(PathPromptOptions {
                         files: true,
                         directories: false,
@@ -458,6 +600,7 @@ fn open_add_torrent_inner(
                     });
                     let inspect_fn = inspect_fn.clone();
                     let err_slot = err_slot.clone();
+                    let st_done = st_pick.clone();
                     window
                         .spawn(cx, async move |cx| {
                             let picked = picked.await;
@@ -465,10 +608,12 @@ fn open_add_torrent_inner(
                                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
                                 Ok(Err(_)) => {
                                     let _ = cx.update(|window, _| {
-                                        *err_slot.borrow_mut() = Some(
-                                            "This desktop has no file picker available.".into(),
-                                        );
-                                        window.refresh();
+                                        if st_done.upgrade().is_some() {
+                                            *err_slot.borrow_mut() = Some(
+                                                "This desktop has no file picker available.".into(),
+                                            );
+                                            window.refresh();
+                                        }
                                     });
                                     return;
                                 }
@@ -479,12 +624,17 @@ fn open_add_torrent_inner(
                                 .background_executor()
                                 .spawn(async move { std::fs::read(&path) })
                                 .await;
-                            let _ = cx.update(|window, cx| match read_res {
-                                Ok(bytes) => inspect_fn(bytes, window, cx),
-                                Err(err) => {
-                                    *err_slot.borrow_mut() =
-                                        Some(format!("Could not read .torrent file: {err}"));
-                                    window.refresh();
+                            let _ = cx.update(|window, cx| {
+                                if st_done.upgrade().is_none() {
+                                    return;
+                                }
+                                match read_res {
+                                    Ok(bytes) => inspect_fn(bytes, window, cx),
+                                    Err(err) => {
+                                        *err_slot.borrow_mut() =
+                                            Some(format!("Could not read .torrent file: {err}"));
+                                        window.refresh();
+                                    }
                                 }
                             });
                         })
@@ -497,7 +647,7 @@ fn open_add_torrent_inner(
             Button::new("add-torrent-load-magnet")
                 .small()
                 .label("Load")
-                .disabled(!has_valid_magnet || is_loading || is_submitting)
+                .disabled(!can_load_magnet)
                 .on_click(move |_, window, cx| load_fn(window, cx))
         };
 
@@ -669,6 +819,9 @@ fn open_add_torrent_inner(
                     .h(px(36.))
                     .label("Add now")
                     .on_click(move |_, window, cx| {
+                        if state_now.borrow().submitting {
+                            return;
+                        }
                         let uri = magnet_now.read(cx).value().trim().to_string();
                         let save_dir = match resolve_folder_input(&dir_now.read(cx).value()) {
                             Ok(d) => d,
@@ -678,15 +831,14 @@ fn open_add_torrent_inner(
                                 return;
                             }
                         };
-                        {
+                        let old_preview_id = {
                             let mut st = state_now.borrow_mut();
                             st.epoch += 1;
                             st.loading_magnet = false;
+                            st.active_magnet_uri = None;
                             st.submitting = true;
-                            if let Some(mut g) = st.active_preview.take() {
-                                g.cancel_now();
-                            }
-                        }
+                            st.active_preview.take().and_then(|mut g| g.take_id())
+                        };
                         *error_now.borrow_mut() = None;
                         window.refresh();
 
@@ -700,23 +852,36 @@ fn open_add_torrent_inner(
                             .spawn(cx, async move |cx| {
                                 let res = cx
                                     .background_executor()
-                                    .spawn(async move { b.add_magnet_now(req) })
+                                    .spawn(async move {
+                                        // Sequence cancel before add so libtorrent never sees
+                                        // the preview handle still registered for the same hash.
+                                        if let Some(pid) = old_preview_id {
+                                            b.cancel_magnet_preview(pid);
+                                        }
+                                        b.add_magnet_now(req)
+                                    })
                                     .await;
                                 let _ = cx.update(|window, cx| {
-                                    if let Some(st_done) = st_done.upgrade() {
+                                    let still_open = if let Some(st_done) = st_done.upgrade() {
                                         st_done.borrow_mut().submitting = false;
-                                    }
+                                        true
+                                    } else {
+                                        false
+                                    };
                                     match res {
                                         Ok(id) => {
                                             shell_done.update(cx, |s, cx| {
                                                 s.on_torrent_added(id, cx);
                                             });
-                                            window.close_dialog(cx);
+                                            if still_open {
+                                                window.close_dialog(cx);
+                                            }
                                         }
-                                        Err(err) => {
+                                        Err(err) if still_open => {
                                             *err_done.borrow_mut() = Some(err.to_string());
                                             window.refresh();
                                         }
+                                        Err(_) => {}
                                     }
                                 });
                             })
@@ -727,10 +892,9 @@ fn open_add_torrent_inner(
 
         // Main "Add torrent" button (submits parsed `.torrent` or completed magnet preview).
         let confirm_btn = {
-            let (shell_ok, backend_ok, magnet_ok, dir_ok, paused_ok, error_ok, state_ok) = (
+            let (shell_ok, backend_ok, dir_ok, paused_ok, error_ok, state_ok) = (
                 shell.clone(),
                 Arc::clone(&backend_add),
-                magnet_input.clone(),
                 dir_input.clone(),
                 start_paused.clone(),
                 error.clone(),
@@ -743,6 +907,9 @@ fn open_add_torrent_inner(
                 .icon(icon(IconName::Download, p.bg))
                 .label("Add torrent")
                 .on_click(move |_, window, cx| {
+                    if state_ok.borrow().submitting {
+                        return;
+                    }
                     let save_dir = match resolve_folder_input(&dir_ok.read(cx).value()) {
                         Ok(d) => d,
                         Err(msg) => {
@@ -751,13 +918,20 @@ fn open_add_torrent_inner(
                             return;
                         }
                     };
-                    let (preview, selected) = {
+                    let (preview, selected, source_magnet) = {
                         let mut st = state_ok.borrow_mut();
                         let Some(pr) = st.preview.clone() else {
                             return;
                         };
+                        if !pr.files.is_empty() && !st.selected_files.iter().any(|&on| on) {
+                            return;
+                        }
                         st.submitting = true;
-                        (pr, st.selected_files.clone())
+                        (
+                            pr,
+                            st.selected_files.clone(),
+                            st.source_magnet_uri.clone(),
+                        )
                     };
                     *error_ok.borrow_mut() = None;
                     window.refresh();
@@ -775,14 +949,11 @@ fn open_add_torrent_inner(
                             (f.index, prio)
                         })
                         .collect();
-                    let raw_magnet = magnet_ok.read(cx).value().trim().to_string();
                     let mut req = AddTorrentRequest::new(preview.torrent_bytes, save_dir);
                     req.start_paused = paused_ok.get();
                     req.file_priorities = file_priorities;
                     req.extra_trackers = preview.trackers;
-                    if raw_magnet.to_ascii_lowercase().starts_with("magnet:?") {
-                        req.magnet_uri = Some(raw_magnet);
-                    }
+                    req.magnet_uri = source_magnet;
 
                     let b = Arc::clone(&backend_ok);
                     let shell_done = shell_ok.clone();
@@ -795,20 +966,26 @@ fn open_add_torrent_inner(
                                 .spawn(async move { b.add_torrent_bytes(req) })
                                 .await;
                             let _ = cx.update(|window, cx| {
-                                if let Some(st_done) = st_done.upgrade() {
+                                let still_open = if let Some(st_done) = st_done.upgrade() {
                                     st_done.borrow_mut().submitting = false;
-                                }
+                                    true
+                                } else {
+                                    false
+                                };
                                 match res {
                                     Ok(id) => {
                                         shell_done.update(cx, |s, cx| {
                                             s.on_torrent_added(id, cx);
                                         });
-                                        window.close_dialog(cx);
+                                        if still_open {
+                                            window.close_dialog(cx);
+                                        }
                                     }
-                                    Err(err) => {
+                                    Err(err) if still_open => {
                                         *err_done.borrow_mut() = Some(err.to_string());
                                         window.refresh();
                                     }
+                                    Err(_) => {}
                                 }
                             });
                         })
@@ -941,6 +1118,12 @@ pub fn open_torrent_speed_limit_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if shell.read(cx).torrent_backend().is_none() {
+        shell.update(cx, |s, cx| {
+            s.set_status("Torrents are unavailable right now.", true, cx);
+        });
+        return;
+    }
     let kib_text = |bps: u64| match bps / 1024 {
         0 => String::new(),
         kib => kib.to_string(),
@@ -1125,6 +1308,9 @@ pub fn open_change_torrent_folder_dialog(
             .disabled(busy.get())
             .label(if is_missing { "Locate" } else { "Move" })
             .on_click(move |_, window, cx| {
+                if busy_ok.get() {
+                    return;
+                }
                 let dir = match resolve_folder_input(&dir_ok.read(cx).value()) {
                     Ok(d) => d,
                     Err(msg) => {
@@ -1140,7 +1326,7 @@ pub fn open_change_torrent_folder_dialog(
                 let b = Arc::clone(&backend_ok);
                 let shell_done = shell_ok.clone();
                 let err_done = error_ok.clone();
-                let busy_done = busy_ok.clone();
+                let busy_done = Rc::downgrade(&busy_ok);
                 window
                     .spawn(cx, async move |cx| {
                         let res = cx
@@ -1148,19 +1334,27 @@ pub fn open_change_torrent_folder_dialog(
                             .spawn(async move { b.change_save_folder(id, dir) })
                             .await;
                         let _ = cx.update(|window, cx| {
-                            busy_done.set(false);
+                            let still_open = if let Some(busy_done) = busy_done.upgrade() {
+                                busy_done.set(false);
+                                true
+                            } else {
+                                false
+                            };
                             match res {
                                 Ok(()) => {
                                     shell_done.update(cx, |s, cx| {
                                         s.refresh_torrent_snapshot(std::time::Instant::now());
                                         cx.notify();
                                     });
-                                    window.close_dialog(cx);
+                                    if still_open {
+                                        window.close_dialog(cx);
+                                    }
                                 }
-                                Err(err) => {
+                                Err(err) if still_open => {
                                     *err_done.borrow_mut() = Some(err.to_string());
                                     window.refresh();
                                 }
+                                Err(_) => {}
                             }
                         });
                     })

@@ -70,15 +70,12 @@ impl TorrentInspectorTab {
 }
 
 /// Folds `piece_states` (0/1 per piece) into at most `MAX_CELLS` squares.
-fn fold_torrent_pieces(piece_states: &[u8], is_done: bool) -> Vec<bool> {
+fn fold_torrent_pieces(piece_states: &[u8]) -> Vec<bool> {
     let total = piece_states.len();
     if total == 0 {
         return Vec::new();
     }
     let cells = total.min(MAX_CELLS);
-    if is_done {
-        return vec![true; cells];
-    }
     (0..cells)
         .map(|cell| {
             let start = cell * total / cells;
@@ -224,7 +221,6 @@ fn render_general(
         if d.piece_states.is_empty() {
             return None;
         }
-        let is_done = matches!(row.state, TorrentState::Seeding | TorrentState::Completed);
         let lit = if matches!(
             row.state,
             TorrentState::Downloading | TorrentState::Seeding | TorrentState::Completed
@@ -233,7 +229,7 @@ fn render_general(
         } else {
             p.fg3
         };
-        let colors = fold_torrent_pieces(&d.piece_states, is_done)
+        let colors = fold_torrent_pieces(&d.piece_states)
             .into_iter()
             .map(|have| if have { lit } else { p.cell })
             .collect();
@@ -310,6 +306,7 @@ fn render_general(
                             Button::new("torrent-quick-retry-delete")
                                 .outline()
                                 .small()
+                                .disabled(row.deleting_in_flight)
                                 .label("Retry delete")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.torrent_retry_delete(id, cx);
@@ -738,20 +735,19 @@ fn render_trackers(
         })
         .children(trackers.iter().enumerate().map(|(i, tr)| {
             let url = tr.url.clone();
+            let failed = tr.fails > 0 && !tr.working && !tr.updating;
             let status_text = if tr.updating {
                 "Updating...".into()
             } else if tr.working {
                 "Working".into()
             } else if !tr.message.is_empty() {
                 tr.message.clone()
+            } else if failed {
+                format!("Failed ({}x)", tr.fails)
             } else {
                 "Idle".into()
             };
-            let status_color = if tr.fails > 0 && !tr.working {
-                p.bad
-            } else {
-                p.fg2
-            };
+            let status_color = if failed { p.bad } else { p.fg2 };
             let counts = match (tr.seeds >= 0, tr.peers >= 0) {
                 (true, true) => format!("{} seeds, {} peers", tr.seeds, tr.peers),
                 _ => "No scrape data".into(),
@@ -792,9 +788,18 @@ fn render_trackers(
                 .child(
                     h_flex()
                         .justify_between()
+                        .gap(px(6.))
                         .text_size(px(12.))
                         .text_color(status_color)
-                        .child(div().min_w_0().truncate().child(status_text))
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap(px(5.))
+                                .when(failed, |s| {
+                                    s.child(icon(IconName::TriangleAlert, p.bad).size(px(12.)))
+                                })
+                                .child(div().min_w_0().truncate().child(status_text)),
+                        )
                         .children(next.map(|n| div().flex_shrink_0().text_color(p.fg3).child(n))),
                 )
                 .child(div().text_size(px(11.)).text_color(p.fg3).child(counts))
@@ -872,11 +877,15 @@ fn render_actions(
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let id = row.id;
-    let is_stopped = row.stop_reason.is_stopped();
+    let show_resume = row.stop_reason.is_stopped()
+        || matches!(
+            row.state,
+            TorrentState::MissingFiles | TorrentState::Errored
+        );
     let is_deleting = row.state == TorrentState::Deleting;
     let (primary_icon, primary_label) = if row.stop_reason == StopReason::SeedingLimit {
         (IconName::Play, "Keep seeding")
-    } else if is_stopped {
+    } else if show_resume {
         (IconName::Play, "Resume")
     } else {
         (IconName::Pause, "Pause")
@@ -899,7 +908,7 @@ fn render_actions(
                     .icon(icon(primary_icon, p.fg2))
                     .label(primary_label)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if is_stopped {
+                        if show_resume {
                             this.torrent_resume(id, cx);
                         } else {
                             this.torrent_pause(id, cx);
@@ -926,6 +935,7 @@ fn render_actions(
             Button::new("torrent-action-remove")
                 .outline()
                 .h(px(34.))
+                .disabled(row.deleting_in_flight)
                 .icon(icon(IconName::Trash, p.fg2))
                 .tooltip("Remove torrent")
                 .on_click(on_click_open(cx, move |shell, window, cx| {
@@ -939,15 +949,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fold_torrent_pieces_handles_empty_done_and_large_counts() {
-        assert!(fold_torrent_pieces(&[], false).is_empty());
+    fn fold_torrent_pieces_handles_empty_skipped_and_large_counts() {
+        assert!(fold_torrent_pieces(&[]).is_empty());
         assert_eq!(
-            fold_torrent_pieces(&[1, 0, 1, 1], false),
+            fold_torrent_pieces(&[1, 0, 1, 1]),
             [true, false, true, true]
         );
         let big = vec![1u8; MAX_CELLS * 4];
-        assert_eq!(fold_torrent_pieces(&big, false).len(), MAX_CELLS);
-        assert!(fold_torrent_pieces(&[0, 0, 0], true).iter().all(|&b| b));
+        assert_eq!(fold_torrent_pieces(&big).len(), MAX_CELLS);
+        // Partial / skipped-file seeds must show real piece states, not force 100% lit.
+        assert_eq!(fold_torrent_pieces(&[1, 0, 0]), [true, false, false]);
     }
 
     #[test]

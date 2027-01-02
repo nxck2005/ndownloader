@@ -1709,3 +1709,21 @@ pub fn open_torrent_port_dialog(shell: Entity<AppShell>, window: &mut Window, cx
             })
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::extract_magnet_uri;
+
+    #[test]
+    fn extract_magnet_uri_handles_multibyte_utf8_and_case_variants() {
+        assert_eq!(extract_magnet_uri("中文中文中文"), None);
+        assert_eq!(extract_magnet_uri("ééééé 🚀🎉✨ magnet:?"), None);
+        assert_eq!(
+            extract_magnet_uri(
+                "中文前缀 MAGNET:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+            )
+            .as_deref(),
+            Some("MAGNET:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+        );
+    }
+}

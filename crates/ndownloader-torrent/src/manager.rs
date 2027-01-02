@@ -2477,6 +2477,8 @@ impl WorkerEngine {
         let (
             has_metadata,
             is_deleting,
+            missing_files,
+            awaiting_initial_check,
             corrupt_resume,
             save_dir,
             files,
@@ -2488,6 +2490,8 @@ impl WorkerEngine {
             (
                 entry.record.has_metadata,
                 entry.record.deleting,
+                entry.missing_files,
+                entry.awaiting_initial_check,
                 entry.corrupt_resume,
                 entry.record.save_dir.clone(),
                 entry.record.sanitized_files.clone(),
@@ -2505,10 +2509,13 @@ impl WorkerEngine {
             ));
         }
 
-        // Bypass the saved-progress refusal when `corrupt_resume == true` so a 0% or
-        // corrupt-blob torrent can always rebuild cleanly via Force Recheck.
-        let has_saved_progress =
-            !corrupt_resume && (total_done > 0 || self.opts.store.load_resume_data(id)?.is_some());
+        // Refuse Force Recheck when saved progress could be wiped (unplugged drive /
+        // missing files), while still allowing 0%-progress errored torrents (whose
+        // initial 0% resume blob only stores file priorities) to recover once writable.
+        let has_saved_progress = !corrupt_resume
+            && (missing_files
+                || total_done > 0
+                || (awaiting_initial_check && self.opts.store.load_resume_data(id)?.is_some()));
         if has_saved_progress
             && (!save_dir.exists() || !any_expected_file_exists(&save_dir, &files))
         {

@@ -715,6 +715,64 @@ mod tests {
         drop(t_guard_new);
     }
 
+    #[test]
+    fn space_reservations_clamp_per_file_allocation_and_check_available_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = SpaceReservations::with_available_cap(10 * 1024 * 1024);
+
+        // File A is 6 MiB on disk even though torrent only expects 1 MiB for it;
+        // File B needs 8 MiB (0 on disk). Clamping per file ensures A's excess
+        // never masks B's 8 MiB requirement (total remaining needed = 8 MiB).
+        let file_a = dir.path().join("oversized_a.bin");
+        let file_b = dir.path().join("missing_b.bin");
+        fs::write(&file_a, vec![0xAA; 6 * 1024 * 1024]).unwrap();
+
+        let other = budget
+            .check_and_reserve(
+                DownloadId(1),
+                dir.path(),
+                &dir.path().join("other.ndpart"),
+                4 * 1024 * 1024,
+            )
+            .unwrap();
+        // Remaining free is 6 MiB; File B needs 8 MiB -> must fail despite File A being 6 MiB.
+        assert!(
+            budget
+                .check_and_reserve_many(
+                    ReservationKey::Torrent(1),
+                    dir.path(),
+                    &[
+                        (file_a.clone(), 1024 * 1024),
+                        (file_b.clone(), 8 * 1024 * 1024)
+                    ],
+                    9 * 1024 * 1024,
+                )
+                .is_err()
+        );
+
+        // `check_available_for` excludes its own key while respecting other reservations.
+        assert!(
+            budget
+                .check_available_for(ReservationKey::Torrent(1), dir.path(), 7 * 1024 * 1024)
+                .is_err()
+        );
+        assert!(
+            budget
+                .check_available_for(ReservationKey::Torrent(1), dir.path(), 5 * 1024 * 1024)
+                .is_ok()
+        );
+        assert!(
+            budget
+                .check_available_for(
+                    ReservationKey::Http(DownloadId(1)),
+                    dir.path(),
+                    9 * 1024 * 1024
+                )
+                .is_ok()
+        );
+        drop(other);
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_sparse_part_avoids_zero_fill_and_clears_attribute_on_finish() {

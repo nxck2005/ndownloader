@@ -1172,4 +1172,53 @@ mod shutdown_tests {
         seeder.shutdown(ShutdownMode::NormalQuit);
         srv_stop.store(true, Ordering::Relaxed);
     }
+
+    #[test]
+    fn exit_action_and_normal_quit_thread_join_behave_correctly() {
+        assert_eq!(decide_exit_action(true, true, true, true), ExitAction::Exit);
+        assert_eq!(
+            decide_exit_action(false, true, true, false),
+            ExitAction::InstallUpdate { reopen: false }
+        );
+        assert_eq!(
+            decide_exit_action(false, true, true, true),
+            ExitAction::InstallUpdate { reopen: true }
+        );
+        assert_eq!(
+            decide_exit_action(false, false, true, true),
+            ExitAction::ReopenApp
+        );
+        assert_eq!(
+            decide_exit_action(false, true, false, true),
+            ExitAction::ReopenApp
+        );
+        assert_eq!(
+            decide_exit_action(false, true, false, false),
+            ExitAction::Exit
+        );
+
+        let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let store = Store::open_in_memory().unwrap();
+        let manager = Manager::new(ManagerOptions::with_store(store)).unwrap();
+        let grabber = LinkGrabber::new(manager.clone());
+        let app_cancel = CancellationToken::new();
+        let queue_cancel = CancellationToken::new();
+        let ipc_state = Arc::new(IpcShutdownState::new());
+        {
+            let _g = runtime.enter();
+            manager.start(queue_cancel.clone());
+        }
+        let shutdown = Arc::new(ShutdownController::new(
+            manager,
+            None,
+            Arc::clone(&ipc_state),
+            runtime,
+            queue_cancel,
+        ));
+        shutdown.spawn_normal_quit(grabber.clone(), app_cancel.clone());
+        shutdown.finish_normal_quit(&grabber, &app_cancel);
+        assert!(app_cancel.is_cancelled());
+        assert!(ipc_state.is_shutting_down());
+        assert!(!shutdown.was_os_shutdown());
+    }
 }

@@ -1048,6 +1048,18 @@ mod tests {
             .unwrap();
         assert_eq!(stripped2, 1);
         assert!(store.load_all().unwrap().is_empty());
+
+        // Opening a database with a newer schema `user_version` must fail cleanly.
+        let future_db = dir.path().join("future.sqlite");
+        {
+            let conn = Connection::open(&future_db).unwrap();
+            conn.execute_batch("PRAGMA user_version = 999;").unwrap();
+        }
+        let err = TorrentStore::open(&future_db).err();
+        assert!(
+            matches!(err, Some(TorrentError::Storage(_))),
+            "newer schema user_version must be rejected, got {err:?}"
+        );
     }
 
     #[test]

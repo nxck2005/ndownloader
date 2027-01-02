@@ -3903,4 +3903,226 @@ mod tests {
         })
         .expect("window update succeeded");
     }
+
+    #[gpui_kit::test]
+    fn ctrl_v_pastes_into_focused_inputs_and_torrent_ui_edge_states_work(cx: &mut TestAppContext) {
+        use super::is_valid_tracker_url;
+        use crate::torrent_backend::fake::FakeTorrentBackend;
+        use crate::torrent_dialogs::open_add_torrent_dialog;
+        use gpui_kit::component::WindowExt as _;
+        use ndownloader_torrent::manager::TorrentState;
+        use ndownloader_torrent::store::StopReason;
+
+        // 1. Tracker URL validation rejects empty hosts / whitespace / control chars.
+        assert!(!is_valid_tracker_url("http://"));
+        assert!(!is_valid_tracker_url("https:///announce"));
+        assert!(!is_valid_tracker_url("https://tracker.example/a b"));
+        assert!(!is_valid_tracker_url("udp://tracker.example\n/announce"));
+        assert!(is_valid_tracker_url(
+            "https://tracker.example:8443/announce"
+        ));
+        assert!(is_valid_tracker_url("udp://[::1]:6969"));
+
+        cx.update(gpui_kit::init);
+        let (manager, grabber, store) = test_manager();
+        let fake = std::sync::Arc::new(FakeTorrentBackend::new());
+
+        let mut missing_row =
+            FakeTorrentBackend::sample_snapshot(1, "Unplugged", TorrentState::MissingFiles);
+        missing_row.stop_reason = StopReason::None;
+        let missing_id = fake.push_row(missing_row, FakeTorrentBackend::sample_details(1));
+
+        let mut err_nometa =
+            FakeTorrentBackend::sample_snapshot(2, "BadMagnet", TorrentState::Errored);
+        err_nometa.has_metadata = false;
+        let err_id = fake.push_row(err_nometa, FakeTorrentBackend::sample_details(2));
+
+        let mut deleting_busy =
+            FakeTorrentBackend::sample_snapshot(3, "BusyDel", TorrentState::Deleting);
+        deleting_busy.deleting_in_flight = true;
+        let busy_id = fake.push_row(deleting_busy, FakeTorrentBackend::sample_details(3));
+
+        let fake_dyn: std::sync::Arc<dyn crate::torrent_backend::TorrentBackend> = fake.clone();
+        let mut shell: Option<Entity<AppShell>> = None;
+        let window = cx.open_window(size(px(1240.), px(760.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut s = AppShell::new(
+                    manager,
+                    grabber,
+                    None,
+                    store,
+                    AppSettings::default(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                s.attach_torrents(Some(fake_dyn), None, cx);
+                s
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.expect("AppShell mounted");
+
+        let paste = if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        };
+        let find = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        };
+
+        // 2. Ctrl+V / Cmd+V inside the focused Search input pastes text into the search box
+        //    and does NOT trigger global PasteLinks (no dialog opens).
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press(find, cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            use gpui_kit::Focusable as _;
+            window.render_frame(cx);
+            assert!(
+                shell
+                    .read(cx)
+                    .search_input
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "FindInList must focus search_input"
+            );
+            cx.write_to_clipboard(ClipboardItem::new_string("Unplugged".into()));
+            window.press(paste, cx);
+            assert_eq!(
+                shell.read(cx).search_input.read(cx).value().as_ref(),
+                "Unplugged",
+                "Ctrl+V inside focused Search input must paste text into the input"
+            );
+            assert!(
+                !window.has_active_dialog(cx),
+                "Ctrl+V inside focused Search input must paste into input, not open PasteLinks"
+            );
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            assert_eq!(shell.read(cx).search_query(), "unplugged");
+            assert!(
+                !window.has_active_dialog(cx),
+                "PasteLinks deferred action must not fire after Input::Paste handled Ctrl+V"
+            );
+            // Clear search with real keyboard input so `InputEvent::Change` fires.
+            let select_all = if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            };
+            window.press(select_all, cx);
+            window.press("backspace", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, _, cx| {
+            assert_eq!(shell.read(cx).search_query(), "");
+        })
+        .expect("window update succeeded");
+
+        // 3. Ctrl+V / Cmd+V inside the Add Torrent dialog's magnet input pastes directly into it
+        //    (enabling the "Add now" button instead of firing global PasteLinks).
+        cx.update_window(window.into(), |_, window, cx| {
+            open_add_torrent_dialog(shell.clone(), String::new(), window, cx);
+            window.render_frame(cx);
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            ));
+            window.press(paste, cx);
+            window.render_frame(cx);
+            let _ = window.find("add-torrent-add-now");
+            window.click("add-torrent-cancel", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+
+        // 4. MissingFiles row offers Resume in inspector; Errored row without metadata resumes on row button;
+        //    closing inspector / switching to Downloads clears backend selected_id.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("tab-torrents", cx);
+            let miss_el = format!("torrent-row-{}", missing_id.0);
+            window.click(gpui_kit::ElementId::Name(miss_el.into()), cx);
+            assert_eq!(fake.state.lock().unwrap().selected_id, Some(missing_id));
+            window.click("torrent-action-pause-resume", cx);
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        assert_eq!(
+            fake.state
+                .lock()
+                .unwrap()
+                .rows
+                .iter()
+                .find(|r| r.id == missing_id)
+                .unwrap()
+                .state,
+            TorrentState::Downloading,
+            "MissingFiles primary inspector button must call resume()"
+        );
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Errored metadata-less row action button calls resume() (not force_recheck).
+            let err_btn = format!("torrent-row-action-{}", err_id.0);
+            window.click(gpui_kit::ElementId::Name(err_btn.into()), cx);
+            // Deleting-in-flight row selects cleanly and disables Remove button.
+            let busy_el = format!("torrent-row-{}", busy_id.0);
+            window.click(gpui_kit::ElementId::Name(busy_el.into()), cx);
+            window.click("torrent-action-remove", cx);
+            assert!(
+                !window.has_active_dialog(cx),
+                "Remove must stay disabled while deleting_in_flight is true"
+            );
+            // Switching to Downloads tab clears backend selection so details stop polling.
+            window.click("tab-downloads", cx);
+            assert_eq!(fake.state.lock().unwrap().selected_id, None);
+            assert!(shell.read(cx).torrent_details.is_none());
+        })
+        .expect("window update succeeded");
+        cx.run_until_parked();
+        assert!(
+            fake.state.lock().unwrap().rechecked.is_empty(),
+            "Errored row without metadata must resume instead of calling force_recheck"
+        );
+        assert_eq!(
+            fake.state
+                .lock()
+                .unwrap()
+                .rows
+                .iter()
+                .find(|r| r.id == err_id)
+                .unwrap()
+                .state,
+            TorrentState::Downloading
+        );
+
+        // 5. When `torrents` is `None`, updating torrent settings does not leak `torrent_settings_inflight`.
+        cx.update_window(window.into(), |_, window, cx| {
+            shell.update(cx, |s, cx| {
+                s.torrents = None;
+                s.update_torrent_settings(|ts| ts.enable_dht = false, cx);
+                assert_eq!(s.torrent_settings_inflight, 0);
+            });
+            window.render_frame(cx);
+            window.click("tab-torrents", cx);
+            window.click("torrent-speed-cap-btn", cx);
+            assert!(
+                !window.has_active_dialog(cx),
+                "speed cap button must be inactive when torrents backend is unavailable"
+            );
+        })
+        .expect("window update succeeded");
+    }
 }

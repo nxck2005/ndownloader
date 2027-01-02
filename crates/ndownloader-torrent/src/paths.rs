@@ -506,4 +506,48 @@ mod tests {
         assert!(save_dir.join("sibling.txt").exists());
         assert!(save_dir.exists());
     }
+
+    #[test]
+    fn normalize_path_key_handles_unc_prefixes_and_delete_refuses_symlinks() {
+        assert_eq!(
+            normalize_path_key(Path::new(r"\\?\UNC\server\share\folder\file.bin")),
+            normalize_path_key(Path::new(r"\\server\share\folder\file.bin"))
+        );
+        assert_eq!(
+            normalize_path_key(Path::new(r"\\?\C:\Downloads\A.bin")),
+            normalize_path_key(Path::new(r"C:/Downloads/A.bin"))
+        );
+        #[cfg(any(windows, target_os = "macos"))]
+        assert_eq!(
+            normalize_path_key(Path::new(r"\\?\UNC\Server\Share\Folder\file.bin")),
+            normalize_path_key(Path::new(r"\\server\share\folder\file.bin"))
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outer = tempfile::tempdir().unwrap();
+            let save_dir = outer.path().join("save");
+            let outside_dir = outer.path().join("outside");
+            fs::create_dir_all(&save_dir).unwrap();
+            fs::create_dir_all(&outside_dir).unwrap();
+            let victim = outside_dir.join("victim.bin");
+            fs::write(&victim, b"do-not-delete").unwrap();
+            symlink(&outside_dir, save_dir.join("escape")).unwrap();
+
+            let out = delete_created_files(
+                &save_dir,
+                &["escape/victim.bin".to_string()],
+                &[true],
+                &HashSet::new(),
+                None,
+            );
+            assert_eq!(out.deleted_files, 0);
+            assert!(!out.failed_files.is_empty());
+            assert!(
+                victim.exists(),
+                "symlink traversal inside save_dir must never delete outside files"
+            );
+        }
+    }
 }

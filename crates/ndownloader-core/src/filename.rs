@@ -421,9 +421,13 @@ mod tests {
             "my_file_name_____.pdf"
         );
         assert_eq!(sanitize("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize("CON .txt"), "_CON .txt");
+        assert_eq!(sanitize("NUL   .bin"), "_NUL   .bin");
         assert_eq!(sanitize("nul"), "_nul");
         assert_eq!(sanitize("com1.tar.gz"), "_com1.tar.gz");
         assert_eq!(sanitize("report.pdf. ."), "report.pdf");
+        let padded_con = format!("CON{}x", " ".repeat(235));
+        assert_eq!(sanitize(&padded_con), "_CON");
 
         // Long multi-byte UTF-8 filename is clamped on a char boundary keeping its extension,
         // so numbered copy + `.ndpart` fits within 255 bytes.

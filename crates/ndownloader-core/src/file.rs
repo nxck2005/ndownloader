@@ -240,7 +240,7 @@ fn nearest_existing_dir(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-fn same_volume(a: &Path, b: &Path) -> bool {
+pub fn same_volume(a: &Path, b: &Path) -> bool {
     let (Some(pa), Some(pb)) = (nearest_existing_dir(a), nearest_existing_dir(b)) else {
         return true;
     };
@@ -290,7 +290,10 @@ pub enum ReservationKey {
 #[derive(Clone, Debug)]
 struct SpaceEntry {
     dir: PathBuf,
-    files: Vec<PathBuf>,
+    /// `(path, expected_size)` pairs so each file's allocated credit is clamped
+    /// to its own expected size (preventing one oversized or block-rounded file
+    /// from cancelling out space needed by other files).
+    files: Vec<(PathBuf, u64)>,
     total_size: u64,
     generation: u64,
 }
@@ -330,10 +333,10 @@ impl Drop for SpaceGuard {
     }
 }
 
-fn total_allocated(files: &[PathBuf]) -> u64 {
+fn total_allocated(files: &[(PathBuf, u64)]) -> u64 {
     files
         .iter()
-        .map(|p| allocated_size(p))
+        .map(|(p, expected)| allocated_size(p).min(*expected))
         .fold(0u64, u64::saturating_add)
 }
 
@@ -364,15 +367,55 @@ impl SpaceReservations {
         self.check_and_reserve_many(
             ReservationKey::Http(id),
             dir,
-            std::slice::from_ref(&part.to_path_buf()),
+            &[(part.to_path_buf(), total_size)],
             total_size,
         )
     }
 
+    /// Checks that `dir` has at least `needed` bytes available after subtracting
+    /// reservations held by other entries on the same volume, without creating
+    /// or altering a ledger entry (used before cross-volume moves).
+    pub fn check_available_for(
+        &self,
+        key: ReservationKey,
+        dir: &Path,
+        needed: u64,
+    ) -> Result<(), CoreError> {
+        let ledger = self
+            .inner
+            .lock()
+            .expect("space reservations mutex poisoned");
+        let free = available_space(dir).map(|real| match self.available_cap {
+            Some(cap) => real.min(cap),
+            None => real,
+        });
+        if let Some(free) = free {
+            let other_reserved: u64 = ledger
+                .entries
+                .iter()
+                .filter(|&(&other_key, entry)| other_key != key && same_volume(dir, &entry.dir))
+                .map(|(_, entry)| {
+                    entry
+                        .total_size
+                        .saturating_sub(total_allocated(&entry.files))
+                })
+                .fold(0u64, u64::saturating_add);
+            let remaining_free = free.saturating_sub(other_reserved);
+            if needed > remaining_free {
+                return Err(CoreError::NotEnoughSpace {
+                    needed,
+                    available: remaining_free,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Checks that `dir` has enough free space for `total_size` minus bytes
-    /// already allocated across `files` and minus what every other active HTTP
-    /// download or torrent on the same volume still needs, then records this
-    /// reservation until the returned guard drops.
+    /// already allocated across `files` (each clamped to its expected size)
+    /// and minus what every other active HTTP download or torrent on the same
+    /// volume still needs, then records this reservation until the returned
+    /// guard drops.
     ///
     /// If the OS cannot report free space, this succeeds and still tracks the
     /// reservation so subsequent checks stay conservative.
@@ -380,7 +423,7 @@ impl SpaceReservations {
         &self,
         key: ReservationKey,
         dir: &Path,
-        files: &[PathBuf],
+        files: &[(PathBuf, u64)],
         total_size: u64,
     ) -> Result<SpaceGuard, CoreError> {
         let mut ledger = self
@@ -619,7 +662,10 @@ mod tests {
             .check_and_reserve_many(
                 ReservationKey::Torrent(1),
                 dir.path(),
-                &[t_file1.clone(), t_file2.clone()],
+                &[
+                    (t_file1.clone(), 5 * 1024 * 1024),
+                    (t_file2.clone(), 5 * 1024 * 1024),
+                ],
                 10 * 1024 * 1024,
             )
             .err()
@@ -631,7 +677,10 @@ mod tests {
             .check_and_reserve_many(
                 ReservationKey::Torrent(1),
                 dir.path(),
-                &[t_file1.clone(), t_file2.clone()],
+                &[
+                    (t_file1.clone(), 3 * 1024 * 1024),
+                    (t_file2.clone(), 4 * 1024 * 1024),
+                ],
                 7 * 1024 * 1024,
             )
             .unwrap();
@@ -641,7 +690,10 @@ mod tests {
             .check_and_reserve_many(
                 ReservationKey::Torrent(1),
                 dir.path(),
-                &[t_file1.clone(), t_file2.clone()],
+                &[
+                    (t_file1.clone(), 4 * 1024 * 1024),
+                    (t_file2.clone(), 4 * 1024 * 1024),
+                ],
                 8 * 1024 * 1024,
             )
             .unwrap();

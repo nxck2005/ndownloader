@@ -125,6 +125,7 @@ pub mod bridge {
         pub is_auto_managed: bool,
         pub is_seeding: bool,
         pub is_finished: bool,
+        pub in_upload_mode: bool,
         pub has_metadata: bool,
         pub is_private: bool,
         pub is_v2_or_hybrid: bool,
@@ -206,6 +207,12 @@ pub mod bridge {
         pub up_speed: i32,
     }
 
+    #[derive(Clone, Copy, Debug)]
+    pub struct RateLimitsFfi {
+        pub download_bps: i32,
+        pub upload_bps: i32,
+    }
+
     unsafe extern "C++" {
         include!("bridge.hpp");
 
@@ -248,6 +255,7 @@ pub mod bridge {
             download_bps: i32,
             upload_bps: i32,
         ) -> Result<()>;
+        fn torrent_rate_limits(self: &SessionBridge, id: i64) -> Result<RateLimitsFfi>;
         fn post_torrent_updates(self: &SessionBridge);
         fn pop_alerts_batch(self: Pin<&mut SessionBridge>) -> PoppedAlertsFfi;
 

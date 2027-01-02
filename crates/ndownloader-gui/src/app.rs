@@ -152,7 +152,7 @@ pub struct AppShell {
     selected_torrent_id: Option<TorrentId>,
     torrent_inspector_open: bool,
     torrent_inspector_tab: TorrentInspectorTab,
-    torrent_details: Option<TorrentDetails>,
+    torrent_details: Option<Arc<TorrentDetails>>,
     torrent_settings: TorrentSettings,
     torrent_settings_inflight: usize,
     pending_torrent_settings: Arc<Mutex<Option<TorrentSettings>>>,
@@ -679,7 +679,7 @@ impl AppShell {
     }
 
     pub fn torrent_details_for(&self, id: TorrentId) -> Option<&TorrentDetails> {
-        self.torrent_details.as_ref().filter(|d| d.id == id)
+        self.torrent_details.as_deref().filter(|d| d.id == id)
     }
 
     pub fn is_torrent_selected(&self, id: TorrentId) -> bool {
@@ -2270,9 +2270,13 @@ impl Render for AppShell {
         let details = if let Some(row) = self.details_row().cloned() {
             Some(render_details(self, &row, &p, cx).w(px(DETAILS_WIDTH)))
         } else if let Some(row) = self.torrent_details_row().cloned() {
-            let det = self.torrent_details_for(row.id).cloned();
+            let det = self
+                .torrent_details
+                .as_ref()
+                .filter(|d| d.id == row.id)
+                .cloned();
             Some(
-                render_torrent_inspector(self, &row, det.as_ref(), &p, cx)
+                render_torrent_inspector(self, &row, det.as_deref(), &p, cx)
                     .w(px(TORRENT_DETAILS_WIDTH)),
             )
         } else {

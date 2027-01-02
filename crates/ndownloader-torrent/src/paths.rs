@@ -78,11 +78,17 @@ pub fn join_relative(save_dir: &Path, relative_path: &str) -> PathBuf {
 pub fn normalize_path_key(path: &Path) -> String {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path));
     let s = resolved.to_string_lossy().replace('\\', "/");
-    let trimmed = s.strip_prefix("//?/").unwrap_or(&s);
+    let trimmed = if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        std::borrow::Cow::Owned(format!("//{rest}"))
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        std::borrow::Cow::Borrowed(s.as_str())
+    };
     if cfg!(any(windows, target_os = "macos")) {
         trimmed.to_lowercase()
     } else {
-        trimmed.to_string()
+        trimmed.into_owned()
     }
 }
 
@@ -284,6 +290,12 @@ pub fn delete_created_files(
                 .push((rel.clone(), "refused path outside save_dir".into()));
             continue;
         }
+        if has_symlink_component_under(save_dir, rel) {
+            outcome
+                .failed_files
+                .push((rel.clone(), "refused symlink inside save_dir".into()));
+            continue;
+        }
         let key = normalize_path_key(&full);
         if protected_keys.contains(&key) {
             if full.exists() {
@@ -326,16 +338,46 @@ pub fn delete_created_files(
         }
     }
 
-    // Remove empty subdirectories deepest-first, never touching `save_dir` itself.
+    // Remove empty subdirectories deepest-first, never touching `save_dir` itself
+    // or traversing any symlinked directory component inside `save_dir`.
     let mut dirs: Vec<PathBuf> = candidate_dirs.into_iter().collect();
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for dir in dirs {
-        if dir != save_dir && dir.starts_with(save_dir) {
+        if dir != save_dir && dir.starts_with(save_dir) && !path_has_symlink_under(save_dir, &dir) {
             let _ = fs::remove_dir(&dir);
         }
     }
 
     outcome
+}
+
+fn has_symlink_component_under(base: &Path, relative_path: &str) -> bool {
+    let mut cur = base.to_path_buf();
+    for seg in relative_path.split('/').filter(|s| !s.is_empty()) {
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_has_symlink_under(base: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(base) else {
+        return true;
+    };
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_strictly_inside(base: &Path, candidate: &Path) -> bool {

@@ -12,11 +12,12 @@ use ndownloader_torrent::manager::{
 };
 use ndownloader_torrent::store::{TorrentId, TorrentSettings};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub trait TorrentBackend: Send + Sync {
     // Fast cached reads / non-blocking notifications:
     fn snapshot(&self) -> Vec<TorrentSnapshot>;
-    fn selected_details(&self) -> Option<TorrentDetails>;
+    fn selected_details(&self) -> Option<Arc<TorrentDetails>>;
     fn take_notices(&self) -> Vec<TorrentNotice>;
     fn settings(&self) -> TorrentSettings;
     fn select_torrent(&self, id: Option<TorrentId>);
@@ -72,7 +73,7 @@ impl TorrentBackend for TorrentManager {
         TorrentManager::snapshot(self)
     }
 
-    fn selected_details(&self) -> Option<TorrentDetails> {
+    fn selected_details(&self) -> Option<Arc<TorrentDetails>> {
         TorrentManager::selected_details(self)
     }
 
@@ -306,6 +307,8 @@ pub mod fake {
                 } else {
                     0
                 },
+                download_limit_bps: 0,
+                upload_limit_bps: 0,
                 active_duration_secs: 360,
                 finished_duration_secs: if finished { 120 } else { 0 },
                 seeding_duration_secs: if finished { 120 } else { 0 },
@@ -321,6 +324,7 @@ pub mod fake {
                 lsd_disabled: false,
                 has_metadata: state != TorrentState::FetchingMetadata,
                 ready_to_open: finished,
+                deleting_in_flight: false,
                 max_ratio: None,
                 max_seed_minutes: None,
                 added_at_ms: 1_700_000_000_000,
@@ -380,10 +384,10 @@ pub mod fake {
             self.state.lock().unwrap().rows.clone()
         }
 
-        fn selected_details(&self) -> Option<TorrentDetails> {
+        fn selected_details(&self) -> Option<Arc<TorrentDetails>> {
             let s = self.state.lock().unwrap();
             let id = s.selected_id?;
-            s.details.get(&id).cloned()
+            s.details.get(&id).cloned().map(Arc::new)
         }
 
         fn take_notices(&self) -> Vec<TorrentNotice> {

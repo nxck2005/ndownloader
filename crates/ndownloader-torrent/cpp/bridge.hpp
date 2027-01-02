@@ -29,6 +29,7 @@ struct ParsedTorrentFfi;
 struct ParsedMagnetFfi;
 struct TrackerInfoFfi;
 struct PeerInfoFfi;
+struct RateLimitsFfi;
 
 class SessionBridge {
 public:
@@ -61,6 +62,7 @@ public:
         std::int64_t id,
         std::int32_t download_bps,
         std::int32_t upload_bps) const;
+    RateLimitsFfi torrent_rate_limits(std::int64_t id) const;
     void post_torrent_updates() const;
     PoppedAlertsFfi pop_alerts_batch();
 

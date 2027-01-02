@@ -279,6 +279,7 @@ pub struct TorrentStatus {
     pub is_auto_managed: bool,
     pub is_seeding: bool,
     pub is_finished: bool,
+    pub in_upload_mode: bool,
     pub has_metadata: bool,
     pub is_private: bool,
     pub is_v2_or_hybrid: bool,
@@ -530,6 +531,11 @@ impl TorrentSession {
             .set_torrent_rate_limits(id, download_bps, upload_bps)?)
     }
 
+    pub fn torrent_rate_limits(&self, id: i64) -> Result<(u64, u64), TorrentError> {
+        let lim = self.inner.torrent_rate_limits(id)?;
+        Ok((lim.download_bps.max(0) as u64, lim.upload_bps.max(0) as u64))
+    }
+
     pub fn post_torrent_updates(&self) {
         self.inner.post_torrent_updates();
     }
@@ -594,6 +600,7 @@ fn map_status_ffi(st: bridge::TorrentStatusFfi) -> TorrentStatus {
         is_auto_managed: st.is_auto_managed,
         is_seeding: st.is_seeding,
         is_finished: st.is_finished,
+        in_upload_mode: st.in_upload_mode,
         has_metadata: st.has_metadata,
         is_private: st.is_private,
         is_v2_or_hybrid: st.is_v2_or_hybrid,

@@ -359,18 +359,17 @@ fn main() {
     let protected_http_paths: ProtectedPathsFn = {
         let http_store = store.clone();
         Arc::new(move || {
+            let rows = http_store.load_all().map_err(|e| e.to_string())?;
             let mut paths = HashSet::new();
-            if let Ok(rows) = http_store.load_all() {
-                for r in rows {
-                    if let Some(p) = r.final_path {
-                        paths.insert(p);
-                    }
-                    if let Some(p) = r.part_path {
-                        paths.insert(p);
-                    }
+            for r in rows {
+                if let Some(p) = r.final_path {
+                    paths.insert(p);
+                }
+                if let Some(p) = r.part_path {
+                    paths.insert(p);
                 }
             }
-            paths
+            Ok(paths)
         })
     };
     let (torrent_manager, torrent_init_error) =

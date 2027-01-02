@@ -153,22 +153,29 @@ pub struct TorrentRecord {
     pub has_metadata: bool,
 }
 
+/// Computes `libtorrent`'s hidden partfile name (`"." + hex(get_best()) + ".parts"`),
+/// where `get_best()` is the truncated 20-byte v2 hash for v2/hybrid torrents,
+/// and v1 otherwise.
+pub fn partfile_name_for_hashes(
+    infohash_v1: Option<&str>,
+    infohash_v2: Option<&str>,
+) -> Option<String> {
+    if let Some(v2) = infohash_v2
+        && v2.len() >= 40
+    {
+        return Some(format!(".{}.parts", &v2[..40]));
+    }
+    if let Some(v1) = infohash_v1
+        && v1.len() == 40
+    {
+        return Some(format!(".{v1}.parts"));
+    }
+    None
+}
+
 impl TorrentRecord {
-    /// Computes `libtorrent`'s hidden partfile name (`"." + hex(get_best()) + ".parts"`),
-    /// where `get_best()` is the truncated 20-byte v2 hash for v2/hybrid torrents,
-    /// and v1 otherwise.
     pub fn partfile_name(&self) -> Option<String> {
-        if let Some(v2) = self.infohash_v2.as_deref()
-            && v2.len() >= 40
-        {
-            return Some(format!(".{}.parts", &v2[..40]));
-        }
-        if let Some(v1) = self.infohash_v1.as_deref()
-            && v1.len() == 40
-        {
-            return Some(format!(".{v1}.parts"));
-        }
-        None
+        partfile_name_for_hashes(self.infohash_v1.as_deref(), self.infohash_v2.as_deref())
     }
 }
 
@@ -441,6 +448,20 @@ impl TorrentStore {
         Ok(())
     }
 
+    pub fn update_created_mask(
+        &self,
+        id: TorrentId,
+        created_files_mask: &[bool],
+    ) -> Result<(), TorrentError> {
+        let conn = self.conn.lock().expect("torrent store mutex poisoned");
+        conn.execute(
+            "UPDATE torrents SET created_files_mask = ?2 WHERE id = ?1",
+            params![id.0, encode_created_mask(created_files_mask)],
+        )
+        .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
     pub fn mark_deleting(&self, id: TorrentId) -> Result<(), TorrentError> {
         let conn = self.conn.lock().expect("torrent store mutex poisoned");
         conn.execute(
@@ -488,43 +509,66 @@ impl TorrentStore {
         Ok(found.map(TorrentId))
     }
 
-    /// Strips any paths overlapping `(new_save_dir, new_files)` from all pending
-    /// `deleting = 1` rows so a retried delete can never touch newly added files.
+    /// Strips any paths overlapping `(new_save_dir, new_files)` or matching
+    /// `new_partfile_name` from all pending `deleting = 1` rows so a retried delete
+    /// can never touch newly added files or a live torrent's `.parts` file.
     /// Deletes any `deleting = 1` row that has no remaining created files left.
     pub fn strip_paths_from_deleting_rows(
         &self,
         new_save_dir: &Path,
         new_files: &[SanitizedTorrentFile],
+        new_partfile_name: Option<&str>,
     ) -> Result<usize, TorrentError> {
-        if new_files.is_empty() {
+        if new_files.is_empty() && new_partfile_name.is_none() {
             return Ok(0);
         }
         let new_keys: HashSet<String> = new_files
             .iter()
             .map(|f| normalize_path_key(&f.full_path(new_save_dir)))
             .collect();
+        let new_pf_key = new_partfile_name
+            .filter(|pf| !pf.is_empty())
+            .map(|pf| normalize_path_key(&new_save_dir.join(pf)));
 
         let mut conn = self.conn.lock().expect("torrent store mutex poisoned");
         let tx = conn.transaction().map_err(map_sqlite_err)?;
-        let rows: Vec<(i64, String, String, String)> = {
+        struct DeletingRow {
+            id: i64,
+            save_dir: String,
+            paths_json: String,
+            mask_str: String,
+            infohash_v1: Option<String>,
+            infohash_v2: Option<String>,
+        }
+        let rows: Vec<DeletingRow> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT id, save_dir, sanitized_paths_json, created_files_mask
+                    "SELECT id, save_dir, sanitized_paths_json, created_files_mask,
+                            infohash_v1, infohash_v2
                      FROM torrents WHERE deleting = 1",
                 )
                 .map_err(map_sqlite_err)?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .map_err(map_sqlite_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_sqlite_err)?
+            stmt.query_map([], |r| {
+                Ok(DeletingRow {
+                    id: r.get(0)?,
+                    save_dir: r.get(1)?,
+                    paths_json: r.get(2)?,
+                    mask_str: r.get(3)?,
+                    infohash_v1: r.get(4)?,
+                    infohash_v2: r.get(5)?,
+                })
+            })
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?
         };
 
         let mut stripped_total = 0usize;
-        for (row_id, save_dir_str, paths_json, mask_str) in rows {
+        for row in rows {
             let files: Vec<SanitizedTorrentFile> =
-                serde_json::from_str(&paths_json).unwrap_or_default();
-            let mut mask = decode_created_mask(&mask_str, files.len());
-            let dir = PathBuf::from(&save_dir_str);
+                serde_json::from_str(&row.paths_json).unwrap_or_default();
+            let mut mask = decode_created_mask(&row.mask_str, files.len());
+            let dir = PathBuf::from(&row.save_dir);
             let mut changed = false;
             for (idx, f) in files.iter().enumerate() {
                 if mask[idx]
@@ -536,16 +580,20 @@ impl TorrentStore {
                     stripped_total += 1;
                 }
             }
-            if !changed {
+            let pf_matches = new_pf_key.as_ref().is_some_and(|npf| {
+                partfile_name_for_hashes(row.infohash_v1.as_deref(), row.infohash_v2.as_deref())
+                    .is_some_and(|pf| normalize_path_key(&dir.join(pf)) == *npf)
+            });
+            if !changed && !(pf_matches && mask.iter().all(|&b| !b)) {
                 continue;
             }
             if mask.iter().all(|&b| !b) {
-                tx.execute("DELETE FROM torrents WHERE id = ?1", params![row_id])
+                tx.execute("DELETE FROM torrents WHERE id = ?1", params![row.id])
                     .map_err(map_sqlite_err)?;
             } else {
                 tx.execute(
                     "UPDATE torrents SET created_files_mask = ?2 WHERE id = ?1",
-                    params![row_id, encode_created_mask(&mask)],
+                    params![row.id, encode_created_mask(&mask)],
                 )
                 .map_err(map_sqlite_err)?;
             }
@@ -554,29 +602,37 @@ impl TorrentStore {
         Ok(stripped_total)
     }
 
-    /// Collects normalized path keys claimed by all non-deleting (`deleting = 0`)
-    /// torrents other than `exclude_id`.
+    /// Collects normalized path keys (both regular files and hidden `.parts` files)
+    /// claimed by all non-deleting (`deleting = 0`) torrents other than `exclude_id`.
     pub fn active_path_keys(&self, exclude_id: TorrentId) -> Result<HashSet<String>, TorrentError> {
         let conn = self.conn.lock().expect("torrent store mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT save_dir, sanitized_paths_json FROM torrents
+                "SELECT save_dir, sanitized_paths_json, infohash_v1, infohash_v2 FROM torrents
                  WHERE deleting = 0 AND id != ?1",
             )
             .map_err(map_sqlite_err)?;
         let mut keys = HashSet::new();
         let rows = stmt
             .query_map(params![exclude_id.0], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
             })
             .map_err(map_sqlite_err)?;
         for row in rows {
-            let (save_dir_str, paths_json) = row.map_err(map_sqlite_err)?;
+            let (save_dir_str, paths_json, v1, v2) = row.map_err(map_sqlite_err)?;
             let dir = PathBuf::from(save_dir_str);
             let files: Vec<SanitizedTorrentFile> =
                 serde_json::from_str(&paths_json).unwrap_or_default();
             for f in files {
                 keys.insert(normalize_path_key(&join_relative(&dir, &f.relative_path)));
+            }
+            if let Some(pf) = partfile_name_for_hashes(v1.as_deref(), v2.as_deref()) {
+                keys.insert(normalize_path_key(&dir.join(pf)));
             }
         }
         Ok(keys)
@@ -723,6 +779,10 @@ fn init_schema(conn: &Connection) -> Result<(), TorrentError> {
     if user_ver == 0 {
         conn.pragma_update(None, "user_version", TORRENTS_DB_SCHEMA_VERSION)
             .map_err(map_sqlite_err)?;
+    } else if user_ver != TORRENTS_DB_SCHEMA_VERSION {
+        return Err(TorrentError::Storage(format!(
+            "unsupported torrents.sqlite schema version {user_ver} (expected {TORRENTS_DB_SCHEMA_VERSION})"
+        )));
     }
     Ok(())
 }
@@ -966,6 +1026,7 @@ mod tests {
                     relative_path: "pack/a.bin".into(),
                     size: 1024,
                 }],
+                None,
             )
             .unwrap();
         assert_eq!(stripped, 1);
@@ -982,6 +1043,7 @@ mod tests {
                     relative_path: "pack/b.bin".into(),
                     size: 2048,
                 }],
+                None,
             )
             .unwrap();
         assert_eq!(stripped2, 1);

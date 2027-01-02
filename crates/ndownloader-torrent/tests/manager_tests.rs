@@ -983,7 +983,7 @@ fn safe_delete_preserves_preexisting_shared_http_readded_and_cleans_startup_part
     opts.protected_paths = Some(Arc::new(move || {
         let mut s = HashSet::new();
         s.insert(protected_clone.clone());
-        s
+        Ok(s)
     }));
     let leecher = TorrentManager::new(opts).unwrap();
     let lid = leecher
@@ -1477,7 +1477,7 @@ fn shared_space_reservations_corrupt_resume_and_quit_edge_cases() {
         .check_and_reserve_many(
             ReservationKey::Http(DownloadId(1)),
             &dl_dir,
-            &[dl_dir.join("huge.ndpart")],
+            &[(dl_dir.join("huge.ndpart"), 300 * 1024)],
             300 * 1024,
         )
         .expect("reserve 300 KiB out of 512 KiB cap");
@@ -2247,7 +2247,7 @@ fn removed_magnet_tracker_raised_ratio_partial_seed_time_and_keep_files_partfile
         mgr_tr2.refresh_now();
         snap_of(&mgr_tr2, tr_id).filter(|s| s.total_pieces > 0)
     });
-    let tr_after = mgr_tr2.selected_details().unwrap().trackers;
+    let tr_after = mgr_tr2.selected_details().unwrap().trackers.clone();
     assert!(
         !tr_after.iter().any(|t| t.url == tr_url),
         "removed magnet tracker must not come back after restart: {tr_after:?}"
